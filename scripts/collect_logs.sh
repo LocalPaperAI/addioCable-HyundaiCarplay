@@ -253,9 +253,19 @@ redact_stream() {
 	{
 		line = $0
 		for (i = 1; i <= n_sec; i++) {
-			if (length(sec[i]) >= 4) {
+			if (length(sec[i]) >= 4 && index(line, sec[i]) > 0) {
 				line = replace_literal(line, sec[i], "<PSK-REDACTED>")
 			}
+		}
+		if (line ~ /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9](\.[0-9]+)?  (RX   0x[0-9A-Fa-f]+ |TX   0x[0-9A-Fa-f]+ |MCU[<>] )[0-9A-Fa-f ]+$/) {
+			if (line ~ /  TX   0x0*(6[Ee]7|49[Bb])  /) {
+				sub(/  [0-9A-Fa-f][0-9A-Fa-f]( [0-9A-Fa-f][0-9A-Fa-f])*$/, "  <CANTP-ROAD-REDACTED>", line)
+			} else if (line ~ /  MCU> .* (06 [Ee]7|04 9[Bb]) /) {
+				sub(/06 [Ee]7 .*$/, "06 e7 <CANTP-ROAD-REDACTED>", line)
+				sub(/04 9[Bb] .*$/, "04 9b <CANTP-ROAD-REDACTED>", line)
+			}
+			print line
+			next
 		}
 		gsub(/wpa_passphrase[[:space:]]*=[[:space:]]*"[^"]*"/, "wpa_passphrase=\"<PSK-REDACTED>\"", line)
 		gsub(/wpa_passphrase[[:space:]]*=[[:space:]]*[^[:space:];,"]+/, "wpa_passphrase=<PSK-REDACTED>", line)

@@ -611,7 +611,7 @@ fn car_rows(p: &Profile) -> Vec<SettingRow> {
         RowKind::Line("-".into()),
     ));
 
-    if p.cmd_all {
+    if p.cmd_all && !p.is_2d {
         rows.push(row(
             "wheel",
             l_wheel,
@@ -962,14 +962,21 @@ fn volumes_written(message: &[u8]) -> Vec<VolWrite> {
 
 /// The commands leave from a thread of their own: a slow D-Bus must not hold the phone's answers up.
 /// The second frame of a pair is the release, as late as the stock programs send it:
-/// 120 ms (seats, climate screen), 300 ms (off, defrost, rear window, steering wheel heater).
+/// 120 ms (seats on 0x4A2 / 2D 0x03D), 20 ms (2D 0x034 blower-off second step), 300 ms (off, defrost, rear window, wheel).
 fn sender(program: String) -> Sender<Vec<Frame>> {
     let (to, frames) = channel::<Vec<Frame>>();
     std::thread::spawn(move || {
         for pair in frames {
             for (n, f) in pair.iter().enumerate() {
                 if n > 0 {
-                    let ms = if f[1] == 0xA2 { 120 } else { 300 };
+                    let id = u16::from_be_bytes([f[0], f[1]]);
+                    let ms = if matches!(id, 0x4A2 | 0x03D) {
+                        120
+                    } else if id == 0x034 && f[7] == 0xF7 {
+                        20
+                    } else {
+                        300
+                    };
                     std::thread::sleep(Duration::from_millis(ms));
                 }
                 let result = deliver(&program, f);

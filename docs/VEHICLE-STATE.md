@@ -151,6 +151,24 @@ emulator; the unit tests compare with them.
 | SYNC off/on | `4A0` d3 = `F7`/`FB` | `cmd-all` |
 | seat off, heating 1..3, ventilation 1..3 | `4A2` d4 = 2, 6..8, 3..5 in the high (driver) or low (passenger) half, then all `FF` 120 ms later | `cmd-all` |
 
+### 2D (`SecondeLow`) Climate Write-Control (Elantra `CN7_PE`, Inster — `v1.2.36+`)
+
+Verified against `AppClimateModel::mmusSetUSMCANMicomRecv2D` (`AppHomeScreen` `260820`), `VH_SecondLowVehicleManager` (`AppVH` `260820`), and a live EU Hyundai Elantra `CN7_PE` (`260820`) `SetCANMicomRecv` TX/RX capture (`#2`, `@Adrixop95`). On `2D` platforms (`CANService` gen `0`, `0x131..0x135`), even the stock touchscreen temperature slider steps `0.5 °C` at a time via `0x034` byte 0 rather than sending a direct setpoint frame:
+
+| Setting | 2D `SetCANMicomRecv` Frame (`[00, id, 08, d0..d7]`) | Marker |
+|---|---|---|
+| driver / passenger temperature step (`±0.5 °C`) | `034` d0 = `FD` / `FE` (driver up/down), `F7` / `FB` (passenger up/down) | `cmd-temp` & `cmd-all` |
+| blower 1..8 | `034` d1 = `F0 \| (step + 1)` (`F2`..`F9`) | `cmd-all` |
+| vents (face, face + feet, feet, feet + windshield) | `034` d3 = `F1`..`F4` | `cmd-all` |
+| AUTO off/on | `034` d4 = `FC` / `FD` | `cmd-all` |
+| A/C off/on | `034` d5 = `FC` / `FD` | `cmd-all` |
+| climate off / on | off: `034` d1 = `F0` then `034` d4 = `F7` (20 ms); on: `034` d4 = `FD` (AUTO) | `cmd-all` |
+| recirculation off/on | `034` d4 = `CF` / `DF`, then all `FF` 300 ms later | `cmd-all` |
+| front defrost | `034` d5 = `DF`, then all `FF` 300 ms later | `cmd-all` |
+| rear window heating off/on | `038` d1 = `FC` / `FD`, then all `FF` 300 ms later (`d0`, `d3` side windows refused) | `cmd-all` |
+| SYNC off/on | `036` d3 = `DF` / `EF` | `cmd-all` |
+| seat off, heating 1..3, ventilation 1..3 | `03D` `[00, FF, FF, FF, FF, d5, FF, FF]` (`d5` low nibble = driver, high nibble = passenger), then `[00, C0, 30, 03, FF, FF, 00, 00]` 120 ms later | `cmd-all` |
+
 (*) First version aimed at LO and gave up at 17 °C, so the button went out again (car log of 2026-12-22); the 17 °C
 version is confirmed on CAN: 17 °C, A/C and blower 8 within 0.6 s, then back to 22 °C and AUTO. Rear window (both ways, state on `0x414`) and Siri with AUTO: confirmed in that log. On, off and front defrost were confirmed on CAN on 2026-12-22 (within 0.3 s).
 On, off, both windows: read in the voice control's code (AppVH, `VH_ThirdHighVehicleManager`, 260128), not on the

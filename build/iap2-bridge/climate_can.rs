@@ -48,6 +48,17 @@ pub fn is_2d() -> bool {
     IS_2D.load(Ordering::Relaxed)
 }
 
+#[cfg(test)]
+pub fn with_2d_for_test<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = is_2d();
+    set_is_2d(on);
+    let out = f();
+    set_is_2d(prev);
+    out
+}
+
 pub fn set_rhd(on: bool) {
     IS_RHD.store(on, Ordering::Relaxed);
 }
@@ -1258,7 +1269,7 @@ mod tests {
     // Live 2024 EU Hyundai Elantra CN7_PE (260820, -pvv:0x12, VH_SecondeLowCanParser) capture of 2026-12-24
     #[test]
     fn seconde_low_2d_climate_seats_and_precedence() {
-        set_is_2d(true);
+        with_2d_for_test(true, || {
         let mut f = frames(
             "131#1000100010001000 132#1601001400040004 134#0802800200001000 \
              135#9000000009042B00 15E#0101000000000400 19E#0000000000000000 \
@@ -1316,6 +1327,6 @@ mod tests {
         assert!(!mixed.has_2d_climate_frames());
         assert_eq!(mixed.climate()["driverTargetC"], json!(24.0));
         assert_eq!(mixed.climate()["zonesSynced"], json!(true));
-        set_is_2d(false);
+        });
     }
 }

@@ -24,12 +24,15 @@ AP credentials: ssid='IONIQ6-CarPlay' passphrase 13 chars 'Ma...' from store
 other dump $(hex "$PSK") $(hex "$OLD" | tr a-f A-F) $PSK
 nav road[Secret Oak St]
 vin KM8ABCDEFGH123456 U5YABCDEFGH123456 KMHABCDEFGH123456
+12:42:35.2917  TX   0x34  fd ff ff ff ff ff ff ff
+12:43:10.0001  TX   0x6e7  10 14 53 65 63 72 65 74
+12:43:10.0002  TX   0x49b  10 14 53 65 63 72 65 74
 LOG
 cp "$om/iap2bt.log" "$om/history/prev-1/last-session/iap2bt.log"
 cp "$om/iap2bt.log" "$tmp/log_data/BT/vbt1.log"
 echo "$PSK" > "$tmp/log_data/BT/btsnoop_hci.log"
 clean(){
-    ! grep -rqiE "$PSK|$OLD|$(hex MadeUp)|$(hex Older)|$NAME|$(hex Testers)|Secret Oak|'Ma\.\.\.'|(KM8|U5Y|KMH)ABC" "$@"
+    ! grep -rqiE "$PSK|$OLD|$(hex MadeUp)|$(hex Older)|$NAME|$(hex Testers)|Secret Oak|53 65 63 72 65 74|'Ma\.\.\.'|(KM8|U5Y|KMH)ABC" "$@"
 }
 # The check itself must see the secrets in the raw log.
 if clean "$om/iap2bt.log"; then echo "test is blind"; exit 1; fi

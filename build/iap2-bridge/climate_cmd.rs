@@ -15,6 +15,15 @@
 //   0x49F  d1.4 = 0 off   d4.6 = 1 (AUTO) on   d5.2 = 1 air to the windshield, all FF again afterwards
 //   0x4A1  d1.6 rear window heating (0 off, 1 on), all FF again afterwards. The same id moves the side
 //          windows (d0, d3): known() refuses those
+// 2D (`SecondeLow` / Elantra CN7_PE / Inster, AppClimateModel::mmusSetUSMCANMicomRecv2D + AppVH
+// VH_SecondLowVehicleManager, car-verified on EU Elantra CN7_PE 260820):
+//   0x034  d0 driver (FD up, FE down) & passenger (F7 up, FB down) 0.5 C step (both drag & arrows)
+//          d1.0 blower (panel step + 1, F2..F9; off: F0 then d4 = F7)   d3.0 vent mode (F1..F4)
+//          d4.0 AUTO (FC off, FD on)   d4.4 recirc (CF off, DF on)   d5.0 A/C (FC off, FD on)   d5.4 defrost (DF)
+//   0x036  d3.4 SYNC (DF off = 1, EF on = 2)
+//   0x038  d1.0 rear window heating (FC off, FD on), all FF again afterwards (d0, d3 side windows refused)
+//   0x03D  d0 = 00, d5.0 driver / d5.4 passenger seat (2 off, 6..8 heat 1..3, 3..5 vent 1..3),
+//          released 120 ms later with [00, C0, 30, 03, FF, FF, 00, 00]
 // MAX A/C is not a command of the car: 17 C (the IONIQ 6 has no LO, its own screen stops there too),
 // A/C and the last blower step, and back to what was there.
 // Recirculation: no stock program shows it. 0x49F d4.2 = 1 on: found by trying the unused fields one tap at
@@ -77,6 +86,11 @@ fn set(id: u16, byte: usize, value: u8) -> Frame {
 
 const OFF: u8 = 0x0F;
 const DEFROST: u8 = 0xF7;
+const SEAT_2D_RELEASE: Frame = [0x00, 0x3D, 0x08, 0x00, 0xC0, 0x30, 0x03, 0xFF, 0xFF, 0x00, 0x00];
+
+fn seat_2d(d5: u8) -> Frame {
+    [0x00, 0x3D, 0x08, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, d5, 0xFF, 0xFF]
+}
 
 /// (heating, ventilation) steps of the seat this key is about
 fn steps(key: &str, frames: &Frames) -> Option<(i64, i64)> {
@@ -149,6 +163,66 @@ fn command(key: &str, target: &Value, now: &Value, step: bool) -> Option<Vec<Fra
         }
         _ => return None,
     })
+}
+
+/// 2D (`SecondeLow` / Elantra CN7_PE / Inster) commands from AppClimateModel::mmusSetUSMCANMicomRecv2D
+/// and AppVH VH_SecondLowVehicleManager. On 2D, both slider drag and arrows step 0.5 C via 0x034 d0.
+fn command_2d(key: &str, target: &Value, now: &Value, step: bool) -> Option<Vec<Frame>> {
+    let on = |v: &Value| v.as_bool().map(u8::from);
+    Some(match key {
+        "driverTargetC" | "passengerTargetC" => {
+            let (t, now) = (target.as_f64()?, now.as_f64()?);
+            let driver = key == "driverTargetC";
+            let up = t > now;
+            vec![set(0x034, 0, match (driver, up) {
+                (true, true) => 0xFD,
+                (true, false) => 0xFE,
+                (false, true) => 0xF7,
+                (false, false) => 0xFB,
+            })]
+        }
+        "zonesSynced" => vec![set(0x036, 3, if target.as_bool()? { 0xEF } else { 0xDF })],
+        "fanLevel" => match target.as_i64()? {
+            l @ 1..=8 => vec![set(0x034, 1, 0xF0 | (l as u8 + 1))],
+            _ => return None,
+        },
+        "on" => match target.as_bool()? {
+            true => vec![set(0x034, 4, 0xFD)],
+            false => vec![set(0x034, 1, 0xF0), set(0x034, 4, 0xF7)],
+        },
+        "maxDefrost" => match (target.as_bool()?, step) {
+            (true, _) => vec![set(0x034, 5, 0xDF), set(0x034, 5, 0xFF)],
+            (false, false) => vec![set(0x034, 4, 0xFD)],
+            (false, true) => vec![set(0x034, 3, 0xF2)],
+        },
+        "rearWindowHeating" => vec![set(0x038, 1, 0xFC | u8::from(target.as_i64()? > 0)), set(0x038, 1, 0xFF)],
+        "auto" => vec![set(0x034, 4, 0xFC | on(target)?)],
+        "ac" => vec![set(0x034, 5, 0xFC | on(target)?)],
+        "recirculation" => vec![set(0x034, 4, 0xCF | (on(target)? << 4)), set(0x034, 4, 0xFF)],
+        "ventMode" => match target.as_i64()? {
+            m @ 1..=4 => vec![set(0x034, 3, 0xF0 | m as u8)],
+            _ => return None,
+        },
+        "driverSeatHeating" | "passengerSeatHeating" => {
+            let state = match target.as_i64()? {
+                0 => 2,
+                l @ 1..=3 => l as u8 + 5,
+                l @ -3..=-1 => (2 - l) as u8,
+                _ => return None,
+            };
+            let d5 = if key == "driverSeatHeating" { 0xF0 | state } else { (state << 4) | 0x0F };
+            vec![seat_2d(d5), SEAT_2D_RELEASE]
+        }
+        _ => return None,
+    })
+}
+
+fn command_for(is_2d: bool, key: &str, target: &Value, now: &Value, step: bool) -> Option<Vec<Frame>> {
+    if is_2d {
+        command_2d(key, target, now, step)
+    } else {
+        command(key, target, now, step)
+    }
 }
 
 #[derive(Debug)]
@@ -282,21 +356,21 @@ impl Commands {
                 .and_then(|g| g.sent);
             self.goals.retain(|g| g.key != key);
             let apart = key.ends_with("SeatHeating") || key == "rearWindowHeating";
-            // 0x49F..0x4A2 commands belong strictly to 3DHigh / 3DExtend vehicles (not 2D SecondeLow)
-            let same_car = frames.has_3dhigh_climate_frames()
+            let is_2d = frames.has_2d_climate_frames();
+            let same_car = (frames.has_3dhigh_climate_frames() || is_2d)
                 && car.contains_key("zonesSynced")
                 && car.contains_key("ventMode");
             let refused = if !allowed.takes(key) {
                 Some("not allowed")
             } else if !same_car {
-                Some("no climate frames of a third-generation car")
+                Some("no climate frames of a supported car")
             } else if now.is_null() && key != "rearWindowHeating" {
                 Some("the car has not shown this value yet")
             } else if !apart && !(target == json!(true) && matches!(key, "on" | "maxDefrost")) && car.get("on") != Some(&json!(true)) {
                 Some("the climate is off")
             } else if steps(key, frames).zip(target.as_i64()).is_some_and(|((heat, vent), l)| l > heat || l < -vent) {
                 Some("this seat does not have it")
-            } else if command(key, &target, &now, false).is_none() {
+            } else if command_for(is_2d, key, &target, &now, false).is_none() {
                 Some("no command for it")
             } else {
                 None
@@ -384,6 +458,7 @@ impl Commands {
             true
         });
         self.max_under_way &= !self.goals.is_empty();
+        let is_2d = frames.has_2d_climate_frames();
         for g in &mut self.goals {
             // the car answered with another value: the next notch may follow at once
             let wait = if g.tries == 0 { GAP } else { RETRY };
@@ -392,7 +467,7 @@ impl Commands {
             }
             // the direct setpoint did not work: the arrows of the stock screen
             g.step |= g.total > 0 && (TEMPERATURES.contains(&g.key) || g.key == "maxDefrost");
-            let Some(out) = command(g.key, &on_the_car(g.key, &g.target, frames), &g.seen, g.step) else { continue };
+            let Some(out) = command_for(is_2d, g.key, &on_the_car(g.key, &g.target, frames), &g.seen, g.step) else { continue };
             g.sent = Some(now);
             g.tries += 1;
             g.total += 1;
@@ -595,8 +670,16 @@ pub fn wheel_heat_press() -> Vec<Frame> {
     vec![set(0x4CA, 6, 0x7F), set(0x4CA, 6, 0x3F)]
 }
 
-/// `call` refuses anything that is not one of command()'s frames (or wheel_heat_press())
+/// `call` refuses anything that is not one of command()'s / command_2d()'s frames (or wheel_heat_press())
 pub fn known(f: &Frame) -> bool {
+    if *f == SEAT_2D_RELEASE {
+        return true;
+    }
+    if f[..8] == [0x00, 0x3D, 0x08, 0x00, 0xFF, 0xFF, 0xFF, 0xFF] && f[9..] == [0xFF, 0xFF] {
+        let v = f[8];
+        let s = |n: u8| matches!(n, 2..=8);
+        return (v & 0x0F == 0x0F && s(v >> 4)) || (v >> 4 == 0x0F && s(v & 0x0F));
+    }
     let id = u16::from_be_bytes([f[0], f[1]]);
     let set: Vec<(usize, u8)> = f[3..].iter().copied().enumerate().filter(|(_, b)| *b != 0xFF).collect();
     f[2] == 8
@@ -617,6 +700,16 @@ pub fn known(f: &Frame) -> bool {
                 (v & 0x0F == 0x0F && s(v >> 4)) || (v >> 4 == 0x0F && s(v & 0x0F))
             }
             (0x4CA, [(6, 0x3F | 0x7F)]) => true,
+            // 2D (SecondeLow / Elantra CN7_PE / Inster)
+            (0x034, []) => true,
+            (0x034, [(0, 0xFD | 0xFE | 0xF7 | 0xFB)]) => true,
+            (0x034, [(1, 0xF0 | 0xF2..=0xF9)]) => true,
+            (0x034, [(3, 0xF1..=0xF4)]) => true,
+            (0x034, [(4, 0xFC | 0xFD | 0xF7 | 0xCF | 0xDF)]) => true,
+            (0x034, [(5, 0xFC | 0xFD | 0xDF)]) => true,
+            (0x036, [(3, 0xDF | 0xEF)]) => true,
+            // 0x038 d0 and d3 move the side windows on 2D: only rear window heating (d1.0) is accepted
+            (0x038, [] | [(1, 0xFC | 0xFD)]) => true,
             _ => false,
         }
 }
@@ -911,5 +1004,94 @@ mod tests {
         c2.ask(Allowed::Temperature, &["passengerTargetC"], json!({"passengerTargetC": 24.5}).as_object().unwrap(), &auto_car, t);
         assert!(c2.pending("passengerTargetC") && c2.pending("zonesSynced") && c2.pending("driverTargetC"));
         assert!(!c2.pending("fanLevel"));
+    }
+
+    #[test]
+    fn cn7_pe_2d_climate_commands_match_firmware_and_live_capture() {
+        climate_can::with_2d_for_test(true, || {
+        // Live CN7_PE 260820 baseline from @Adrixop95's capture: Drv 25.0 C (0x16), Pas 22.0 C (0x10),
+        // mode 3 (floor), AUTO off (2), A/C off (2), OpSts 1 (on), blower 4 (fan 3), SYNC off (2), Type B + fresh (0x90)
+        let car_2d = |more: &str| {
+            let mut f = Frames::default();
+            f.load("131#163B4B0010384800 132#1302021000010004 134#0000000200000000 135#9000000000000000 15E#0000000000000000 19E#2626000000000000");
+            f.load(more);
+            f
+        };
+
+        for (key, target, now, step, want) in [
+            ("driverTargetC", json!(26.5), json!(25.0), false, vec!["00 34 08 FD FF FF FF FF FF FF FF"]),
+            ("driverTargetC", json!(24.5), json!(25.0), false, vec!["00 34 08 FE FF FF FF FF FF FF FF"]),
+            ("passengerTargetC", json!(22.5), json!(22.0), false, vec!["00 34 08 F7 FF FF FF FF FF FF FF"]),
+            ("passengerTargetC", json!(20.5), json!(22.0), false, vec!["00 34 08 FB FF FF FF FF FF FF FF"]),
+            ("zonesSynced", json!(true), json!(false), false, vec!["00 36 08 FF FF FF EF FF FF FF FF"]),
+            ("zonesSynced", json!(false), json!(true), false, vec!["00 36 08 FF FF FF DF FF FF FF FF"]),
+            ("fanLevel", json!(2), json!(3), false, vec!["00 34 08 FF F3 FF FF FF FF FF FF"]),
+            ("fanLevel", json!(8), json!(3), false, vec!["00 34 08 FF F9 FF FF FF FF FF FF"]),
+            ("on", json!(false), json!(true), false, vec!["00 34 08 FF F0 FF FF FF FF FF FF", "00 34 08 FF FF FF FF F7 FF FF FF"]),
+            ("on", json!(true), json!(false), false, vec!["00 34 08 FF FF FF FF FD FF FF FF"]),
+            ("auto", json!(true), json!(false), false, vec!["00 34 08 FF FF FF FF FD FF FF FF"]),
+            ("auto", json!(false), json!(true), false, vec!["00 34 08 FF FF FF FF FC FF FF FF"]),
+            ("ac", json!(true), json!(false), false, vec!["00 34 08 FF FF FF FF FF FD FF FF"]),
+            ("ac", json!(false), json!(true), false, vec!["00 34 08 FF FF FF FF FF FC FF FF"]),
+            ("ventMode", json!(1), json!(3), false, vec!["00 34 08 FF FF FF F1 FF FF FF FF"]),
+            ("ventMode", json!(4), json!(1), false, vec!["00 34 08 FF FF FF F4 FF FF FF FF"]),
+            ("recirculation", json!(true), json!(false), false, vec!["00 34 08 FF FF FF FF DF FF FF FF", "00 34 08 FF FF FF FF FF FF FF FF"]),
+            ("recirculation", json!(false), json!(true), false, vec!["00 34 08 FF FF FF FF CF FF FF FF", "00 34 08 FF FF FF FF FF FF FF FF"]),
+            ("maxDefrost", json!(true), json!(false), false, vec!["00 34 08 FF FF FF FF FF DF FF FF", "00 34 08 FF FF FF FF FF FF FF FF"]),
+            ("maxDefrost", json!(false), json!(true), false, vec!["00 34 08 FF FF FF FF FD FF FF FF"]),
+            ("maxDefrost", json!(false), json!(true), true, vec!["00 34 08 FF FF FF F2 FF FF FF FF"]),
+            ("rearWindowHeating", json!(1), json!(0), false, vec!["00 38 08 FF FD FF FF FF FF FF FF", "00 38 08 FF FF FF FF FF FF FF FF"]),
+            ("rearWindowHeating", json!(0), json!(1), false, vec!["00 38 08 FF FC FF FF FF FF FF FF", "00 38 08 FF FF FF FF FF FF FF FF"]),
+            ("driverSeatHeating", json!(3), json!(0), false, vec!["00 3D 08 00 FF FF FF FF F8 FF FF", "00 3D 08 00 C0 30 03 FF FF 00 00"]),
+            ("driverSeatHeating", json!(-2), json!(0), false, vec!["00 3D 08 00 FF FF FF FF F4 FF FF", "00 3D 08 00 C0 30 03 FF FF 00 00"]),
+            ("passengerSeatHeating", json!(2), json!(0), false, vec!["00 3D 08 00 FF FF FF FF 7F FF FF", "00 3D 08 00 C0 30 03 FF FF 00 00"]),
+            ("passengerSeatHeating", json!(0), json!(2), false, vec!["00 3D 08 00 FF FF FF FF 2F FF FF", "00 3D 08 00 C0 30 03 FF FF 00 00"]),
+        ] {
+            let out = command_2d(key, &target, &now, step).unwrap();
+            assert_eq!(h(&out), want, "2D {key} {target}");
+            assert!(out.iter().all(known), "2D known() failed for {key} {target}");
+        }
+
+        // Side-window bytes on 0x038 and invalid values on 0x034 / 0x036 / 0x03D must be refused by known()
+        for bad in [
+            set(0x038, 0, 0xFB),
+            set(0x038, 3, 0xFB),
+            set(0x038, 1, 0x7F),
+            set(0x034, 1, 0xF1),
+            set(0x034, 1, 0xFA),
+            set(0x034, 3, 0xF5),
+            set(0x036, 0, 0x12),
+            seat_2d(0xF1),
+            seat_2d(0x9F),
+        ] {
+            assert!(!known(&bad), "must reject {:?}", hex(&bad));
+        }
+
+        // Replay multi-step driver temperature walk 25.0 -> 26.5 C (3 steps: 0x16 -> 0x17 -> 0x18 -> 0x19)
+        let mut t = Instant::now();
+        let mut c = Commands::default();
+        let base = car_2d("");
+        c.ask(Allowed::Temperature, &["driverTargetC"], json!({"driverTargetC": 26.5}).as_object().unwrap(), &base, t);
+        for raw in [0x17u8, 0x18, 0x19] {
+            let out = c.next(&car_2d(&format!("131#{:02X}3B4B0010384800", raw - 1)), t).0;
+            assert_eq!(h(&out), ["00 34 08 FD FF FF FF FF FF FF FF"]);
+            t += GAP;
+        }
+        assert!(c.next(&car_2d("131#193F4F0010384800"), t).0.is_empty());
+        assert!(c.is_empty());
+
+        // Replay climate OFF (OpSts=2, 0x131 blanked) -> climate ON recovery from @Adrixop95's capture
+        let mut c_off = Commands::default();
+        c_off.ask(Allowed::All, &["on"], json!({"on": false}).as_object().unwrap(), &base, t);
+        assert_eq!(
+            h(&c_off.next(&base, t).0),
+            ["00 34 08 FF F0 FF FF FF FF FF FF", "00 34 08 FF FF FF FF F7 FF FF FF"]
+        );
+        let dark_2d = car_2d("131#0000000000000000 132#0002022000010000");
+        assert!(c_off.next(&dark_2d, t + GAP).0.is_empty() && c_off.is_empty());
+        let mut c_on = Commands::default();
+        c_on.ask(Allowed::All, &["on"], json!({"on": true}).as_object().unwrap(), &dark_2d, t);
+        assert_eq!(h(&c_on.next(&dark_2d, t).0), ["00 34 08 FF FF FF FF FD FF FF FF"]);
+        });
     }
 }

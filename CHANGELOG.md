@@ -4,6 +4,32 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.36 — 2026-12-25 — CarPlay Climate Write-Control for `2D` Vehicles (Elantra `CN7_PE` & Inster, `#2`) & Bundle [`IONIQ Tools v2.8.10`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.10)
+
+- **Full CarPlay Climate write-control (`cmd-temp` / `cmd-all`) on `2D` Gen5W_L vehicles — Hyundai Elantra `CN7_PE` & Hyundai Inster (`#2`)** *(captured & verified on a 2024 EU Hyundai Elantra `CN7_PE` `260820` by `@Adrixop95`)*:
+  - Previously, CarPlay climate on `2D` (`SecondeLow`) cars was read-only (live temperatures, fan speed, vents, A/C, AUTO, SYNC, recirculation, and seat status worked, while tapping controls in CarPlay snapped back to the car's current settings because `3DHigh` commands `0x49F..0x4A2` were safely refused on `2D` buses).
+  - With **`cmd-temp`** (**Temp Only** in **IONIQ Control**) or **`cmd-all`** (**Full Control** in **IONIQ Control**), CarPlay's dock temperature steppers and Full CarPlay Ultra **Climate** app can now adjust your `2D` car's real climate system directly:
+    - **Driver & Passenger target temperatures** (`±0.5 °C` stepping to any target, `LO`..`HI`, matching the stock `2D` climate screen where both slider drags and arrow taps step via `0x034`),
+    - **Fan speed (`1–8`)**, **Climate ON / OFF**, **AUTO**, **A/C**, **SYNC**, **Vent direction** (face, face + feet, feet, feet + windshield), **MAX A/C**, **Recirculation**, **Front Defrost**, **Rear Window Defogger**, and **Front Heated / Ventilated Seats**.
+  - Remains **off (read-only) by default** until you explicitly enable **Temp Only** (`cmd-temp`) or **Full Control** (`cmd-all`) in **IONIQ Control** or via a USB marker.
+- **Bundles [`IONIQ Tools v2.8.10`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.10)** in all `IONIQ-AIO-USB-*.zip` All-in-One packages:
+  - Fixes **Export CAN Captures & Logs to USB** showing a false `"Backend unreachable (HTTP 0)"` message or leaving a `0-byte` `can-*.txt` capture file on USB during multi-capture exports, flushes active CAN recordings immediately before export, and speeds up CAN capture privacy redaction by over **100×** (`< 0.1 s`).
+
+<details>
+<summary>Technical details</summary>
+
+- `build/iap2-bridge/climate_cmd.rs`, `build/iap2-bridge/iap2vs.rs`, `docs/VEHICLE-STATE.md` (`#2`):
+  - Cross-verified `@Adrixop95`'s live EU Elantra `CN7_PE` (`260820`) `SetCANMicomRecv` TX/RX capture against `AppHomeScreen` (`AppClimateModel::mmusSetUSMCANMicomRecv2D`, `setCanTempFrontDrDrag`/`UpDown`, `setCanFrontBlowerOff`, `setCanSeatHeatVentFrontDr`/`Ps`) and `AppVH` (`VH_SecondLowVehicleManager` `0x034`/`0x036`/`0x038`/`0x03D` bit tables):
+    - `0x034`: `d0` temp step (`FD`/`FE` driver up/down, `F7`/`FB` passenger up/down), `d1` blower `0xF0 | (step + 1)` (`F2..F9`), climate OFF (`d1 = F0` + 20 ms `d4 = F7`), `d3` vent mode (`F1..F4`), `d4` AUTO (`FC`/`FD`) & recirculation (`CF`/`DF` + 300 ms `FF`), `d5` A/C (`FC`/`FD`) & front defrost (`DF` + 300 ms `FF`).
+    - `0x036`: `d3` SYNC (`DF` off, `EF` on).
+    - `0x038`: `d1` rear window defogger (`FC` off, `FD` on + 300 ms `FF`; `d0` and `d3` side-window bytes strictly rejected by `known()`).
+    - `0x03D`: `[00, FF, FF, FF, FF, d5, FF, FF]` (`d5` low nibble `0xF0 | state` driver, high nibble `(state << 4) | 0x0F` passenger) + 120 ms `[00, C0, 30, 03, FF, FF, 00, 00]` neutral release.
+  - Hides the `3DHigh`-only `0x4CA` Car Page steering-wheel switch when `Profile.is_2d` is true (`CN7_PE` / `Inster` use a physical latching steering-wheel heater button), and adds `cn7_pe_2d_climate_commands_match_firmware_and_live_capture` unit test covering every `2D` command, `known()` whitelist rejection, multi-notch temperature walk, and `OpSts=2` off-to-on recovery.
+- `scripts/collect_logs.sh`, `tests/redact.sh`: Syncs the `ioniqApp v2.8.10` fast-path for pure spaced-hex `CAN / MCU` trace lines (preserving CAN-TP `0x6E7` / `0x49B` road-name redaction and `index()` secret checks).
+</details>
+
+---
+
 ## v1.2.35 — 2026-12-25 — Opt-In Automatic Battery Preconditioning for Google Maps Fast Chargers on Android Auto (`#58`, `#21`)
 
 - **Automatic HV battery preconditioning on the way to a DC fast charger in Google Maps on Android Auto (`aa-precond-on`)** *(contributed & road-verified on a 2024 Hyundai IONIQ 6 `260820` driving to a 300 kW fast charger by `@Kobe-Wulteputte` in PR #58, addressing `#21`)*:
