@@ -55,7 +55,10 @@ usb_enter(){
                 # Let the worker leave its critical section before teardown.
                 remaining=30
                 while [ -d "$USB_LOCK" ]; do
-                    [ "$remaining" -gt 0 ] || exit 1
+                    if [ "$remaining" -le 0 ]; then
+                        usb_watch "$1: timed out waiting 30s for $USB_LOCK - proceeding with teardown"
+                        break
+                    fi
                     sleep 1
                     remaining=$((remaining - 1))
                 done
@@ -68,8 +71,12 @@ usb_enter(){
     trap 'rm -f "$USB_LOCK/cancel"; rmdir "$USB_LOCK"' EXIT
     trap 'exit 1' HUP INT TERM
     if [ "$1" = usbboot ]; then
-        trials=$(cat "$OM/iap2/boot.trial" 2>/dev/null)
-        case "$trials" in ''|*[!0-9]*) trials=0 ;; esac
+        if [ -f "$OM/iap2/boot.trial" ]; then
+            trials=$(tr -d '\r\n ' < "$OM/iap2/boot.trial" 2>/dev/null)
+            case "$trials" in ''|*[!0-9]*) trials=3 ;; esac
+        else
+            trials=0
+        fi
         : > "$USB_WATCH_LOG" 2>/dev/null
         [ "$trials" -lt 2 ] || { usb_watch "last $trials boots did not come up - not starting"; exit 0; }
         # Poll every second for the first 30 s (late powered hubs), then every 5 s while start at
@@ -139,7 +146,13 @@ usb_start(){
     select_vbtd_profile
     [ "$(sha "/proc/$(vbtd_pid)/exe")" = "$VBTD_STOCK_SHA" ] || return 1
     usb_requested || return 1
+    if [ "$MODE" = usbboot ]; then
+        printf '%d\n' "$((trials + 1))" > "$TRIAL.tmp" && sync 2>/dev/null && mv -f "$TRIAL.tmp" "$TRIAL" || return 1
+    fi
     sh "$USB_WIFI/usb-wifi.sh" load "$AP_COUNTRY" >> "$LOG" 2>&1 || { usb_wifi_failed; return 1; }
+    if [ "$MODE" = usbboot ]; then
+        printf '%d\n' "$trials" > "$TRIAL.tmp" && sync 2>/dev/null && mv -f "$TRIAL.tmp" "$TRIAL" || return 1
+    fi
     usb_active || return 1
     cp "$(dirname "$0")/iap2bt" "$B/iap2bt" && chmod 755 "$B/iap2bt" || return 1
     chsmack -a '_' "$B/iap2bt" 2>/dev/null || true
@@ -164,8 +177,12 @@ usb_start(){
         sleep 1
         remaining=$((remaining - 1))
     done
+    printf '1\n' > "$R/ap.ready" 2>/dev/null && chmod 644 "$R/ap.ready" 2>/dev/null
+    chsmack -a '*' "$R/ap.ready" 2>/dev/null || true
     L "USB Wi-Fi ready on channel $CH; starting wireless projection"
-    if [ "$MODE" = usbboot ]; then echo $((trials + 1)) > "$TRIAL" || return 1; fi
+    if [ "$MODE" = usbboot ]; then
+        printf '%d\n' "$((trials + 1))" > "$TRIAL.tmp" && sync 2>/dev/null && mv -f "$TRIAL.tmp" "$TRIAL" || return 1
+    fi
     make_fifo
     stage_mode
     usb_network_ready || return 1
@@ -180,8 +197,10 @@ usb_start(){
     usb_network_ready || return 1
     start_iap2bt || return 1
     boot_check && usb_network_ready && usb_worker_alive pid run || return 1
-    echo 0 > "$TRIAL"
+    printf '0\n' > "$TRIAL.tmp" && sync 2>/dev/null && mv -f "$TRIAL.tmp" "$TRIAL" || echo 0 > "$TRIAL"
     rm -f "$OM/iap2/once"
     start_ap_keeper
-    start_flight_watch
+    if [ -f "$OM/iap2/flight_on" ] || { command -v diag_wanted >/dev/null 2>&1 && diag_wanted; }; then
+        start_flight_watch
+    fi
 }

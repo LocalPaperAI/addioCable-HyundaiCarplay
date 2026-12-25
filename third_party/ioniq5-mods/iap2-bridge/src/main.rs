@@ -51,9 +51,45 @@ static CONF: OnceLock<conf::Conf> = OnceLock::new();
 
 #[macro_export]
 macro_rules! log {
-    ($($a:tt)*) => {
-        println!("[{:9.3}] {}", $crate::START.elapsed().as_secs_f64(), format!($($a)*))
-    };
+    ($($a:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stdout().lock(),
+            "[{:9.3}] {}",
+            $crate::START.elapsed().as_secs_f64(),
+            format_args!($($a)*)
+        );
+    }};
+}
+
+static SHUTDOWN_PIPE_WR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+    let fd = SHUTDOWN_PIPE_WR.load(std::sync::atomic::Ordering::Relaxed);
+    if fd >= 0 {
+        let b: u8 = 1;
+        unsafe {
+            let _ = libc::write(fd, (&b as *const u8).cast(), 1);
+        }
+    }
+}
+
+fn install_shutdown_signal_pipe() -> Option<tokio::net::UnixStream> {
+    use std::os::fd::IntoRawFd;
+    let (rd, wr) = std::os::unix::net::UnixStream::pair().ok()?;
+    rd.set_nonblocking(true).ok()?;
+    wr.set_nonblocking(true).ok()?;
+    let wr_fd = wr.into_raw_fd();
+    SHUTDOWN_PIPE_WR.store(wr_fd, std::sync::atomic::Ordering::SeqCst);
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_shutdown_signal as *const () as usize;
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+    tokio::net::UnixStream::from_std(rd).ok()
 }
 
 fn hex(d: &[u8], max: usize) -> String {
@@ -84,6 +120,14 @@ fn tool(name: &str) -> String {
         .unwrap_or_else(|| name.to_string())
 }
 
+fn wpa_ctrl_dir() -> &'static str {
+    if std::path::Path::new("/run/iap2bt/usb-wpa").is_dir() {
+        "/run/iap2bt/usb-wpa"
+    } else {
+        "/var/run/wpa_supplicant"
+    }
+}
+
 /// What the access point is really doing: wpa_supplicant's status, else `iw dev <if> info` (ssid +
 /// channel), else the configured values if iw is missing and the interface is up. LIVI's bring-up
 /// waits until this reports our SSID.
@@ -92,7 +136,7 @@ fn ap_on_air() -> Option<OnAir> {
     // wpa_supplicant's own view first: this bcmdhd never prints a channel for an AP in `iw`
     // (run 4), and the AP is a wpa_supplicant mode=2 network - "mode=AP" + "wpa_state=COMPLETED"
     let st = std::process::Command::new(tool("wpa_cli"))
-        .args(["-p", "/var/run/wpa_supplicant", "-i", &c.wifi_iface, "status"])
+        .args(["-p", wpa_ctrl_dir(), "-i", &c.wifi_iface, "status"])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
@@ -193,6 +237,113 @@ fn ap_has_no_stations(iface: &str) -> bool {
     parse_ap_no_stations(None, Some((out.status.success(), &s)))
 }
 
+fn ap_ready_marker_ok(c: &conf::Conf) -> bool {
+    if std::path::Path::new("/run/iap2bt").is_dir() && c.shim_identity.starts_with("/run/iap2bt/") {
+        std::path::Path::new("/run/iap2bt/ap.ready").exists()
+    } else {
+        true
+    }
+}
+
+fn tcp_table_has_listen_port(table: &str, port: u16) -> bool {
+    let want = format!("{port:04X}");
+    table.lines().skip(1).any(|l| {
+        let mut cols = l.split_whitespace();
+        let _sl = cols.next();
+        let local = cols.next().unwrap_or("");
+        let _rem = cols.next();
+        let state = cols.next().unwrap_or("");
+        state.eq_ignore_ascii_case("0A")
+            && local
+                .rsplit_once(':')
+                .is_some_and(|(_, p)| p.eq_ignore_ascii_case(&want))
+    })
+}
+
+fn airplay_port_listening(ports: &[u32]) -> bool {
+    let check_ports: &[u32] = if ports.is_empty() { &[7000] } else { ports };
+    let tcp = std::fs::read_to_string("/proc/net/tcp").unwrap_or_default();
+    let tcp6 = std::fs::read_to_string("/proc/net/tcp6").unwrap_or_default();
+    check_ports.iter().any(|&p| {
+        let Ok(port) = u16::try_from(p) else { return false };
+        tcp_table_has_listen_port(&tcp, port) || tcp_table_has_listen_port(&tcp6, port)
+    })
+}
+
+fn ap_stack_ready_for_carplay(c: &conf::Conf) -> bool {
+    ap_ready_marker_ok(c)
+        && iface_has_ll6(&c.wifi_iface)
+        && shim_public_key(&c.shim_identity).is_some()
+        && airplay_port_listening(&c.airplay_ports)
+}
+
+fn ap_on_air_for_carplay() -> Option<OnAir> {
+    let c = CONF.get()?;
+    if !ap_stack_ready_for_carplay(c) {
+        return None;
+    }
+    ap_on_air()
+}
+
+/// Disassociate stuck Wi-Fi clients on `iface` when a post-CarPlayStartSession tunnel stalls so
+/// the iPhone cleanly re-associates and re-runs IPv6 ND + DHCP on the immediate retry.
+fn disassociate_ap_clients(iface: &str) {
+    if iface.is_empty() {
+        return;
+    }
+    let usb_wifi_active = std::path::Path::new("/run/iap2bt/usb-wifi").is_dir();
+    let mut macs: Vec<String> = Vec::new();
+    if !usb_wifi_active {
+        if let Ok(out) = std::process::Command::new(tool("wl"))
+            .args(["-i", iface, "assoclist"])
+            .output()
+            && out.status.success()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Some(m) = line.trim().strip_prefix("assoclist ") {
+                    let m = m.trim();
+                    if !m.is_empty() {
+                        macs.push(m.to_string());
+                    }
+                }
+            }
+            for mac in &macs {
+                let _ = std::process::Command::new(tool("wl"))
+                    .args(["-i", iface, "deauthenticate", mac])
+                    .output();
+            }
+            if !macs.is_empty() {
+                log!("recovery: wl deauthenticate {:?} on {iface}", macs);
+                return;
+            }
+        }
+    }
+    if let Ok(out) = std::process::Command::new(tool("iw"))
+        .args(["dev", iface, "station", "dump"])
+        .output()
+        && out.status.success()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some(rest) = line.trim().strip_prefix("Station ") {
+                if let Some(m) = rest.split_whitespace().next() {
+                    macs.push(m.to_string());
+                }
+            }
+        }
+        for mac in &macs {
+            let _ = std::process::Command::new(tool("iw"))
+                .args(["dev", iface, "station", "del", mac])
+                .output();
+            let _ = std::process::Command::new(tool("wpa_cli"))
+                .args(["-p", wpa_ctrl_dir(), "-i", iface, "deauthenticate", mac])
+                .output();
+        }
+        if !macs.is_empty() {
+            log!("recovery: iw/wpa_cli deauthenticate {:?} on {iface}", macs);
+        }
+    }
+}
+
 async fn ap_has_no_stations_async(iface: &str) -> bool {
     if iface.is_empty() {
         return false;
@@ -255,7 +406,7 @@ fn cp_config(c: &conf::Conf) -> CpConfig {
         available_current_ma: 0,
         device_id: c.device_id.clone(),
         ap_mac: None,
-        ap_on_air: Some(ap_on_air),
+        ap_on_air: Some(ap_on_air_for_carplay),
         on_cable: None,
         start_again: None,
         theme: current_ultra_theme(&c.shim_identity),
@@ -1116,7 +1267,7 @@ async fn dial_device_projection(
     chan_tx: &watch::Sender<Option<u16>>,
     known_ports: &mut Vec<String>,
 ) -> DialOutcome {
-    let ap_up = ap_on_air().is_some();
+    let ap_up = ap_on_air().is_some() && ap_ready_marker_ok(c);
     let cp_ready = c.mode.has_carplay()
         && ap_up
         && iface_has_ll6(&c.wifi_iface)
@@ -1287,6 +1438,7 @@ async fn tx_pump(mut rd: ReadHalf<DuplexStream>, mut chan: watch::Receiver<Optio
             if !ok {
                 log!("TX: DROPPED {} bytes", chunk.len());
                 state("tx_fail");
+                break;
             }
         }
     }
@@ -1324,6 +1476,7 @@ fn iface_ipv4(iface: &str) -> Option<std::net::Ipv4Addr> {
 fn aa_network_ready() -> bool {
     let Some(c) = CONF.get() else { return false };
     ap_on_air().is_some()
+        && ap_ready_marker_ok(c)
         && iface_ipv4(&c.wifi_iface).is_some()
         && std::fs::read_to_string("/proc/net/udp").is_ok_and(|t| udp_table_has_port(&t, 67))
 }
@@ -1373,17 +1526,31 @@ async fn receiver_ready(ports: &[u32], shim_pk: &str) -> bool {
     false
 }
 
-/// True once `iface` has an IPv6 link-local (`fe80::`) address, which CarPlayStartSession needs.
+/// Parse `/proc/net/if_inet6` (`addr ifindex plen scope flags dev`) and require a non-tentative
+/// (`(flags & 0x40) == 0`), non-deprecated (`(flags & 0x20) == 0`) `fe80::` link-local address.
+fn if_inet6_has_ready_ll6(text: &str, iface: &str) -> bool {
+    text.lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        let addr = parts.next().unwrap_or("");
+        let _ifindex = parts.next();
+        let _plen = parts.next();
+        let _scope = parts.next();
+        let flags = parts.next().and_then(|f| u32::from_str_radix(f, 16).ok());
+        let dev = parts.next().unwrap_or("");
+        dev == iface
+            && addr.len() >= 4
+            && addr[..4].eq_ignore_ascii_case("fe80")
+            && flags.is_some_and(|f| (f & 0x40) == 0 && (f & 0x20) == 0)
+    })
+}
+
+/// True once `iface` has a non-tentative, non-deprecated IPv6 link-local (`fe80::`) address, which
+/// CarPlayStartSession needs.
 fn iface_has_ll6(iface: &str) -> bool {
     let Ok(text) = std::fs::read_to_string("/proc/net/if_inet6") else {
         return false;
     };
-    text.lines().any(|line| {
-        let mut parts = line.split_whitespace();
-        let addr = parts.next().unwrap_or("");
-        let dev = parts.nth(4).unwrap_or("");
-        dev == iface && addr.len() >= 4 && addr[..4].eq_ignore_ascii_case("fe80")
-    })
+    if_inet6_has_ready_ll6(&text, iface)
 }
 
 /// A source_version set in the config (the script's 950.7.1) wins over what the receiver reports.
@@ -1424,11 +1591,11 @@ async fn fill_receiver(cp: &mut CpConfig, ports: &[u32], iface: &str, shim: &str
     // `deviceID` libcpaac.so injects into `/info`), both fields CarPlayStartSession needs are ready
     // without blocking on mDNS timeouts or hitting libAirPlay's idle `455 Method Not Valid`.
     if !cp.public_key.is_empty() && cp.device_id.is_some() {
+        let pk_prefix: String = cp.public_key.chars().take(16).collect();
         let summary = format!(
-            "receiver identity ready from shim + {iface}: port={} device_id={:?} pk={}...",
+            "receiver identity ready from shim + {iface}: port={} device_id={:?} pk={pk_prefix}...",
             cp.airplay_port,
-            cp.device_id,
-            &cp.public_key[..16.min(cp.public_key.len())]
+            cp.device_id
         );
         if summary != *last {
             log!("{summary}");
@@ -1508,9 +1675,9 @@ async fn run(mut c: conf::Conf) {
             );
         }
     }
-    let (hud_prof, _) = hud::detect_profile(&c.hud_profile, &c.name);
-    let is_2d = hud_prof == hud::Profile::Classic2D;
-    let ev_profile = ev::EvProfile::from_conf(&c, is_2d);
+    let detected_name = c.detected_name.as_deref().unwrap_or("");
+    let (hud_prof, _) = hud::detect_profile(&c.hud_profile, detected_name);
+    let ev_profile = ev::EvProfile::from_conf(&c, hud_prof);
     let ev_models = ev::EvModels::for_profile(&ev_profile);
 
     let id = identity(&c, &ev_profile);
@@ -1587,14 +1754,15 @@ async fn run(mut c: conf::Conf) {
     let Some(conn) = bus(&c).await else {
         log!("FATAL: no session bus");
         state("bus_fail");
-        return;
+        std::process::exit(1);
     };
     let objs = wait_for_adapter(&conn).await;
-    let adapters: Vec<_> = objs.iter().filter(|o| o.has("ListenSPP")).cloned().collect();
+    let mut known_vbtd_pid = vbtd::vbtd_pid();
+    let mut adapters: Vec<_> = objs.iter().filter(|o| o.has("ListenSPP")).cloned().collect();
     if adapters.is_empty() {
         log!("FATAL: no vbtd object offers ListenSPP");
         state("no_adapter");
-        return;
+        std::process::exit(1);
     }
     state("adapter_found");
     for (uuid, name) in &c.listen {
@@ -1602,6 +1770,7 @@ async fn run(mut c: conf::Conf) {
             // vbtd only refuses a repeat while an earlier call is still in flight (5 s), and it
             // answers at once, so retrying quickly is safe. At boot the first call can come ~0.1 s
             // before vbtd's SPP layer is enabled: Ok(7) (cold start 2026-11-28).
+            let mut listened_ok = false;
             for attempt in 0..120 {
                 let r = vbtd::call_i32(&conn, a, "ListenSPP", &(uuid.as_str(), name.as_str())).await;
                 if r == Ok(0) || attempt % 20 == 0 {
@@ -1609,9 +1778,15 @@ async fn run(mut c: conf::Conf) {
                 }
                 if r == Ok(0) {
                     state(&format!("listen_ok {name}"));
+                    listened_ok = true;
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            if !listened_ok {
+                log!("FATAL: ListenSPP({uuid}, {name}) on {} failed after 120 attempts", a.path);
+                state("listen_fail");
+                std::process::exit(1);
             }
         }
     }
@@ -1643,7 +1818,7 @@ async fn run(mut c: conf::Conf) {
     if let Err(e) = fifo::spawn(&c.fifo, rec_tx) {
         log!("FATAL: open {}: {e}", c.fifo);
         state("fifo_fail");
-        return;
+        std::process::exit(1);
     }
     log!("reading {} - waiting for phone (mode={:?})", c.fifo, c.mode);
     state("waiting_for_phone");
@@ -1830,7 +2005,9 @@ async fn run(mut c: conf::Conf) {
     // them up; LIVI's tunnel link settings
     let tun_link = LinkConfig { max_outstanding: 4, control_version: 2, zero_ack: true, ..Default::default() };
     let (tun_tx, mut tun_rx) = mpsc::unbounded_channel::<tunnel::Up>();
+    let (tun_end_tx, mut tun_end_rx) = mpsc::unbounded_channel::<u64>();
     let (tev_tx, mut tev_rx) = mpsc::channel::<BringupEvent>(64);
+    let mut shutdown_rx = install_shutdown_signal_pipe();
     let mut tun_down: Option<mpsc::Sender<Vec<u8>>> = None;
     if c.mode.has_carplay() {
         if std::path::Path::new(&c.tunnel_up).exists() && std::path::Path::new(&c.tunnel_down).exists() {
@@ -1847,7 +2024,7 @@ async fn run(mut c: conf::Conf) {
     }
     let mut tun: Option<WriteHalf<DuplexStream>> = None;
     let mut tun_n = 0u64;
-    let mut hud = hud::Hud::new_for_car(&c.hud_tty, &c.hud_profile, &c.name);
+    let mut hud = hud::Hud::new_for_car(&c.hud_tty, &c.hud_profile, c.detected_name.as_deref().unwrap_or(""));
     hud.units = hud::Units::parse(&c.hud_units);
     hud.own = c.hud_own.clone();
     let mut precond = precond::Precond::default();
@@ -1881,6 +2058,28 @@ async fn run(mut c: conf::Conf) {
         };
         tokio::select! {
             biased;
+            _ = async {
+                if let Some(ref mut rx) = shutdown_rx {
+                    let mut b = [0u8; 1];
+                    let _ = rx.read(&mut b).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                log!("received shutdown signal - cleaning up HUD and vbtd state");
+                hud.end("daemon shutting down");
+                set_vbtd_aa_projection_state(&conn, &adapters, &mut vbtd_aa_proj_mac, None, false).await;
+                set_vbtd_autoconnect_paused(
+                    &conn,
+                    &adapters,
+                    &mut vbtd_autoconnect_paused,
+                    false,
+                    "daemon shutting down",
+                )
+                .await;
+                state("shutdown");
+                return;
+            }
             Some(rec) = rec_rx.recv() => {
                 if rec.event != 3 {
                     // markers from the vbtd tap: 0xF0 = channel opened + RX-ready sent (offset field
@@ -1973,9 +2172,7 @@ async fn run(mut c: conf::Conf) {
                                 continue;
                             }
 
-                            if let Some(m) = incoming_mac {
-                                active_bt_mac = Some(m);
-                            }
+                            active_bt_mac = incoming_mac;
                             bt_watch.cancel_pending();
                             pending_uipc_ch = None;
 
@@ -2148,6 +2345,7 @@ async fn run(mut c: conf::Conf) {
                 // iAP2 resync and blasting FF 55 02 00 EE 10 at the Android phone.
                 if c.mode.has_aa()
                     && aa_sess.is_none()
+                    && session.is_none()
                     && aa::classify_bytes(&rec.data) == Some(aa::SppProto::AndroidAuto)
                 {
                     if let Some(m) = active_bt_mac.as_deref() {
@@ -2335,9 +2533,12 @@ async fn run(mut c: conf::Conf) {
                             cp.public_key = pk;
                         }
                     }
+                    let tun_end_tx = tun_end_tx.clone();
+                    let my_tun_n = tun_n;
                     tokio::spawn(async move {
                         run_accessory(ev::EvChannel::new(channel, ev_models), auth, id, cp, tev_tx, vfeed).await;
-                        log!("tunnel: iAP2 session T{tun_n} ended");
+                        log!("tunnel: iAP2 session T{my_tun_n} ended");
+                        let _ = tun_end_tx.send(my_tun_n);
                     });
                     tun = Some(wr);
                     set_vbtd_autoconnect_paused(
@@ -2397,10 +2598,36 @@ async fn run(mut c: conf::Conf) {
                     }
                 }
             },
+            Some(ended_tun) = tun_end_rx.recv() => {
+                if ended_tun != tun_n || tun.is_none() {
+                    continue;
+                }
+                log!("tunnel: iAP2 session T{ended_tun} exited without Up::End - cleaning up");
+                if let Some(mut old) = tun.take() {
+                    let _ = old.shutdown().await;
+                }
+                state("tunnel_end");
+                hud.end("CarPlay tunnel session exited");
+                resyncs = 0;
+                dropped_idle = 0;
+                if !aa_was_active {
+                    set_vbtd_autoconnect_paused(
+                        &conn,
+                        &adapters,
+                        &mut vbtd_autoconnect_paused,
+                        false,
+                        "Wireless CarPlay tunnel task exited",
+                    )
+                    .await;
+                }
+                bt_watch.on_tunnel_end(Instant::now());
+            }
             Some(ev) = ev_rx.recv() => {
                 match &ev {
                     BringupEvent::Incoming { msg_id, frame } => {
-                        log!("iAP2 <- 0x{msg_id:04X} ({} bytes)", frame.len());
+                        if *msg_id != 0x5001 || std::path::Path::new("/run/iap2bt/cpaac.diag").exists() {
+                            log!("iAP2 <- 0x{msg_id:04X} ({} bytes)", frame.len());
+                        }
                         hud.on_frame(frame);
                         np.on_frame(*msg_id, frame);
                     }
@@ -2433,7 +2660,9 @@ async fn run(mut c: conf::Conf) {
             Some(ev) = tev_rx.recv() => {
                 match &ev {
                     BringupEvent::Incoming { msg_id, frame } => {
-                        log!("tunnel iAP2 <- 0x{msg_id:04X} ({} bytes)", frame.len());
+                        if *msg_id != 0x5001 || std::path::Path::new("/run/iap2bt/cpaac.diag").exists() {
+                            log!("tunnel iAP2 <- 0x{msg_id:04X} ({} bytes)", frame.len());
+                        }
                         hud.on_frame(frame);
                         np.on_frame(*msg_id, frame);
                     }
@@ -2776,6 +3005,65 @@ async fn run(mut c: conf::Conf) {
                 if bt_guard_ticks % 25 == 0 {
                     let (soc, temp_c) = ev::battery_now();
                     precond.poll(hud.next_charger(), soc, temp_c);
+                    if let Some(cur_pid) = vbtd::vbtd_pid() {
+                        if known_vbtd_pid != Some(cur_pid) {
+                            log!(
+                                "vbtd restarted (pid {:?} -> {cur_pid}) - removing stale txlock and re-registering SPP",
+                                known_vbtd_pid
+                            );
+                            known_vbtd_pid = Some(cur_pid);
+                            let _ = std::fs::remove_file("/run/iap2bt/txlock");
+                            let fresh_objs = vbtd::discover(&conn, cur_pid).await;
+                            let fresh_adapters: Vec<_> =
+                                fresh_objs.iter().filter(|o| o.has("ListenSPP")).cloned().collect();
+                            if !fresh_adapters.is_empty() {
+                                adapters = fresh_adapters;
+                                bt_devs = fresh_objs.iter().filter(|o| is_dev(o)).cloned().collect();
+                                for (uuid, name) in &c.listen {
+                                    for a in &adapters {
+                                        for attempt in 0..20 {
+                                            let r = vbtd::call_i32(
+                                                &conn,
+                                                a,
+                                                "ListenSPP",
+                                                &(uuid.as_str(), name.as_str()),
+                                            )
+                                            .await;
+                                            if r == Ok(0) {
+                                                log!(
+                                                    "vbtd restart: ListenSPP({uuid}, {name}) on {} ok (attempt {attempt})",
+                                                    a.path
+                                                );
+                                                break;
+                                            }
+                                            tokio::time::sleep(Duration::from_millis(200)).await;
+                                        }
+                                    }
+                                }
+                                if vbtd_autoconnect_paused {
+                                    vbtd_autoconnect_paused = false;
+                                    set_vbtd_autoconnect_paused(
+                                        &conn,
+                                        &adapters,
+                                        &mut vbtd_autoconnect_paused,
+                                        true,
+                                        "re-applied after vbtd restart",
+                                    )
+                                    .await;
+                                }
+                                if let Some(mac) = vbtd_aa_proj_mac.take() {
+                                    set_vbtd_aa_projection_state(
+                                        &conn,
+                                        &adapters,
+                                        &mut vbtd_aa_proj_mac,
+                                        Some(&mac),
+                                        true,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                    }
                 }
                 if bt_guard_ticks % 25 == 0 && (tun.is_some() || aa_was_active) {
                     ensure_vbtd_autoconnect_paused(
@@ -2987,6 +3275,15 @@ async fn run(mut c: conf::Conf) {
                              old.sid, old.started_at.elapsed().as_secs_f32(), old.start_sent);
                         state("session_timeout");
                         let _ = old.wr.shutdown().await;
+                        if old.start_sent {
+                            let _ = aa::request_ctrl_disconnect(
+                                &c.cp_ctrl_sock,
+                                "CarPlay (stalled after CarPlayStartSession)",
+                            )
+                            .await;
+                            let iface = c.wifi_iface.clone();
+                            tokio::task::spawn_blocking(move || disassociate_ap_clients(&iface));
+                        }
                         resyncs = 0;
                         dropped_idle = 0;
                         bt_watch.on_bringup_failed(Instant::now());
@@ -3247,7 +3544,7 @@ const DEFAULT_BT_RECONNECT_DELAY_SECS: u64 = 1;
 const TUNNEL_END_COOLDOWN_SECS: u64 = 3;
 const HANDOVER_WAIT_SECS: u64 = 15;
 const BT_BRINGUP_TIMEOUT_SECS: u64 = 45;
-const BT_POST_START_TIMEOUT_SECS: u64 = 60;
+const BT_POST_START_TIMEOUT_SECS: u64 = 20;
 const BT_RETRY_MAX: u8 = 4;
 const BT_RETRY_INTERVAL_SECS: u64 = 5;
 const BT_DEFER_SECS: u64 = 1;
@@ -3542,7 +3839,7 @@ async fn main() {
         "run" => run(c).await,
         "mfi-test" => drop(open_mfi(&c)),
         "hud-demo" => {
-            let mut hud = hud::Hud::new_for_car(&c.hud_tty, &c.hud_profile, &c.name);
+            let mut hud = hud::Hud::new_for_car(&c.hud_tty, &c.hud_profile, c.detected_name.as_deref().unwrap_or(""));
             hud.units = hud::Units::parse(&c.hud_units);
             hud.own = c.hud_own.clone();
             for (ms, frame) in hud::demo_route() {
@@ -4117,5 +4414,26 @@ mod tests {
         assert!(super::vbtd_autoconnect_needs_reenforce(true, Some(true)));
         assert!(!super::vbtd_autoconnect_needs_reenforce(true, Some(false)));
         assert!(!super::vbtd_autoconnect_needs_reenforce(true, None));
+    }
+
+    #[test]
+    fn if_inet6_rejects_tentative_and_deprecated_ll6_and_tcp_listen_parses() {
+        // Tentative DAD (0x40 / 0xc0) and deprecated (0x20) must be rejected
+        let tentative = "fe80000000000000aabbccfffeedbeef 05 40 20 40 wlan0\n";
+        let tentative_perm = "fe80000000000000aabbccfffeedbeef 05 40 20 c0 wlan0\n";
+        let deprecated = "fe80000000000000aabbccfffeedbeef 05 40 20 20 wlan0\n";
+        let ready = "fe80000000000000aabbccfffeedbeef 05 40 20 80 wlan0\n";
+        assert!(!super::if_inet6_has_ready_ll6(tentative, "wlan0"));
+        assert!(!super::if_inet6_has_ready_ll6(tentative_perm, "wlan0"));
+        assert!(!super::if_inet6_has_ready_ll6(deprecated, "wlan0"));
+        assert!(super::if_inet6_has_ready_ll6(ready, "wlan0"));
+        assert!(!super::if_inet6_has_ready_ll6(ready, "eth0"));
+
+        // /proc/net/tcp LISTEN (0A) on port 7000 (0x1B58)
+        let tcp = "  sl  local_address rem_address   st tx_queue rx_queue\n\
+                     0: 00000000:1B58 00000000:0000 0A 00000000:00000000\n\
+                     1: 0100007F:1B59 0100007F:C000 01 00000000:00000000\n";
+        assert!(super::tcp_table_has_listen_port(tcp, 7000));
+        assert!(!super::tcp_table_has_listen_port(tcp, 7001));
     }
 }

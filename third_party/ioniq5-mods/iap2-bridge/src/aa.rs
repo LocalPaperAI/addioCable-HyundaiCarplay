@@ -204,7 +204,8 @@ pub fn classify_bytes(data: &[u8]) -> Option<SppProto> {
         if msg_hi == 0x00
             && (1..=7).contains(&msg_id)
             && payload_len <= 1024
-            && (data.len() == 4 + payload_len || (payload_len >= 2 && data.len() > 4))
+            && data.len() == 4 + payload_len
+            && (payload_len >= 2 || msg_id == 2)
         {
             return Some(SppProto::AndroidAuto);
         }
@@ -1001,9 +1002,11 @@ mod tests {
         // Empty payload WPP frame (e.g. WifiInfoRequest len=0)
         assert_eq!(classify_bytes(&[0x00, 0x00, 0x00, 0x02]), Some(SppProto::AndroidAuto));
 
-        // Random noise / invalid msg_id
+        // Random noise / invalid msg_id / length mismatch (mid-stream iAP2 chunk must not match WPP)
         assert_eq!(classify_bytes(&[0x00, 0x02, 0x00, 0x00, 0x01, 0x02]), None);
         assert_eq!(classify_bytes(&[0x00, 0x02, 0x00, 0x08, 0x01, 0x02]), None);
+        assert_eq!(classify_bytes(&[0x00, 0x04, 0x00, 0x01, 0x08, 0x01, 0x10, 0x01, 0xFF]), None);
+        assert_eq!(classify_bytes(&[0x00, 0x01, 0x00, 0x01, 0x08]), None);
         assert_eq!(classify_bytes(&[0x12, 0x34, 0x56, 0x78]), None);
         assert_eq!(classify_bytes(&[0x01, 0x02]), None);
     }

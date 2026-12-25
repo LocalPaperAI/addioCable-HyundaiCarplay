@@ -4,7 +4,7 @@
 //! ephemeral port, so mdnsd answers us directly) out of the AP interface and to loopback, and read
 //! the TXT + SRV records back.
 
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
@@ -42,7 +42,10 @@ pub fn query(iface_ip: Option<Ipv4Addr>) -> Result<Found, String> {
             }
             last_send = Instant::now();
         }
-        let Ok((n, _)) = sock.recv_from(&mut buf) else { continue };
+        let Ok((n, src)) = sock.recv_from(&mut buf) else { continue };
+        if !is_allowed_source(src, iface_ip) {
+            continue;
+        }
         parse_response(&buf[..n], &mut found);
         if found.device_id.is_some() && found.public_key.is_some() {
             return Ok(found);
@@ -52,6 +55,17 @@ pub fn query(iface_ip: Option<Ipv4Addr>) -> Result<Found, String> {
         Err("no _airplay._tcp answer (tried loopback and the AP interface)".into())
     } else {
         Ok(found)
+    }
+}
+
+fn is_allowed_source(src: SocketAddr, iface_ip: Option<Ipv4Addr>) -> bool {
+    match src {
+        SocketAddr::V4(v4) => {
+            let ip = *v4.ip();
+            ip.is_loopback()
+                || iface_ip.is_some_and(|iface| ip.octets()[..3] == iface.octets()[..3])
+        }
+        SocketAddr::V6(v6) => v6.ip().is_loopback(),
     }
 }
 
@@ -135,9 +149,11 @@ fn parse_response(msg: &[u8], out: &mut Found) {
                     let kv = String::from_utf8_lossy(s).to_string();
                     if let Some((k, v)) = kv.split_once('=') {
                         match k.to_ascii_lowercase().as_str() {
-                            "deviceid" => out.device_id = Some(v.to_string()),
-                            "pk" => out.public_key = Some(v.to_string()),
-                            "srcvers" => out.source_version = Some(v.to_string()),
+                            "deviceid" if !v.is_empty() && v.is_ascii() => out.device_id = Some(v.to_string()),
+                            "pk" if !v.is_empty() && v.is_ascii() && v.bytes().all(|b| !b.is_ascii_control()) => {
+                                out.public_key = Some(v.to_string())
+                            }
+                            "srcvers" if !v.is_empty() && v.is_ascii() => out.source_version = Some(v.to_string()),
                             _ => {}
                         }
                     }
@@ -147,5 +163,63 @@ fn parse_response(msg: &[u8], out: &mut Found) {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allowed_source_accepts_loopback_and_ap_subnet_only() {
+        let ap = Some(Ipv4Addr::new(10, 42, 0, 1));
+        assert!(is_allowed_source(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5353)), ap));
+        assert!(is_allowed_source(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 42, 0, 1), 5353)), ap));
+        assert!(is_allowed_source(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 42, 0, 100), 5353)), ap));
+        assert!(!is_allowed_source(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 5), 5353)), ap));
+        assert!(!is_allowed_source(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 42, 1, 100), 5353)), ap));
+        assert!(is_allowed_source(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5353)), None));
+        assert!(!is_allowed_source(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 42, 0, 100), 5353)), None));
+    }
+
+    #[test]
+    fn parse_response_requires_qr_bit_and_valid_ascii_pk() {
+        // Build minimal DNS response with one TXT record for test._airplay._tcp.local
+        let build = |qr: u8, txt_entries: &[&[u8]]| -> Vec<u8> {
+            let mut m = vec![0x00, 0x00, qr, 0x00, 0, 0, 0, 1, 0, 0, 0, 0];
+            for lbl in ["test", "_airplay", "_tcp", "local"] {
+                m.push(lbl.len() as u8);
+                m.extend_from_slice(lbl.as_bytes());
+            }
+            m.push(0);
+            let mut rdata = Vec::new();
+            for e in txt_entries {
+                rdata.push(e.len() as u8);
+                rdata.extend_from_slice(e);
+            }
+            m.extend_from_slice(&[0, 16, 0, 1, 0, 0, 0, 60]); // TXT, IN, TTL=60
+            m.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            m.extend_from_slice(&rdata);
+            m
+        };
+        // Query (QR=0) is ignored
+        let mut f = Found::default();
+        parse_response(&build(0x00, &[b"pk=abcdef0123456789"]), &mut f);
+        assert!(f.public_key.is_none());
+
+        // Non-ASCII or empty pk is rejected
+        let mut f = Found::default();
+        parse_response(&build(0x84, &[b"pk=", b"deviceid=AA:BB:CC:DD:EE:FF"]), &mut f);
+        assert!(f.public_key.is_none());
+        assert_eq!(f.device_id.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
+
+        let mut f = Found::default();
+        parse_response(&build(0x84, &[b"pk=\xc3\xa9abc"]), &mut f);
+        assert!(f.public_key.is_none());
+
+        // Valid ASCII pk is accepted
+        let mut f = Found::default();
+        parse_response(&build(0x84, &[b"pk=0123456789abcdef"]), &mut f);
+        assert_eq!(f.public_key.as_deref(), Some("0123456789abcdef"));
     }
 }

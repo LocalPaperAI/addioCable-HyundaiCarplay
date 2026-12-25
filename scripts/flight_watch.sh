@@ -24,7 +24,15 @@ PIDF=$R/flightwatch.pid
 DBUS_PIDF=$R/flightwatch-dbus.pid
 DBUS_LOG=$W/dbus-events.log
 TELEM=$W/telemetry.tsv
-WPA_CTRL=/var/run/wpa_supplicant
+wpa_ctrl_dir() {
+	if [ -e /var/run/wpa_supplicant/wlan0 ]; then
+		echo /var/run/wpa_supplicant
+	elif [ -d "$R/usb-wpa" ]; then
+		echo "$R/usb-wpa"
+	else
+		echo /var/run/wpa_supplicant
+	fi
+}
 
 mkdir -p "$OM" "$R" "$W" 2>/dev/null
 
@@ -63,7 +71,7 @@ usb_mounts() {
 
 # Broadcom bcmdhd SoftAP returns -23 (BCME_UNSUPPORTED) on `iw dev wlan0 station dump` (#61).
 is_bcmdhd_ap() {
-	[ ! -d "$R/usb-wifi" ] && [ -d /sys/module/bcmdhd ]
+	[ ! -d "$R/usb-wpa" ] && [ ! -f "$R/usb.active" ] && [ -d /sys/module/bcmdhd ]
 }
 
 count_est_tcp() {
@@ -285,7 +293,7 @@ record_event() {
 		echo "  vbtd: ${_vbp:-NONE}  micommanager: ${_mmp:-NONE} (hudshim=$([ -n "$_mmp" ] && grep -q 'libdlt.real.so' "/proc/$_mmp/maps" 2>/dev/null && echo ON || echo off))  dashcam: ${_dcp:-none} (rss=$(proc_rss_kb "$_dcp")KB)  AppCamera: ${_cam:-none}"
 		free 2>/dev/null | sed 's/^/  /'
 		echo "-- Wi-Fi (wlan0) & RF --"
-		wpa_cli -p "$WPA_CTRL" -i wlan0 status 2>/dev/null | grep -E '^(wpa_state|freq|ssid|bssid|ip_address)=' | tr '\n' ' '; echo ""
+		wpa_cli -p "$(wpa_ctrl_dir)" -i wlan0 status 2>/dev/null | grep -E '^(wpa_state|freq|ssid|bssid|ip_address)=' | tr '\n' ' '; echo ""
 		if ! is_proj_streaming; then
 			echo "  chanspec=$(wl_q chanspec) chanim_mode=$(wl_q chanim_mode) mpc=$(wl_q mpc) wme_apsd=$(wl_q wme_apsd) scansuppress=$(wl_q scansuppress)"
 			command -v wl >/dev/null 2>&1 && wl -i wlan0 chanim_stats 2>/dev/null | head -n 5 | sed 's/^/  /'
@@ -359,7 +367,7 @@ prev_bt_pid=$(cat "$R/pid" 2>/dev/null); [ -n "$prev_bt_pid" ] && ! kill -0 "$pr
 prev_vbtd_pid=$(pidof vbtd vbtd-51 vbtd-63 2>/dev/null | awk '{print $1}')
 prev_dc_pid=$(pidof dashcam 2>/dev/null | awk '{print $1}')
 prev_state=$(grep -v '^tap_event' "$R/state" 2>/dev/null | tail -n 1)
-prev_wpa=$(wpa_cli -p "$WPA_CTRL" -i wlan0 status 2>/dev/null)
+prev_wpa=$(wpa_cli -p "$(wpa_ctrl_dir)" -i wlan0 status 2>/dev/null)
 prev_wpa_state=$(printf '%s\n' "$prev_wpa" | sed -n 's/^wpa_state=//p' | head -n 1)
 prev_freq=$(printf '%s\n' "$prev_wpa" | sed -n 's/^freq=//p' | head -n 1)
 prev_ll6=$(ip -6 addr show dev wlan0 2>/dev/null | grep -c 'scope link' || true)
@@ -492,7 +500,7 @@ while :; do
 		wpa_state=${prev_wpa_state:-COMPLETED}
 		freq=${prev_freq:-0}
 	else
-		wpa=$(wpa_cli -p "$WPA_CTRL" -i wlan0 status 2>/dev/null)
+		wpa=$(wpa_cli -p "$(wpa_ctrl_dir)" -i wlan0 status 2>/dev/null)
 		wpa_state=$(printf '%s\n' "$wpa" | sed -n 's/^wpa_state=//p' | head -n 1)
 		freq=$(printf '%s\n' "$wpa" | sed -n 's/^freq=//p' | head -n 1)
 		if [ "$wpa_state" != "$prev_wpa_state" ]; then

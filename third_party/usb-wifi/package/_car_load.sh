@@ -43,7 +43,15 @@ usb_wifi_load() {
         grep -q '^cfg80211 ' /proc/modules || modprobe cfg80211 2>/dev/null || :
         if [ "$_uw_module" = rt2800usb ]; then
             grep -q '^arc4 ' /proc/modules || modprobe arc4 2>/dev/null || :
-            for _dep in $_deps; do _uw_insert "$1" "$_dep" || return 1; done
+            for _dep in $_deps; do
+                if [ "$_dep" = rt2800usb ]; then
+                    _uw_insert "$1" "$_dep" nohwcrypt=1 || return 1
+                else
+                    _uw_insert "$1" "$_dep" || return 1
+                fi
+            done
+        elif [ "$_uw_module" = 8821au ] || [ "$_uw_module" = 88x2bu ]; then
+            _uw_insert "$1" "$_uw_module" "rtw_country_code=$2" rtw_power_mgnt=0 rtw_ips_mode=0 || return 1
         else
             _uw_insert "$1" "$_uw_module" "rtw_country_code=$2" || return 1
         fi

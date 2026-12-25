@@ -72,15 +72,18 @@ fi
 cp "$IAP" "$B/iap2bt"
 
 # 3. libcpaac.so (builds automatically via build-socketonly-shim.sh if CPINC is not provided)
+CPAAC_OUT="$D/out/cpaac-sock"
 if [ -z "${CPINC:-}" ] && [ "${ALLOW_VIDEO_ONLY:-0}" != "1" ]; then
-  if [ ! -s "/tmp/cpaac-sock/libcpaac.so" ] || [ ! -s "/tmp/cpaac-sock/cpaac.inc" ] || \
-     [ "$D/../../vendor/cpaac.c" -nt "/tmp/cpaac-sock/libcpaac.so" ] || \
-     [ "$D/../../vendor/aawireless.c" -nt "/tmp/cpaac-sock/libcpaac.so" ] || \
-     [ "$D/../../vendor/aawireless.h" -nt "/tmp/cpaac-sock/libcpaac.so" ]; then
+  if [ ! -s "$CPAAC_OUT/libcpaac.so" ] || [ ! -s "$CPAAC_OUT/cpaac.inc" ] || \
+     [ "$D/../../vendor/cpaac.c" -nt "$CPAAC_OUT/libcpaac.so" ] || \
+     [ "$D/../../vendor/aawireless.c" -nt "$CPAAC_OUT/libcpaac.so" ] || \
+     [ "$D/../../vendor/aawireless.h" -nt "$CPAAC_OUT/libcpaac.so" ] || \
+     [ "$D/build_cpaac_zig.sh" -nt "$CPAAC_OUT/libcpaac.so" ] || \
+     [ "$D/../../scripts/build-socketonly-shim.sh" -nt "$CPAAC_OUT/libcpaac.so" ]; then
     echo "building libcpaac.so..."
-    "$D/../../scripts/build-socketonly-shim.sh"
+    OUT="$CPAAC_OUT" "$D/../../scripts/build-socketonly-shim.sh"
   fi
-  CPINC="/tmp/cpaac-sock/cpaac.inc"
+  CPINC="$CPAAC_OUT/cpaac.inc"
 fi
 
 if [ -n "${CPINC:-}" ] && [ -s "$CPINC" ]; then
@@ -143,10 +146,10 @@ psha_vbtd63=$(sed -n 's/^VBTD_VBTD63_PATCHED_SHA=//p' "$PATCH_VBTD63_INC" | head
 grep -q "VBTD_PATCHED_SHA=${psha_260128}" "$B/iap2_bridge.sh" || { echo "missing 260128 patched vbtd sha" >&2; exit 1; }
 grep -q "VBTD_260820_PATCHED_SHA=${psha_260820}" "$B/iap2_bridge.sh" || { echo "missing 260820 patched vbtd sha" >&2; exit 1; }
 grep -q "VBTD_VBTD63_PATCHED_SHA=${psha_vbtd63}" "$B/iap2_bridge.sh" || { echo "missing vbtd-63 patched vbtd sha" >&2; exit 1; }
-grep -qE "ssid=\"$SSID\"|SSID=$SSID" "$B/iap2_bridge.sh" || { echo "ssid not embedded" >&2; exit 1; }
+grep -qF "SSID=$SSID;" "$B/iap2_bridge.sh" || grep -qF "SSID='$SSID';" "$B/iap2_bridge.sh" || grep -qE "ssid=\"$SSID\"|SSID=.*$SSID" "$B/iap2_bridge.sh" || { echo "ssid not embedded" >&2; exit 1; }
 
 if [ "${PUBLIC_RELEASE:-0}" = "1" ]; then
-  grep -q 'PSK=__AUTO_PER_CAR_PSK__' "$B/iap2_bridge.sh" || { echo "PUBLIC_RELEASE missing __AUTO_PER_CAR_PSK__" >&2; exit 1; }
+  grep -qE "PSK=(')?__AUTO_PER_CAR_PSK__(')?" "$B/iap2_bridge.sh" || { echo "PUBLIC_RELEASE missing __AUTO_PER_CAR_PSK__" >&2; exit 1; }
 fi
 
 cat > "$B/DEPLOY.md" <<EOF

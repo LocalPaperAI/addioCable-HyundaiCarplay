@@ -71,7 +71,10 @@ def main():
           f"{' + %d x 10s windows' % len(windows) if windows else ''}")
     if jumps:
         span = jumps[-1][0] - jumps[0][0]
-        print(f"rate: {len(jumps) / span:.3f} jumps/s over {span:.0f} s")
+        if span > 0:
+            print(f"rate: {len(jumps) / span:.3f} jumps/s over {span:.0f} s")
+        else:
+            print(f"rate: n/a ({len(jumps)} jump(s) at t={jumps[0][0]:.1f} s)")
         mags = [abs(d) for _, d in jumps]
         print(f"jump size: median {statistics.median(mags):.1f} ms, max {max(mags):.1f} ms, "
               f"backward {sum(1 for _, d in jumps if d < 0)}/{len(jumps)}")

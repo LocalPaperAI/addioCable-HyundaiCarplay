@@ -55,11 +55,9 @@ for _cf in "$RW_OM/iap2/boot.conf" "$RW_OM/iap2/boot-ap.conf"; do
 		-e 's/^[[:space:]]*psk="*\([^"]*\)"*$/\1/p' "$_cf" 2>/dev/null | head -n 1)
 	[ -n "$_p" ] && add_secret "$_p"
 done
-export ADDIO_SECRETS
-
 # ---- Privacy & secret redaction helper (POSIX / BusyBox 1.23 awk compatible: no {m,n}) -----
 redact_stream() {
-	awk '
+	ADDIO_SECRETS="$ADDIO_SECRETS" awk '
 	BEGIN {
 		n_sec = split(ENVIRON["ADDIO_SECRETS"], sec, "\n")
 		for (i = 32; i < 127; i++) ord[sprintf("%c", i)] = sprintf("%02x", i)
@@ -161,7 +159,7 @@ redact_stream() {
 	}
 	function mask_hex12_macs(str,    out, m, h, low) {
 		out = ""
-		while (match(str, "(bt_mac=|mac=|bssid=|device_id=|Device ID is 0x|ID: |0x)" hex12_re)) {
+		while (match(str, "(bt_mac=0x|bt_mac=|mac=0x|mac=|bssid=0x|bssid=|device_id=0x|device_id=|Device ID is 0x|ID: )" hex12_re)) {
 			m = substr(str, RSTART, RLENGTH)
 			if (substr(str, RSTART + RLENGTH, 1) ~ /[0-9A-Fa-f]/) {
 				out = out substr(str, 1, RSTART + RLENGTH - 1)
@@ -559,7 +557,12 @@ redact_file() {
 	echo ""
 
 	echo "== Wi-Fi & RF =="
-	command -v wpa_cli >/dev/null 2>&1 && { echo "-- wpa_cli status --"; wpa_cli -p /var/run/wpa_supplicant -i wlan0 status 2>&1 || true; }
+	if command -v wpa_cli >/dev/null 2>&1; then
+		_wctrl=/var/run/wpa_supplicant
+		[ -e "$_wctrl/wlan0" ] || { [ -d "$RUN_DIR/usb-wpa" ] && _wctrl="$RUN_DIR/usb-wpa"; }
+		echo "-- wpa_cli status ($_wctrl) --"
+		wpa_cli -p "$_wctrl" -i wlan0 status 2>&1 || true
+	fi
 	command -v iw >/dev/null 2>&1 && {
 		echo "-- iw dev wlan0 info --"; iw dev wlan0 info 2>&1 || true
 		echo "-- iw dev wlan0 station dump --"; iw dev wlan0 station dump 2>&1 || true

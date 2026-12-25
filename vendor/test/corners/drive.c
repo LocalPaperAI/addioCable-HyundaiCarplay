@@ -39,7 +39,7 @@ int main(int argc, char **argv)
 		void *feats = NULL, *k = CFStringCreateWithCString(NULL, "features", 0x08000100), *resp = NULL;
 		for (int i = 3; i < argc; i++) CFArrayEnsureCreatedAndAppendCString(&feats, argv[i], (size_t)-1);
 		if (feats) CFDictionarySetValue(req, k, feats);
-		if (AirPlayReceiverSessionSetup(NULL, req, &resp) || !resp) return 3;
+		if (AirPlayReceiverSessionSetup((void *)(uintptr_t)1, req, &resp) || !resp) return 3;
 		save(argv[2], resp);
 		CFRelease(resp); CFRelease(req); CFRelease(k); if (feats) CFRelease(feats);
 	}

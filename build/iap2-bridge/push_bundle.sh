@@ -5,7 +5,7 @@
 set -eu
 HOST=${HOST:?usage: HOST=<ssh-user>@<unit> PORT=2222 $0}; PORT=${PORT:-2222}
 B=$(cd "$(dirname "$0")" && pwd)/bundle
-SSH="ssh -p $PORT -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=8 $HOST"
+SSH="ssh -p $PORT -o StrictHostKeyChecking=accept-new -o ConnectTimeout=8 $HOST"
 SSID=$(sed -n 's/^SSID=\([^;]*\);.*/\1/p' "$B/iap2_bridge.sh" | head -n 1)
 [ -n "$SSID" ] || { echo "could not read SSID from $B/iap2_bridge.sh" >&2; exit 1; }
 PSK=$(cat "$(dirname "$0")/AP.txt")

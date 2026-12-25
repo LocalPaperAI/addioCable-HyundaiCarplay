@@ -8,7 +8,7 @@ set -eu
 D=$(cd "$(dirname "$0")" && pwd)
 SHARE=${SHARE:-$D/../../third_party/ioniq5-mods/iap2-bridge}
 CARGO_ENCODED_RUSTFLAGS="-Clinker=$D/zig-ld.sh"$'\x1f'-Clink-self-contained=yes$'\x1f'-Crelocation-model=static$'\x1f'-Ctarget-feature=+crt-static$'\x1f'-Clink-arg=-static \
-  rustup run "${TOOLCHAIN:-stable}" cargo build --release --manifest-path "$SHARE/Cargo.toml" --target x86_64-unknown-linux-musl
+  rustup run "${TOOLCHAIN:-stable}" cargo build --locked --release --manifest-path "$SHARE/Cargo.toml" --target x86_64-unknown-linux-musl
 BIN=$SHARE/target/x86_64-unknown-linux-musl/release/iap2bt
 file "$BIN"
 file "$BIN" | grep -q "ELF 64-bit LSB executable" || { echo "not a static ET_EXEC build: $BIN"; exit 1; }

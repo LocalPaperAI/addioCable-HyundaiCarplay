@@ -128,7 +128,8 @@ if [ "$SKIP_WIFI" = "0" ]; then
 				"$VBTD63_SHA_260128") ;;
 				"$VBTD63_SHA_260820")
 					_iap2bt="$(dirname "$0")/../iap2/iap2bt"
-					if [ -z "$ROOT" ] && [ -x "$_iap2bt" ]; then
+					if [ -z "$ROOT" ]; then
+						[ -x "$_iap2bt" ] || fail "iap2bt missing or not executable for vbtd-63 verify"
 						"$_iap2bt" patch-vbtd --verify "$ROOT/app/bin/vbtd-63" ||
 							fail "stock vbtd-63 ($FW_BUILD $v63) failed ELF patch anchor verification"
 					fi ;;

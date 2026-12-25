@@ -64,7 +64,7 @@ print(" ".join(out))
 PYEOF
 )
 OPUS_VER=$(sed -n 's/^PACKAGE_VERSION="\(.*\)"/\1/p' "$OPUS/package_version")
-OPUS_CFLAGS=(-std=gnu99 -O2 -fPIC -fvisibility=hidden -fno-stack-protector -U_FORTIFY_SOURCE -DOPUS_BUILD -DUSE_ALLOCA
+OPUS_CFLAGS=(-std=gnu99 -O2 -fPIC -fvisibility=hidden -fstack-protector-strong -D_FORTIFY_SOURCE=2 -DOPUS_BUILD -DUSE_ALLOCA
   -DHAVE_LRINTF -DHAVE_LRINT "-DPACKAGE_VERSION=\"$OPUS_VER\"" -DOPUS_EXPORT=
   -I"$OPUS/include" -I"$OPUS/celt" -I"$OPUS/silk" -I"$OPUS/silk/float")
 
@@ -82,25 +82,27 @@ echo 'void cpaac_framework_stub(void) {}' > "$OUT/fwstub.c"
 $CC -shared -fPIC -nostdlib -Wl,-soname,"$FW_SONAME" -o "$OUT/fwstub.so" "$OUT/fwstub.c"
 
 # shellcheck disable=SC2086
-$CC -c -fPIC -O2 -Wall -Wextra -Wno-unused-parameter -fno-stack-protector -U_FORTIFY_SOURCE \
+$CC -c -fPIC -O2 -Wall -Wextra -Wno-unused-parameter -fstack-protector-strong -D_FORTIFY_SOURCE=2 \
   -fvisibility=hidden ${CPAAC_CFLAGS:-} -I"$OPUS/include" -o "$OUT/cpaac.o" "$SRC/cpaac.c"
 # shellcheck disable=SC2086
-$CC -c -fPIC -O2 -Wall -Wextra -Wno-unused-parameter -fno-stack-protector -U_FORTIFY_SOURCE \
+$CC -c -fPIC -O2 -Wall -Wextra -Wno-unused-parameter -fstack-protector-strong -D_FORTIFY_SOURCE=2 \
   -fvisibility=hidden ${CPAAC_CFLAGS:-} -I"$OPUS/include" -o "$OUT/aawireless.o" "$SRC/aawireless.c"
 
 if [ -s "$LIBS/libc.so.6" ] && [ -s "$LIBS/libdl.so.2" ] && [ -s "$LIBS/libpthread.so.0" ] && [ -s "$LIBS/libm.so.6" ]; then
   LIBS_ABS=("$LIBS/libc.so.6" "$LIBS/libdl.so.2" "$LIBS/libpthread.so.0" "$LIBS/libm.so.6")
   [ -s "$LIBS/libgcc_s.so.1" ] && LIBS_ABS+=("$LIBS/libgcc_s.so.1")
-  $CC -shared -fPIC -nostdlib -Wl,--no-as-needed -Wl,-soname,libcpaac.so -Wl,-z,now -Wl,--no-undefined \
+  $CC -shared -fPIC -nostdlib -Wl,--no-as-needed -Wl,-soname,libcpaac.so -Wl,-z,relro,-z,now,-z,noexecstack -Wl,--no-undefined \
     -o "$OUT/libcpaac.so" "$OUT/cpaac.o" "$OUT/aawireless.o" "$OBJ"/*.o "${LIBS_ABS[@]}" "$OUT/fwstub.so"
 else
   # Zero-proprietary-input build using Zig's built-in glibc 2.25 stubs
-  $CC -shared -fPIC -Wl,--no-as-needed -Wl,-soname,libcpaac.so -Wl,-z,now -Wl,--no-undefined \
+  $CC -shared -fPIC -Wl,--no-as-needed -Wl,-soname,libcpaac.so -Wl,-z,relro,-z,now,-z,noexecstack -Wl,--no-undefined \
     -o "$OUT/libcpaac.so" "$OUT/cpaac.o" "$OUT/aawireless.o" "$OBJ"/*.o -lc -ldl -lpthread -lm "$OUT/fwstub.so"
 fi
 rm -rf "$OUT/fwstub.c" "$OUT/fwstub.so" "$OBJ" "$OUT/cpaac.o" "$OUT/aawireless.o"
 
 "$NM" -D --defined-only "$OUT/libcpaac.so" | grep -q ' opus_' && { echo "libopus symbols exported" >&2; exit 1; }
+"$NM" -D --defined-only "$OUT/libcpaac.so" | grep -qE ' [Tt] aaw_' && { echo "internal aaw_* symbols exported" >&2; exit 1; }
+"$NM" -D -u "$OUT/libcpaac.so" | grep -qE ' fstat(@|$)' && { echo "direct fstat symbol imported (glibc 2.25 incompatible)" >&2; exit 1; }
 bad=$("$OBJDUMP" -T "$OUT/libcpaac.so" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | awk -F_ '{split($2,v,"."); if (v[1]>2 || (v[1]==2 && v[2]>25)) print}' || true)
 [ -z "$bad" ] || { echo "symbol versions newer than glibc 2.25: $bad" >&2; exit 1; }
 "$READELF" -dW "$OUT/libcpaac.so" | grep -qF "Shared library: [$FW_SONAME]" || { echo "$FW_SONAME not NEEDED" >&2; exit 1; }

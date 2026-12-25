@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-shell-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Syntax-check shell and Python scripts
+        run: |
+          set -euo pipefail
+          for f in install.sh uninstall.sh usb-control/*.sh scripts/*.sh build/iap2-bridge/*.sh third_party/usb-wifi/package/*.sh tests/*.sh; do
+            [ -f "$f" ] || continue
+            shebang=$(head -n 1 "$f")
+            case "$shebang" in
+              *bash*) bash -n "$f" ;;
+              *) sh -n "$f" ;;
+            esac
+          done
+          python3 -m py_compile build/iap2-bridge/*.py scripts/*.py
+
+      - name: Render iap2_bridge.sh template and verify syntax
+        run: |
+          set -euo pipefail
+          T=$(mktemp -d)
+          trap 'rm -rf "$T"' EXIT
+          cat > "$T/cpaac.inc" <<'EOF'
+          CPAAC_SHA=""
+          CPAAC_FW_SHA=""
+          CPAAC_REAL=/rw_data/om/a/libCarPlayAppFramework.real.so
+          EOF
+          cat > "$T/hudshim.inc" <<'EOF'
+          HUDSHIM_SHA=""
+          HUDSHIM_DLT_SHA=""
+          HUDSHIM_REAL=/rw_data/om/mm/libdlt.real.so
+          EOF
+          python3 -I build/iap2-bridge/gen_iap2_bridge.py \
+            templates/iap2_bridge.sh.in \
+            build/iap2-bridge/vbtd_patch.inc \
+            "$T/cpaac.inc" \
+            "$T/iap2_bridge.sh" \
+            "Hyundai-CarPlay" \
+            "__AUTO_PER_CAR_PSK__" \
+            "$T/hudshim.inc"
+          sh -n "$T/iap2_bridge.sh"
+          ! grep -qE '@@[A-Z0-9_]+@@' "$T/iap2_bridge.sh"
+
+      - name: Run shell regression tests
+        run: |
+          sh tests/redact.sh
+          if [ -d dist/usb-wifi-drivers/drivers ] && [ -f dist/usb-wifi-drivers/firmware/rt2870.bin ]; then
+            ./tests/usb-wifi.sh
+          fi
+          ./tests/usb-startup.sh
+          ./tests/usb-workers.sh
+          ./tests/ap-evict.sh
+          ./tests/usb-failed.sh
+          sh tests/boot-recycle.sh
+
+  c-and-rust-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm lld binutils python3
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.14.0
+
+      - name: Run hudshim C unit tests
+        run: sh third_party/ioniq5-mods/iap2-bridge/hudshim/test/run.sh
+
+      - name: Install Rust (x86_64-unknown-linux-musl)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Run iap2bt Rust unit tests
+        run: cargo test --locked --bins --manifest-path third_party/ioniq5-mods/iap2-bridge/Cargo.toml
+
+      - name: Generate and test iap2vs
+        run: |
+          bash build/iap2-bridge/gen_vspi.sh /tmp/ci-vspi.bplist
+          cargo test --manifest-path build/iap2-bridge/out/vspi-gen/Cargo.toml
+          rm -f /tmp/ci-vspi.bplist

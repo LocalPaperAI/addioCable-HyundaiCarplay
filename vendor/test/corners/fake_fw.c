@@ -39,3 +39,11 @@ int32_t AirPlayReceiverSessionSetup(void *session, const void *request, void **r
 	*response = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 	return 0;
 }
+const void *AirPlayReceiverSessionCopyProperty(void *session, uint32_t flags, const void *prop, void *qual, int32_t *out_err)
+{
+	(void)flags; (void)prop; (void)qual;
+	if (out_err) *out_err = 0;
+	if (!session) return NULL;
+	int32_t tt = 0x02; /* WiFi */
+	return CFNumberCreate(NULL, kCFNumberSInt32Type, &tt);
+}

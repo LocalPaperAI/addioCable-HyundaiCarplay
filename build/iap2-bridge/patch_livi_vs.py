@@ -318,6 +318,17 @@ pub(super) fn page(rows: &[SettingRow]) -> (Accessory, Vec<(i64, SettingRow)>) {
         update_notify(changed).into_iter().collect()
     }
 
+    /// the Ultra Climate card pins the seat button onto the vents' column: see comfort_rows()
+    pub fn without_vents(mut self) -> Self {
+        for acc in self.accessories.iter_mut().filter(|a| a.iid == 512) {
+            for c in acc.services.iter().filter(|s| VENTS.contains(&s.iid)).flat_map(|s| &s.characteristics) {
+                self.values.remove(&c.iid);
+            }
+            acc.services.retain(|s| !VENTS.contains(&s.iid));
+        }
+        self
+    }
+
     pub fn without_radio(mut self) -> Self {
         for acc in self.accessories.iter().filter(|a| a.iid == 4096 || a.iid == 4352) {
             for c in acc.services.iter().flat_map(|s| &s.characteristics) {
@@ -348,7 +359,7 @@ pub(super) fn page(rows: &[SettingRow]) -> (Accessory, Vec<(i64, SettingRow)>) {
             }
         }"""
     new_write_tail = """            if !self.followed.contains(&AUTO_CLIMATE)
-                && (matches!(iid, 1027 | 1031) || CLIMATE_KEYS.iter().any(|(_, ci)| *ci == iid))
+                && (matches!(iid, 524 | 1027 | 1031) || CLIMATE_KEYS.iter().any(|(_, ci)| *ci == iid))
             {
                 for acc in self.accessories.iter().filter(|a| a.iid == 512 || a.iid == SEATS) {
                     for c in acc.services.iter().flat_map(|s| &s.characteristics) {
@@ -385,7 +396,7 @@ pub(super) fn page(rows: &[SettingRow]) -> (Accessory, Vec<(i64, SettingRow)>) {
     replace_once(
         vs_rs,
         'println!("[cpVehicle] LIVI set {} to {}", c.name, shown(v));',
-        'println!("[cpVehicle] CAN set {} to {} (notify={})", c.name, shown(v), self.followed.contains(iid));',
+        '{ use std::io::Write as _; let _ = writeln!(std::io::stdout().lock(), "[cpVehicle] CAN set {} to {} (notify={})", c.name, shown(v), self.followed.contains(iid)); }',
     )
     replace_once(
         vs_rs,

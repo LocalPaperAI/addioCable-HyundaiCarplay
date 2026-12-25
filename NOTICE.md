@@ -20,6 +20,18 @@
   Android Auto sensor channel (`SensorSourceService`, `SensorRequest`, `SensorBatch`,
   `FuelType`, `EVConnectorType`) protocol message definitions used as a clean-room reference for
   Android Auto EV telemetry in `vendor/aawireless.c` and `third_party/ioniq5-mods/iap2-bridge/src/ev.rs`.
+- **Opus 1.6.1** — https://opus-codec.org/ (BSD-3-Clause): statically compiled into `libcpaac.so`
+  from `third_party/ioniq5-mods/iap2-bridge/third_party/opus-1.6.1/`.
+  Copyright 2001-2023 Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin, Timothy B. Terriberry,
+  CSIRO, Gregory Maxwell, Mark Borgerding, Erik de Castro Lopo, Mozilla, Amazon.
+  Full license and patent notices are preserved in
+  `third_party/ioniq5-mods/iap2-bridge/third_party/opus-1.6.1/COPYING` and distributed as
+  `LICENSE.opus` in release packages.
+- **musl libc** — https://musl.libc.org/ (MIT License): statically linked into `iap2bt` and
+  `iap2vs` via the `x86_64-unknown-linux-musl` Rust target.
+  Copyright © 2005-2020 Rich Felker, et al.
+- **ioniqApp / IONIQ Tools** — https://github.com/LocalPaperAI/ioniqApp (GPL-3.0-or-later):
+  optional companion head-unit touchscreen app co-installed in `IONIQ-AIO-*` release bundles.
 - **Apple CarPlay / AirPlay frameworks** referenced in the documentation are the car's own vendor
   files; they are not redistributed in this repository.
 

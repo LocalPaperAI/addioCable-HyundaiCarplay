@@ -10,7 +10,7 @@ SRC_DIR=${CPAAC_SRC_DIR:-$D/../vendor}
 OPUS=${OPUS:-$D/../third_party/ioniq5-mods/iap2-bridge/third_party/opus-1.6.1}
 FW=${FW:-$B/unit/libCarPlayAppFramework.so}
 LIBS=${LIBS:-$B/unitlibs}
-OUT=${OUT:-/tmp/cpaac-sock}
+OUT=${OUT:-$B/out/cpaac-sock}
 
 [ -s "$SRC_DIR/cpaac.c" ] || { echo "missing $SRC_DIR/cpaac.c" >&2; exit 1; }
 [ -d "$OPUS" ] || { echo "missing opus dir $OPUS" >&2; exit 1; }

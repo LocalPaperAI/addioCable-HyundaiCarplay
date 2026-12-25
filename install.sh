@@ -17,6 +17,7 @@ REBUILD=0
 WITH_AIO=0
 NO_AIO=0
 GUIDED=0
+ALLOW_DIR=0
 IONIQAPP_DIR="${IONIQAPP_DIR:-$D/../ioniqApp}"
 V=""
 
@@ -32,6 +33,7 @@ Usage:
   ./install.sh --rebuild [/path/to/USB]          Force a fresh build before copying to the USB stick
   ./install.sh --collect [/path/to/USB]          Prepare the USB stick to collect privacy-redacted logs (no reboot)
   ./install.sh --uninstall [/path/to/USB]        Prepare the USB stick to completely uninstall addioCable
+  ./install.sh --allow-dir /path/to/dir          Allow staging into a non-USB local directory (testing)
 
 Need to uninstall? You can also run: ./uninstall.sh
 EOF
@@ -195,9 +197,9 @@ build_bundle_if_needed() {
 	echo "[1/3] Building wireless bridge (iap2bt)..."
 	"$D/build/iap2-bridge/build_iap2bt.sh"
 	echo "[2/3] Building audio & Android Auto shim (libcpaac.so)..."
-	"$D/scripts/build-socketonly-shim.sh"
+	OUT="$D/build/iap2-bridge/out/cpaac-sock" "$D/scripts/build-socketonly-shim.sh"
 	echo "[3/3] Packaging head-unit bundle..."
-	CPINC=/tmp/cpaac-sock/cpaac.inc "$D/build/iap2-bridge/make_bundle.sh"
+	CPINC="$D/build/iap2-bridge/out/cpaac-sock/cpaac.inc" "$D/build/iap2-bridge/make_bundle.sh"
 	echo "Build complete!"
 	echo ""
 }
@@ -216,6 +218,8 @@ while [ $# -gt 0 ]; do
 			WITH_AIO=1; shift ;;
 		--no-aio)
 			NO_AIO=1; shift ;;
+		--allow-dir)
+			ALLOW_DIR=1; shift ;;
 		--carplay)
 			WMODE=carplay; shift ;;
 		--aa|--android-auto)
@@ -253,6 +257,59 @@ fi
 
 [ -d "$V" ] || { echo "error: not a mounted folder: $V" >&2; exit 1; }
 [ -w "$V" ] || { echo "error: USB folder is not writable: $V" >&2; exit 1; }
+
+validate_target_dir() {
+	local vr dr hr
+	vr=$(cd "$V" && pwd -P)
+	dr=$(cd "$D" && pwd -P)
+	hr=""
+	[ -n "${HOME:-}" ] && [ -d "$HOME" ] && hr=$(cd "$HOME" && pwd -P)
+	case "$vr" in
+		/|/System|/System/*|/usr|/usr/*|/etc|/etc/*|/var|/bin|/sbin|/Users|/home|/Volumes|/media|/mnt|/opt|/Library|/Applications)
+			echo "error: refusing unsafe target directory: $vr" >&2
+			exit 1 ;;
+	esac
+	if [ -n "$hr" ] && [ "$vr" = "$hr" ]; then
+		echo "error: refusing home directory as USB target: $vr" >&2
+		exit 1
+	fi
+	if [ "$vr" = "$dr" ] || [[ "$vr" == "$dr"/* ]] || [[ "$dr" == "$vr"/* ]]; then
+		echo "error: refusing repository tree as USB target: $vr" >&2
+		exit 1
+	fi
+	if [ "$ALLOW_DIR" -eq 0 ]; then
+		if [ "$(uname -s)" = "Darwin" ]; then
+			local di mp
+			di=$(diskutil info "$vr" 2>/dev/null || true)
+			mp=$(printf '%s\n' "$di" | sed -n 's/^[[:space:]]*Mount Point:[[:space:]]*//p' | head -n 1)
+			if [ -z "$mp" ] || [ "$mp" != "$vr" ]; then
+				echo "error: '$vr' is not a mounted removable volume root (pass --allow-dir to stage into a regular directory)" >&2
+				exit 1
+			fi
+			if ! printf '%s\n' "$di" | grep -qiE '(File System Personality|Type \(Bundle\)):.*(FAT|MS-DOS|ExFAT|msdos|exfat)|Protocol:.*USB|Removable Media:.*Removable'; then
+				echo "error: '$vr' does not look like a FAT/exFAT or USB removable volume (pass --allow-dir to override)" >&2
+				exit 1
+			fi
+		else
+			local fstype="" mpt=""
+			if command -v findmnt >/dev/null 2>&1; then
+				mpt=$(findmnt -n -o TARGET --mountpoint "$vr" 2>/dev/null || true)
+				fstype=$(findmnt -n -o FSTYPE --mountpoint "$vr" 2>/dev/null || true)
+			else
+				if command -v mountpoint >/dev/null 2>&1 && mountpoint -q "$vr"; then
+					mpt="$vr"
+				fi
+				fstype=$(df -T "$vr" 2>/dev/null | awk 'NR==2{print $2}')
+			fi
+			if [ -z "$mpt" ] || ! printf '%s\n' "$fstype" | grep -qiE '^(vfat|exfat|msdos|fuseblk)$'; then
+				echo "error: '$vr' is not a mounted FAT/exFAT removable volume (fstype=${fstype:-unknown}; pass --allow-dir to override)" >&2
+				exit 1
+			fi
+		fi
+	fi
+}
+validate_target_dir
+
 { [ -f "$V/sinon-busybox" ] || [ -f "$V/busybox" ]; } || echo "Note: no static busybox on the stick (that's fine — the car's built-in busybox will be used)."
 
 ALL_MARKERS=(
@@ -261,14 +318,19 @@ ALL_MARKERS=(
 	enable-ap disable-ap wiredboot wireless
 	collect collect-keep
 	diag-on diag-off sniff-on sniff-off chanim-on chanim-off
+	ht40-on ht40-off vht80-on vht80-off no-vht vht-on band-24 band-5
+	apsd-on apsd-off ampdu-stock ampdu-lowlat ampdu-txaggr-on ampdu-txaggr-off p2p-on p2p-off
+	alertpcm-on alertpcm-off altopus48-on altopus48-off
 	frames-on frames-off delay-on delay-off aa-precond-on aa-precond-off
 	smooth-off smooth-max3 smooth-max6 smooth-max15 clear-smooth
 	margin-on margin-off rt-on rt-off
 	set-display clear-display display-stock finalize reboot reboot-hu
 	corners-on corners-viewarea corners-mask corners-off
+	lang-en lang-de lang-fr lang-it lang-sv lang-tr
+	theme-vehicle theme-sensor theme-dark theme-light
 	hud-demo capture-cluster pull-libs probe-wifi
 	hudshim-on hudshim-off flight-box flight-off
-	vs-on vs-off dock-bottom dock-default cmd-temp cmd-all cmd-off
+	vs-on vs-off vs-classic vs-apps vs-ultra dock-bottom dock-default cmd-temp cmd-all cmd-off
 )
 
 clear_markers() {
@@ -389,6 +451,12 @@ else
 fi
 [ -f "$SRC/payload.sh" ] || { echo "broken release: $SRC/payload.sh missing" >&2; exit 1; }
 [ -f "$SRC/scripts/preflight.sh" ] || { echo "broken release: $SRC/scripts/preflight.sh missing" >&2; exit 1; }
+if [ -f "$SRC/iap2/SHA256SUMS" ]; then
+	( cd "$SRC/iap2" && sha256_check SHA256SUMS ) || { echo "error: source bundle failed iap2/SHA256SUMS check" >&2; exit 1; }
+fi
+if [ -f "$SRC/SHA256SUMS" ]; then
+	( cd "$SRC" && sha256_check SHA256SUMS ) || { echo "error: source bundle failed SHA256SUMS check" >&2; exit 1; }
+fi
 
 if [ "$GUIDED" -eq 1 ] && [ "$WITH_AIO" -eq 0 ] && [ "$NO_AIO" -eq 0 ] && [ ! -d "$V/ioniqapp" ] && [ -t 0 ] && [ -d "$IONIQAPP_DIR/deploy" ]; then
 	echo ""
@@ -434,14 +502,20 @@ else
 fi
 printf '1\n' > "$V/mode-$WMODE"
 
+if [ -f "$SRC/iap2/SHA256SUMS" ]; then
+	cmp -s "$SRC/iap2/SHA256SUMS" "$V/iap2/SHA256SUMS" || { echo "error: copied iap2/SHA256SUMS differs from source bundle" >&2; exit 1; }
+	( cd "$V/iap2" && sha256_check SHA256SUMS ) || { echo "error: file integrity check (iap2/SHA256SUMS) failed on $V" >&2; exit 1; }
+fi
 if [ -d "$V/ioniqapp" ]; then
+	if [ -f "$IONIQAPP_DIR/build/release/ioniqapp/SHA256SUMS" ] && [ -f "$V/ioniqapp/SHA256SUMS" ]; then
+		( cd "$V/ioniqapp" && sha256_check SHA256SUMS ) || { echo "error: file integrity check (ioniqapp/SHA256SUMS) failed on $V" >&2; exit 1; }
+	fi
 	( cd "$V" && {
 		find iap2 scripts ioniqapp -type f ! -name '._*' ! -name '*.log' ! -name '*.done' 2>/dev/null
 		[ -f payload.sh ] && echo payload.sh
 	} | sort | xargs sh -c 'if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$@"; else sha256sum "$@"; fi' _ > SHA256SUMS )
-fi
-if [ -f "$V/iap2/SHA256SUMS" ]; then
-	( cd "$V/iap2" && sha256_check SHA256SUMS ) || { echo "error: file integrity check (iap2/SHA256SUMS) failed on $V" >&2; exit 1; }
+elif [ -f "$SRC/SHA256SUMS" ]; then
+	cmp -s "$SRC/SHA256SUMS" "$V/SHA256SUMS" || { echo "error: copied SHA256SUMS differs from source bundle" >&2; exit 1; }
 fi
 if [ -f "$V/SHA256SUMS" ]; then
 	( cd "$V" && sha256_check SHA256SUMS ) || { echo "error: file integrity check (SHA256SUMS) failed on $V" >&2; exit 1; }

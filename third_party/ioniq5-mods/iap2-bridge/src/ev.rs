@@ -109,6 +109,7 @@ pub struct EvProfile {
     pub plugs: String,
     pub wh_per_km: u32,
     pub is_2d: bool,
+    pub hud_prof: crate::hud::Profile,
     /// Known to be an IONIQ 5 (`NE`), see `is_ioniq5`: gates the frames only checked on that model.
     pub is_ioniq5: bool,
     /// IONIQ 5 with `ev_battery_kwh=72.6`, see `ioniq5`.
@@ -256,8 +257,10 @@ fn is_ioniq5(vbt_name: Option<&str>, ssid: &str) -> bool {
 }
 
 impl EvProfile {
-    pub fn from_conf(c: &Conf, is_2d: bool) -> Self {
-        let p = Self::from_params(c.ev_battery_kwh, c.ev_plugs.as_deref(), &c.hud_units, is_2d);
+    pub fn from_conf(c: &Conf, hud_prof: crate::hud::Profile) -> Self {
+        let is_2d = hud_prof == crate::hud::Profile::Classic2D;
+        let mut p = Self::from_params(c.ev_battery_kwh, c.ev_plugs.as_deref(), &c.hud_units, is_2d);
+        p.hud_prof = hud_prof;
         if !is_2d && is_ioniq5(crate::conf::vbt_device_name().as_deref(), &c.ssid) {
             p.ioniq5()
         } else {
@@ -310,7 +313,7 @@ impl EvProfile {
                 }
             });
         let wh_per_km = if is_2d { 150 } else { WH_PER_KM };
-        let imperial_dte = hud_units.eq_ignore_ascii_case("imperial");
+        let imperial_dte = crate::hud::Units::parse(hud_units) == crate::hud::Units::Imperial;
 
         let parsed = Plugs::parse(&plugs);
         let mut dc_connector: Option<u8> = None;
@@ -349,6 +352,7 @@ impl EvProfile {
             plugs,
             wh_per_km,
             is_2d,
+            hud_prof: if is_2d { crate::hud::Profile::Classic2D } else { crate::hud::Profile::Gen3 },
             is_ioniq5: false,
             is_ioniq5_72kwh: false,
             nominal_wh: None,
@@ -1177,9 +1181,21 @@ impl EvTelemetry {
         }
     }
 
+    #[allow(dead_code)]
     pub fn apply_can_frame(
         &mut self,
         is_2d: bool,
+        imperial_dte: bool,
+        raw_can_id: u32,
+        data: &[u8],
+    ) -> bool {
+        self.apply_can_frame_with_fallback(is_2d, false, imperial_dte, raw_can_id, data)
+    }
+
+    pub fn apply_can_frame_with_fallback(
+        &mut self,
+        is_2d: bool,
+        allow_2d_fallback: bool,
         imperial_dte: bool,
         raw_can_id: u32,
         data: &[u8],
@@ -1233,7 +1249,9 @@ impl EvTelemetry {
         if is_canfd_29 || !is_2d {
             match id {
                 0x2FC | 0x0BC2_FA02 if data.len() >= 8 => {
-                    if data[7] <= 200 {
+                    if (1..=200).contains(&data[7])
+                        || (data[7] == 0 && self.soc_pct.is_some_and(|s| s <= 1.0))
+                    {
                         self.soc_pct = Some(data[7] as f64 * 0.5);
                         self.has_disp_soc = true;
                         if data[7] > 0 {
@@ -1392,10 +1410,13 @@ impl EvTelemetry {
                 }
                 _ => {}
             }
-        } else {
+        }
+        if is_2d || (allow_2d_fallback && !is_canfd_29) {
             match id {
                 0x55D if data.len() >= 7 => {
-                    if data[6] <= 200 {
+                    if (1..=200).contains(&data[6])
+                        || (data[6] == 0 && self.soc_pct.is_some_and(|s| s <= 1.0))
+                    {
                         self.soc_pct = Some(data[6] as f64 * 0.5);
                     }
                 }
@@ -1596,8 +1617,54 @@ struct SockAddrCan {
     tx_id: u32,
 }
 
+fn can_filter_ids(is_2d: bool, hud_prof: crate::hud::Profile) -> Vec<u32> {
+    let mut ids: Vec<u32> = vec![
+        0x0BC2_FA02,
+        0x0C83_2001,
+        0x0EC3_B501,
+        0x0EC3_B502,
+        0x0AC2_B502,
+        0x0882_2501,
+        0x0AC2_B501,
+        0x0C83_2501,
+        0x0942_5A02,
+        0x0942_5502,
+        0x0E03_8001,
+        0x0E03_8301,
+        0x0E03_8401,
+        0x380,
+        0x383,
+        0x384,
+    ];
+    if is_2d || matches!(hud_prof, crate::hud::Profile::Unknown) {
+        ids.extend_from_slice(&[0x55D, 0x56A, 0x5AE]);
+    }
+    if !is_2d {
+        ids.extend_from_slice(&[0x2FC, 0x2B7, 0x226, 0x2B6, 0x326, 0x25C, 0x31C, 0x092, 0x257, 0x25D, 0x057, 0x0140_5502]);
+        ids.extend_from_slice(&[0x0240_9002, 0x0942_5A03, 0x0C43_1A02, 0x0541_5002]);
+    }
+    ids
+}
+
+fn compute_push_deadline(
+    dirty: bool,
+    first_fix_deadline: Option<tokio::time::Instant>,
+    last_push: Option<tokio::time::Instant>,
+    dirty_since: Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+) -> Option<tokio::time::Instant> {
+    if !dirty {
+        return None;
+    }
+    if let Some(ff) = first_fix_deadline {
+        return Some(ff);
+    }
+    let base = last_push.or(dirty_since).unwrap_or(now);
+    Some(base + FOLLOW_EVERY)
+}
+
 #[cfg(target_os = "linux")]
-fn open_can_socket(iface: &str, is_2d: bool) -> Result<CanSocket, String> {
+fn open_can_socket(iface: &str, is_2d: bool, hud_prof: crate::hud::Profile) -> Result<CanSocket, String> {
     const AF_CAN: libc::c_int = 29;
     const CAN_RAW: libc::c_int = 1;
     const SOL_CAN_RAW: libc::c_int = 101;
@@ -1635,30 +1702,7 @@ fn open_can_socket(iface: &str, is_2d: bool) -> Result<CanSocket, String> {
         );
     }
 
-    let mut ids: Vec<u32> = vec![
-        0x0BC2_FA02,
-        0x0C83_2001,
-        0x0EC3_B501,
-        0x0EC3_B502,
-        0x0AC2_B502,
-        0x0882_2501,
-        0x0AC2_B501,
-        0x0C83_2501,
-        0x0942_5A02,
-        0x0942_5502,
-        0x0E03_8001,
-        0x0E03_8301,
-        0x0E03_8401,
-        0x380,
-        0x383,
-        0x384,
-    ];
-    if is_2d {
-        ids.extend_from_slice(&[0x55D, 0x56A, 0x5AE]);
-    } else {
-        ids.extend_from_slice(&[0x2FC, 0x2B7, 0x226, 0x2B6, 0x326, 0x25C, 0x31C, 0x092, 0x257, 0x25D, 0x057, 0x0140_5502]);
-        ids.extend_from_slice(&[0x0240_9002, 0x0942_5A03, 0x0C43_1A02, 0x0541_5002]);
-    }
+    let ids = can_filter_ids(is_2d, hud_prof);
     // Exact OEM AppHomeScreen::Initialize_raw_socket filter masks:
     // 0x1FFF_FFFF for 29-bit CAN-FD sub-frame IDs, 0x0000_07FF for 11-bit IDs.
     let filters: Vec<CanFilter> = ids
@@ -1759,18 +1803,19 @@ pub async fn follow_live(
 
     loop {
         if can_enabled {
-            match open_can_socket(can_iface.trim(), profile.is_2d) {
+            match open_can_socket(can_iface.trim(), profile.is_2d, profile.hud_prof) {
                 Ok(sock) => {
                     logged_open_err = false;
                     log!(
                         "ev: live SocketCAN listening on {} (profile={})",
                         can_iface.trim(),
-                        if profile.is_2d { "2d" } else { "3gen" }
+                        profile.hud_prof.name()
                     );
                     match unsafe { AsyncFd::register(sock) } {
                         Ok(async_fd) => {
                             tokio::spawn(request_greencar_initial());
                             let mut dirty = false;
+                            let mut dirty_since: Option<Instant> = None;
                             let mut last_push: Option<Instant> = None;
                             let mut first_fix_deadline: Option<Instant> = None;
                             let mut disk_fallback_deadline: Option<Instant> =
@@ -1780,18 +1825,16 @@ pub async fn follow_live(
                             let mut last_logged_soc: Option<f64> = None;
                             let mut last_logged_chg: Option<bool> = None;
                             let mut buf = [0u8; 72];
+                            let allow_2d_fallback = matches!(profile.hud_prof, crate::hud::Profile::Unknown);
 
                             loop {
-                                let push_deadline = if dirty {
-                                    if let Some(ff) = first_fix_deadline {
-                                        Some(ff)
-                                    } else {
-                                        let base = last_push.unwrap_or_else(Instant::now);
-                                        Some(base + FOLLOW_EVERY)
-                                    }
-                                } else {
-                                    disk_fallback_deadline
-                                };
+                                let push_deadline = compute_push_deadline(
+                                    dirty,
+                                    first_fix_deadline,
+                                    last_push,
+                                    dirty_since,
+                                    Instant::now(),
+                                );
 
                                 let quiet_deadline = last_frame.map(|t| t + BUS_QUIET);
 
@@ -1832,9 +1875,17 @@ pub async fn follow_live(
                                                         let prev_ac = tel.ac_charging;
                                                         let prev_warn = tel.low_soc_warn;
                                                         let aux_changed = aux.apply_can_frame(&mut tel, can_id, data, std::time::Instant::now());
-                                                        if tel.apply_can_frame(profile.is_2d, profile.imperial_dte, can_id, data) || aux_changed {
+                                                        if tel.apply_can_frame_with_fallback(
+                                                            profile.is_2d,
+                                                            allow_2d_fallback,
+                                                            profile.imperial_dte,
+                                                            can_id,
+                                                            data,
+                                                        ) || aux_changed
+                                                        {
                                                             set_cluster_imperial(tel.clu_imperial);
                                                             dirty = true;
+                                                            dirty_since.get_or_insert_with(Instant::now);
                                                             if let Some(soh) = tel.soh_pct.filter(|_| tel.soh_pct != last_soh) {
                                                                 last_soh = tel.soh_pct;
                                                                 log!("ev: can {} -> SoH {soh} %", can_iface.trim());
@@ -1879,17 +1930,25 @@ pub async fn follow_live(
                                             std::future::pending::<()>().await;
                                         }
                                     } => {
-                                        if !dirty {
-                                            disk_fallback_deadline = None;
-                                            if !had_soc && tel.soc_pct.is_none() {
-                                                if let Some(saved) = last_persisted_soc {
-                                                    tel.soc_pct = Some(saved);
-                                                    dirty = true;
-                                                    log!("ev: no live CAN SoC after 3 s - seeding saved fallback {saved:.1}% from {soc_file}");
-                                                }
+                                        do_push = true;
+                                    }
+                                    _ = async {
+                                        if let Some(dl) = disk_fallback_deadline {
+                                            tokio::time::sleep_until(dl).await;
+                                        } else {
+                                            std::future::pending::<()>().await;
+                                        }
+                                    } => {
+                                        disk_fallback_deadline = None;
+                                        if !had_soc && tel.soc_pct.is_none() {
+                                            if let Some(saved) = last_persisted_soc {
+                                                tel.soc_pct = Some(saved);
+                                                dirty = true;
+                                                dirty_since.get_or_insert_with(Instant::now);
+                                                do_push = true;
+                                                log!("ev: no live CAN SoC after 3 s - seeding saved fallback {saved:.1}% from {soc_file}");
                                             }
                                         }
-                                        do_push = true;
                                     }
                                     _ = async {
                                         if let Some(dl) = quiet_deadline {
@@ -1902,6 +1961,7 @@ pub async fn follow_live(
                                         if tel.forget_live_climate() {
                                             log!("ev: can {} quiet - temperatures and climate state unknown again", can_iface.trim());
                                             dirty = true;
+                                            dirty_since.get_or_insert_with(Instant::now);
                                             do_push = true;
                                         }
                                     }
@@ -1909,6 +1969,7 @@ pub async fn follow_live(
 
                                 if do_push && dirty {
                                     dirty = false;
+                                    dirty_since = None;
                                     first_fix_deadline = None;
                                     if fixed_soc.or(tel.soc_pct).is_some() {
                                         models.set_aux_power_w(carplay_aux_power_w(&tel));
@@ -2337,6 +2398,7 @@ mod tests {
             plugs: plugs.to_string(),
             wh_per_km: if is_2d { 150 } else { 180 },
             is_2d,
+            hud_prof: if is_2d { crate::hud::Profile::Classic2D } else { crate::hud::Profile::Gen3 },
             is_ioniq5: false,
             is_ioniq5_72kwh: false,
             nominal_wh: None,
@@ -3844,6 +3906,49 @@ mod tests {
         let con_bytes = &p.iter().find(|(id, _)| *id == CONSUMPTION_MODEL).unwrap().1;
         let con_json = serde_json_value(std::str::from_utf8(&con_bytes[..con_bytes.len() - 1]).unwrap());
         assert_eq!(con_json["vehicle_parameters"]["vehicle_auxiliary_power_w"], 600.0);
+    }
+
+    #[test]
+    fn veh09_veh14_veh21_can08_guards() {
+        // VEH-09: 0% SoC on 0x0BC2_FA02 / 0x2FC / 0x55D rejected unless previous SoC <= 1.0%
+        let mut tel = EvTelemetry::default();
+        assert!(!tel.apply_can_frame(false, false, 0x0BC2_FA02, &[0, 0, 20, 22, 0, 0, 0, 0]));
+        assert_eq!(tel.soc_pct, None);
+        assert!(tel.apply_can_frame(false, false, 0x0BC2_FA02, &[0, 0, 20, 22, 0, 0, 0, 2])); // 1.0%
+        assert_eq!(tel.soc_pct, Some(1.0));
+        assert!(tel.apply_can_frame(false, false, 0x0BC2_FA02, &[0, 0, 20, 22, 0, 0, 0, 0]));
+        assert_eq!(tel.soc_pct, Some(0.0));
+
+        let mut tel_2d = EvTelemetry::default();
+        assert!(!tel_2d.apply_can_frame(true, false, 0x55D, &[0, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(tel_2d.soc_pct, None);
+        assert!(tel_2d.apply_can_frame(true, false, 0x55D, &[0, 0, 0, 0, 0, 0, 1])); // 0.5%
+        assert!(tel_2d.apply_can_frame(true, false, 0x55D, &[0, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(tel_2d.soc_pct, Some(0.0));
+
+        // VEH-14: Profile::Unknown subscribes to both 2D and 3Gen CAN IDs and accepts 0x55D fallback
+        let unk_ids = can_filter_ids(false, crate::hud::Profile::Unknown);
+        assert!(unk_ids.contains(&0x55D) && unk_ids.contains(&0x56A) && unk_ids.contains(&0x5AE));
+        assert!(unk_ids.contains(&0x2FC) && unk_ids.contains(&0x0BC2_FA02));
+        let gen3_ids = can_filter_ids(false, crate::hud::Profile::Gen3);
+        assert!(!gen3_ids.contains(&0x55D));
+        let mut tel_unk = EvTelemetry::default();
+        assert!(tel_unk.apply_can_frame_with_fallback(false, true, false, 0x55D, &[0, 0, 0, 0, 0, 0, 120]));
+        assert_eq!(tel_unk.soc_pct, Some(60.0));
+
+        // VEH-21: hud_units aliases (e.g. "miles", "yd", "uk") resolve imperial_dte via Units::parse
+        assert!(EvProfile::from_params(None, None, "miles", false).imperial_dte);
+        assert!(EvProfile::from_params(None, None, "imperial", false).imperial_dte);
+        assert!(!EvProfile::from_params(None, None, "metric", false).imperial_dte);
+
+        // CAN-08: push_deadline anchors on dirty_since and never slides forward on later ticks
+        let t0 = tokio::time::Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        let dl0 = compute_push_deadline(true, None, None, Some(t0), t0);
+        let dl1 = compute_push_deadline(true, None, None, Some(t0), t1);
+        assert_eq!(dl0, Some(t0 + FOLLOW_EVERY));
+        assert_eq!(dl1, dl0, "push_deadline must stay anchored to dirty_since");
+        assert_eq!(compute_push_deadline(false, None, None, None, t1), None);
     }
 
     fn serde_json_value(s: &str) -> serde_json::Value {

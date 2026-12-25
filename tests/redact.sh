@@ -27,6 +27,7 @@ vin KM8ABCDEFGH123456 U5YABCDEFGH123456 KMHABCDEFGH123456
 12:42:35.2917  TX   0x34  fd ff ff ff ff ff ff ff
 12:43:10.0001  TX   0x6e7  10 14 53 65 63 72 65 74
 12:43:10.0002  TX   0x49b  10 14 53 65 63 72 65 74
+backtrace ip=0x7f1234567890 sp=0x7fff12345678 bt_mac=0xAABBCCDDEEFF Device ID is 0x112233445566
 LOG
 cp "$om/iap2bt.log" "$om/history/prev-1/last-session/iap2bt.log"
 cp "$om/iap2bt.log" "$tmp/log_data/BT/vbt1.log"
@@ -44,6 +45,10 @@ clean "$tmp/out"
 grep -q "TX len=96 $head<HEX-REDACTED>" "$tmp/out"
 grep -q 'TX len=20 ff5a0014400101010040400006ea00\.\.$' "$tmp/out"
 grep -q "ssid='IONIQ6-CarPlay' passphrase 13 chars from store" "$tmp/out"
+# 48-bit x86_64 pointers must be preserved, while explicit 12-hex MAC/device IDs are masked.
+grep -q 'backtrace ip=0x7f1234567890 sp=0x7fff12345678' "$tmp/out"
+grep -q 'bt_mac=0xAABBCCxxxxFF Device ID is 0x112233xxxx66' "$tmp/out"
+! grep -qiE 'AABBCCDDEEFF|112233445566' "$tmp/out"
 [ "$(wc -l < "$tmp/out")" -eq "$(wc -l < "$om/iap2bt.log")" ]
 
 # flight-box: every file on the stick is filtered, and raw packet captures stay in the car.

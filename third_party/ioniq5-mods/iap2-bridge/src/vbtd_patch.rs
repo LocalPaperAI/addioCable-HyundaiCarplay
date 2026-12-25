@@ -105,6 +105,56 @@ pub struct PatchReport {
     pub open_call_va: u64,
 }
 
+struct KnownTarget {
+    label: &'static str,
+    stock_sha256: &'static str,
+    expected_patched_sha256: Option<&'static str>,
+}
+
+const KNOWN_TARGETS: &[KnownTarget] = &[
+    KnownTarget {
+        label: "vbtd-51 260128",
+        stock_sha256: "55e21d077082e97f56fb113a1d3b216c0f2e63aa02fc4cd754a6593bc6cec9e0",
+        expected_patched_sha256: Some("7be165556713dcd7529638a597fc735c0e28d00e1d689c388d4b8a397c8a91dc"),
+    },
+    KnownTarget {
+        label: "vbtd-51 260820",
+        stock_sha256: "36276845dce4d3ff0e7236d30b6e011762f57a3333e22708b37ada248b630b16",
+        expected_patched_sha256: Some("20058e7f0c49842367907b760528464aaf7eb865ff65c893370c799b506a89d8"),
+    },
+    KnownTarget {
+        label: "vbtd-63 260128",
+        stock_sha256: "c56b68fdd35b16b95688ab54a48ffb9f18034d925c057e86f8b9fe304f8b26b9",
+        expected_patched_sha256: Some("d5f692199a63c9374b47fa9a63c2277ef873d4b664c9c14cf62ec38d24478818"),
+    },
+    KnownTarget {
+        label: "vbtd-63 260820",
+        stock_sha256: "8de06ef7039c7d48c824419df20448e328525ef50f3ecd34b3bd348cbd5ae75b",
+        expected_patched_sha256: None,
+    },
+];
+
+pub fn verify_known_target(rep: &PatchReport, allow_unknown: bool) -> Result<&'static str, String> {
+    if let Some(t) = KNOWN_TARGETS.iter().find(|t| t.stock_sha256 == rep.stock_sha256) {
+        if let Some(want) = t.expected_patched_sha256 {
+            if rep.patched_sha256 != want {
+                return Err(format!(
+                    "patched SHA-256 mismatch for {}: got {}, expected {want}",
+                    t.label, rep.patched_sha256
+                ));
+            }
+        }
+        return Ok(t.label);
+    }
+    if allow_unknown {
+        return Ok("unknown (allowed)");
+    }
+    Err(format!(
+        "unrecognized stock vbtd SHA-256 {} (pass --allow-unknown for new firmware porting)",
+        rep.stock_sha256
+    ))
+}
+
 /// FIPS-180-4 SHA-256 digest as lowercase 64-char hex string.
 pub fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
@@ -498,10 +548,20 @@ pub fn patch_bytes(stock: &[u8]) -> Result<(Vec<u8>, PatchReport), String> {
     ))
 }
 
-/// CLI entrypoint for `iap2bt patch-vbtd [--verify <stock> | <stock> <out>]`.
+/// CLI entrypoint for `iap2bt patch-vbtd [--allow-unknown] [--verify <stock> | <stock> <out>]`.
 pub fn cli(args: &[String]) -> i32 {
-    match args {
-        [flag, stock_path] if flag == "--verify" => {
+    let mut allow_unknown = false;
+    let mut verify = false;
+    let mut pos: Vec<&str> = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "--allow-unknown" => allow_unknown = true,
+            "--verify" => verify = true,
+            other => pos.push(other),
+        }
+    }
+    match (verify, pos.as_slice()) {
+        (true, [stock_path]) => {
             let raw = match std::fs::read(stock_path) {
                 Ok(b) => b,
                 Err(e) => {
@@ -509,10 +569,13 @@ pub fn cli(args: &[String]) -> i32 {
                     return 1;
                 }
             };
-            match patch_bytes(&raw) {
-                Ok((_, rep)) => {
+            match patch_bytes(&raw).and_then(|(_, rep)| {
+                let label = verify_known_target(&rep, allow_unknown)?;
+                Ok((rep, label))
+            }) {
+                Ok((rep, label)) => {
                     println!(
-                        "vbtd-patch ok: stock={} patched={} rdcfm={:#x} hook={:#x} open_call={:#x}",
+                        "vbtd-patch ok ({label}): stock={} patched={} rdcfm={:#x} hook={:#x} open_call={:#x}",
                         rep.stock_sha256, rep.patched_sha256, rep.rdcfm_va, rep.hook_va, rep.open_call_va
                     );
                     0
@@ -523,7 +586,7 @@ pub fn cli(args: &[String]) -> i32 {
                 }
             }
         }
-        [stock_path, out_path] => {
+        (false, [stock_path, out_path]) => {
             let raw = match std::fs::read(stock_path) {
                 Ok(b) => b,
                 Err(e) => {
@@ -531,7 +594,10 @@ pub fn cli(args: &[String]) -> i32 {
                     return 1;
                 }
             };
-            let (patched, rep) = match patch_bytes(&raw) {
+            let (patched, rep) = match patch_bytes(&raw).and_then(|(patched, rep)| {
+                verify_known_target(&rep, allow_unknown)?;
+                Ok((patched, rep))
+            }) {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("vbtd-patch FAIL: {e}");
@@ -562,7 +628,7 @@ pub fn cli(args: &[String]) -> i32 {
             0
         }
         _ => {
-            eprintln!("usage: iap2bt patch-vbtd [--verify <stock_elf> | <stock_elf> <out_elf>]");
+            eprintln!("usage: iap2bt patch-vbtd [--allow-unknown] [--verify <stock_elf> | <stock_elf> <out_elf>]");
             2
         }
     }
@@ -767,5 +833,50 @@ mod tests {
         // Ambiguous duplicate UIPC_Open_Client call in BrcmSppRxOpenEvt must fail closed
         let dup_call = synthetic_vbtd_elf(853, false, true);
         assert!(patch_bytes(&dup_call).unwrap_err().contains("expected exactly 1"));
+    }
+
+    #[test]
+    fn known_target_verification_enforces_pinned_hashes_and_allow_unknown() {
+        let mk = |stock: &str, patched: &str| PatchReport {
+            stock_sha256: stock.into(),
+            patched_sha256: patched.into(),
+            rdcfm_va: 0,
+            hook_va: 0,
+            open_call_va: 0,
+        };
+        assert_eq!(
+            verify_known_target(
+                &mk(
+                    "55e21d077082e97f56fb113a1d3b216c0f2e63aa02fc4cd754a6593bc6cec9e0",
+                    "7be165556713dcd7529638a597fc735c0e28d00e1d689c388d4b8a397c8a91dc"
+                ),
+                false
+            ),
+            Ok("vbtd-51 260128")
+        );
+        assert!(
+            verify_known_target(
+                &mk(
+                    "55e21d077082e97f56fb113a1d3b216c0f2e63aa02fc4cd754a6593bc6cec9e0",
+                    "0000000000000000000000000000000000000000000000000000000000000000"
+                ),
+                false
+            )
+            .unwrap_err()
+            .contains("mismatch")
+        );
+        assert_eq!(
+            verify_known_target(
+                &mk(
+                    "8de06ef7039c7d48c824419df20448e328525ef50f3ecd34b3bd348cbd5ae75b",
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                ),
+                false
+            ),
+            Ok("vbtd-63 260820")
+        );
+        let unk = mk("1111", "2222");
+        assert!(verify_known_target(&unk, false).unwrap_err().contains("unrecognized"));
+        assert_eq!(verify_known_target(&unk, true), Ok("unknown (allowed)"));
     }
 }

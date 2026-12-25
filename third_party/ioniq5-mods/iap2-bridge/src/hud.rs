@@ -55,6 +55,7 @@ const FAST_IDS_2D: [u16; 2] = [0x115, 0x1E7];
 pub enum Profile {
     Gen3,
     Classic2D,
+    Unknown,
 }
 
 impl Profile {
@@ -62,6 +63,7 @@ impl Profile {
         match self {
             Profile::Gen3 => "3gen",
             Profile::Classic2D => "2d",
+            Profile::Unknown => "unknown",
         }
     }
 
@@ -69,6 +71,7 @@ impl Profile {
         match self {
             Profile::Gen3 => FAST_IDS_3GEN,
             Profile::Classic2D => FAST_IDS_2D,
+            Profile::Unknown => [0, 0],
         }
     }
 
@@ -76,6 +79,7 @@ impl Profile {
         match self {
             Profile::Gen3 => 0x6E7,
             Profile::Classic2D => 0x49B,
+            Profile::Unknown => 0,
         }
     }
 
@@ -83,13 +87,14 @@ impl Profile {
         match self {
             Profile::Gen3 => &BLANK_DEST,
             Profile::Classic2D => &BLANK_DEST_2D,
+            Profile::Unknown => &[],
         }
     }
 }
 
 fn detect_profile_from_cmdlines<I>(
     setting: &str,
-    car_name: &str,
+    detected_name: &str,
     cmdlines: I,
 ) -> (Profile, &'static str)
 where
@@ -99,12 +104,64 @@ where
         "2d" | "classic" | "inster" | "casper" | "pe02" | "i30" | "elantra" | "avante" | "cn7" => {
             return (Profile::Classic2D, "config");
         }
-        "3gen" | "gen3" | "egmp" | "ioniq" | "ioniq5" | "ioniq6" | "ev6" | "ev9" | "gv60" => {
+        "3gen" | "gen3" | "3d" | "egmp" | "ioniq" | "ioniq5" | "ioniq6" | "ev6" | "ev9" | "gv60" => {
             return (Profile::Gen3, "config");
         }
         _ => {}
     }
-    let name_lc = car_name.to_ascii_lowercase();
+
+    // 2) Live CANService cmdline (`args[2]` = `ecCanDBGeneration`: 0/1 = 2D, 2/3 = 3Gen).
+    // 3) Live HMI cmdline flags: check explicit 2D `-vv:`/`-pvv:` BEFORE `-dt:`, and NEVER match
+    //    `-pvv:0x1D` (Kia EV6 is `-vv:29 -dt:4 -et:8 -pvv:0x1D` -> Gen3).
+    let mut flag_explicit_2d: Option<&'static str> = None;
+    let mut flag_dt: Option<(Profile, &'static str)> = None;
+    for args in cmdlines {
+        let Some(exe) = args.first() else { continue };
+        if exe.ends_with("/CANService")
+            && args.len() >= 5
+            && args[1..5].iter().all(|a| a.bytes().all(|b| b.is_ascii_digit()))
+        {
+            match args[2].as_str() {
+                "0" | "1" => return (Profile::Classic2D, "auto: CANService 2D"),
+                "2" | "3" => return (Profile::Gen3, "auto: CANService 3Gen"),
+                _ => {}
+            }
+        }
+        if exe.ends_with("/ApplicationManager")
+            || exe.ends_with("/AppNavi")
+            || exe.ends_with("/AppProjection")
+            || exe.ends_with("/AppHomeScreen")
+            || exe.ends_with("/BluetoothHMI")
+            || exe.ends_with("/AppVH")
+        {
+            if args.iter().any(|a| a == "-vv:85" || a.eq_ignore_ascii_case("-pvv:0x55")) {
+                flag_explicit_2d = Some("auto: -vv:85");
+            } else if args.iter().any(|a| {
+                a == "-vv:74"
+                    || a == "-vv:92"
+                    || a.eq_ignore_ascii_case("-pvv:0x12")
+                    || a.eq_ignore_ascii_case("-pvv:0x3d")
+                    || a.eq_ignore_ascii_case("-pvv:0x3f")
+            }) {
+                flag_explicit_2d = Some("auto: -pvv:0x12");
+            } else if flag_dt.is_none() {
+                if args.iter().any(|a| a == "-dt:3") {
+                    flag_dt = Some((Profile::Classic2D, "auto: -dt:3"));
+                } else if args.iter().any(|a| a == "-dt:4") {
+                    flag_dt = Some((Profile::Gen3, "auto: -dt:4"));
+                }
+            }
+        }
+    }
+    if let Some(why) = flag_explicit_2d {
+        return (Profile::Classic2D, why);
+    }
+    if let Some(res) = flag_dt {
+        return res;
+    }
+
+    // 4) Positive detected vehicle name (never a fabricated default)
+    let name_lc = detected_name.to_ascii_lowercase();
     if name_lc.contains("inster")
         || name_lc.contains("casper")
         || name_lc.contains("i30")
@@ -120,47 +177,9 @@ where
     {
         return (Profile::Gen3, "auto: VBTConfig name");
     }
-    let mut flag_2d: Option<&'static str> = None;
-    for args in cmdlines {
-        let Some(exe) = args.first() else { continue };
-        // OEM AppNavi `createCANReceiver` spawns `/Bin/CANService 1 <ecCanDBGeneration> 0 <ecoType>`,
-        // and `sendClusterTurnData_Linux` / `sendClusterSubInfoData_Linux` / `sendClusterDestNameData_Linux`
-        // branch universally on `ecCanDBGeneration <= 1` -> Classic2D (`0x115`/`0x49B`) vs `>= 2` -> Gen3 (`0x4CC`/`0x6E7`).
-        if exe.ends_with("/CANService")
-            && args.len() >= 5
-            && args[1..5].iter().all(|a| a.bytes().all(|b| b.is_ascii_digit()))
-        {
-            if let Ok(can_gen) = args[2].parse::<u32>() {
-                return if can_gen <= 1 {
-                    (Profile::Classic2D, "auto: CANService ecCanDBGeneration<=1")
-                } else {
-                    (Profile::Gen3, "auto: CANService ecCanDBGeneration>=2")
-                };
-            }
-        }
-        if exe.ends_with("/ApplicationManager")
-            || exe.ends_with("/AppNavi")
-            || exe.ends_with("/AppProjection")
-            || exe.ends_with("/AppHomeScreen")
-            || exe.ends_with("/BluetoothHMI")
-        {
-            if args.iter().any(|a| a == "-vv:85" || a == "-pvv:0x55") {
-                flag_2d = Some("auto: -vv:85");
-            } else if args.iter().any(|a| {
-                a == "-vv:74"
-                    || a == "-vv:92"
-                    || a.eq_ignore_ascii_case("-pvv:0x12")
-                    || a.eq_ignore_ascii_case("-pvv:0x3d")
-                    || a.eq_ignore_ascii_case("-pvv:0x3f")
-            }) {
-                flag_2d = Some("auto: -pvv:0x12");
-            }
-        }
-    }
-    if let Some(why) = flag_2d {
-        return (Profile::Classic2D, why);
-    }
-    (Profile::Gen3, "auto: default 3gen")
+
+    // 5) Fail closed: never transmit CAN frames for an unknown cluster profile.
+    (Profile::Unknown, "auto: unknown")
 }
 
 pub fn read_proc_cmdlines() -> Vec<Vec<String>> {
@@ -278,9 +297,28 @@ fn utf16(s: &str, max_chars: usize) -> Vec<u8> {
     s.chars().take(max_chars).collect::<String>().encode_utf16().flat_map(u16::to_le_bytes).collect()
 }
 
+fn utf16_max_bytes(s: &str, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for c in s.chars() {
+        let mut buf = [0u16; 2];
+        let units = c.encode_utf16(&mut buf);
+        if out.len() + units.len() * 2 > max_bytes {
+            break;
+        }
+        out.extend(units.iter().flat_map(|u| u.to_le_bytes()));
+    }
+    out
+}
+
 pub fn text_street(s: &str) -> Vec<u8> {
     let mut m = vec![0xF0];
     m.extend(utf16(s, 60));
+    m.extend([0, 0]);
+    m
+}
+pub fn text_street_2d(s: &str) -> Vec<u8> {
+    let mut m = vec![0xF0];
+    m.extend(utf16_max_bytes(s, 72));
     m.extend([0, 0]);
     m
 }
@@ -291,7 +329,7 @@ pub fn text_destination(s: &str) -> Vec<u8> {
 }
 pub fn text_destination_2d(s: &str) -> Vec<u8> {
     let mut m = vec![0xF4, 0x00];
-    m.extend(utf16(s, 36));
+    m.extend(utf16_max_bytes(s, 72));
     m.extend([0, 0]);
     m
 }
@@ -308,16 +346,7 @@ pub fn text_list(codes: &[u8], street: &str) -> Vec<u8> {
 pub fn text_list_2d(codes: &[u8], street: &str) -> Vec<u8> {
     let mut m = vec![0xF2, codes.len().min(3) as u8];
     m.extend((0..3).map(|i| codes.get(i).copied().unwrap_or(0)));
-    let mut road: Vec<u8> = Vec::new();
-    for c in street.chars() {
-        let mut buf = [0u16; 2];
-        let units = c.encode_utf16(&mut buf);
-        if road.len() + units.len() * 2 > 72 {
-            break;
-        }
-        road.extend(units.iter().flat_map(|u| u.to_le_bytes()));
-    }
-    m.extend(road);
+    m.extend(utf16_max_bytes(street, 72));
     m.extend([0, 0, 0]);
     m
 }
@@ -397,34 +426,34 @@ pub fn look_for_profile_with_side(
     let l = |code, arrow| Look { code, arrow, mode: 0x0D };
     let left_hand = m.driving_side.map(|d| d == 1).unwrap_or(route_left_hand);
     let uturn = match profile {
-        Profile::Gen3 => {
+        Profile::Gen3 | Profile::Unknown => {
             if left_hand { Look { code: 0x49, arrow: 0x0C, mode: 0x1F } } else { Look { code: 0x48, arrow: 0x24, mode: 0x1F } }
         }
         // 2D AppNavi has only 0x48 for far U-turn (0x49 is 3D-High only); near is 0x1F + 0x0C/0x24.
         Profile::Classic2D => Look { code: 0x48, arrow: if left_hand { 0x0C } else { 0x24 }, mode: 0x1F },
     };
     let off_ramp_right = match profile {
-        Profile::Gen3 => l(0xA4, 0x06),
+        Profile::Gen3 | Profile::Unknown => l(0xA4, 0x06),
         Profile::Classic2D => Look { code: 0xAD, arrow: 0x0C, mode: 0x19 },
     };
     let off_ramp_left = match profile {
-        Profile::Gen3 => l(0xA4, 0x2A),
+        Profile::Gen3 | Profile::Unknown => l(0xA4, 0x2A),
         Profile::Classic2D => Look { code: 0xAE, arrow: 0x24, mode: 0x19 },
     };
     let highway_right = match profile {
-        Profile::Gen3 => l(0x42, 0x03),
+        Profile::Gen3 | Profile::Unknown => l(0x42, 0x03),
         Profile::Classic2D => Look { code: 0xAD, arrow: 0x0C, mode: 0x19 },
     };
     let highway_left = match profile {
-        Profile::Gen3 => l(0x47, 0x2D),
+        Profile::Gen3 | Profile::Unknown => l(0x47, 0x2D),
         Profile::Classic2D => Look { code: 0xAE, arrow: 0x24, mode: 0x19 },
     };
     let ramp_angle_right = match profile {
-        Profile::Gen3 => l(0x42, 0x06),
+        Profile::Gen3 | Profile::Unknown => l(0x42, 0x06),
         Profile::Classic2D => Look { code: 0xAD, arrow: 0x0C, mode: 0x19 },
     };
     let ramp_angle_left = match profile {
-        Profile::Gen3 => l(0x47, 0x2A),
+        Profile::Gen3 | Profile::Unknown => l(0x47, 0x2A),
         Profile::Classic2D => Look { code: 0xAE, arrow: 0x24, mode: 0x19 },
     };
     let arrive = Look { code: 0x71, arrow: 0x00, mode: 0x71 };
@@ -672,7 +701,7 @@ fn quantize_small(v: u32) -> u32 {
     match v {
         0..=2 => 0,
         3..=7 => 5,
-        _ => ((v + 5) / 10) * 10,
+        _ => (v.saturating_add(5) / 10).saturating_mul(10),
     }
 }
 
@@ -877,6 +906,8 @@ pub struct Hud {
     /// distance units on the cluster/HUD (default Auto: follow the phone)
     pub units: Units,
     decode_errs_5201: u32,
+    decode_errs_5202: u32,
+    decode_errs_5204: u32,
 }
 
 fn lenient_be_u64(b: &[u8]) -> Option<u64> {
@@ -971,6 +1002,101 @@ fn lenient_decode_5201(frame: &[u8]) -> Option<RouteGuidanceUpdate> {
     Some(m)
 }
 
+/// Fallback TLV parser for `0x5202` (`RouteGuidanceManeuverUpdate`) when strict `iap2-csm`
+/// decoding fails (e.g. non-NUL-terminated string or unexpected integer width).
+fn lenient_decode_5202(frame: &[u8]) -> Option<RouteGuidanceManeuverUpdate> {
+    let (msg_id, payload) = iap2_csm::frame_header(frame).ok()?;
+    if msg_id != 0x5202 {
+        return None;
+    }
+    let mut m = RouteGuidanceManeuverUpdate {
+        display_component_id: None,
+        index: None,
+        description: None,
+        maneuver_type: None,
+        after_maneuver_road_name: None,
+        distance_between: None,
+        distance_between_display: None,
+        distance_between_units: None,
+        driving_side: None,
+        junction_type: None,
+        junction_element_angles: Vec::new(),
+        exit_angle: None,
+        linked_lane_guidance: None,
+        exit_info: None,
+    };
+    for (id, b) in iap2_csm::split_params(payload) {
+        match id {
+            0 => m.display_component_id = lenient_be_u64(b).and_then(|v| u16::try_from(v).ok()),
+            1 => m.index = lenient_be_u64(b).and_then(|v| u16::try_from(v).ok()),
+            2 => m.description = Some(lenient_csm_str(b)),
+            3 => m.maneuver_type = lenient_be_u64(b).and_then(|v| u8::try_from(v).ok()),
+            4 => m.after_maneuver_road_name = Some(lenient_csm_str(b)),
+            5 => m.distance_between = lenient_be_u64(b).map(|v| v.min(u64::from(u32::MAX)) as u32),
+            6 => m.distance_between_display = Some(lenient_csm_str(b)),
+            7 => m.distance_between_units = lenient_be_u64(b).and_then(|v| u8::try_from(v).ok()),
+            8 => m.driving_side = lenient_be_u64(b).and_then(|v| u8::try_from(v).ok()),
+            9 => m.junction_type = lenient_be_u64(b).and_then(|v| u8::try_from(v).ok()),
+            10 => {
+                if let Some(a) = lenient_be_i64(b).and_then(|v| i16::try_from(v).ok()) {
+                    m.junction_element_angles.push(a);
+                }
+            }
+            11 => m.exit_angle = lenient_be_i64(b).and_then(|v| i16::try_from(v).ok()),
+            12 => m.linked_lane_guidance = lenient_be_u64(b).and_then(|v| u16::try_from(v).ok()),
+            13 => m.exit_info = Some(lenient_csm_str(b)),
+            _ => {}
+        }
+    }
+    Some(m)
+}
+
+/// Fallback TLV parser for `0x5204` (`LaneGuidanceInformation`) when strict `iap2-csm` decoding
+/// fails on a non-NUL-terminated description or lane sub-parameter.
+fn lenient_decode_5204(frame: &[u8]) -> Option<LaneGuidanceInformation> {
+    let (msg_id, payload) = iap2_csm::frame_header(frame).ok()?;
+    if msg_id != 0x5204 {
+        return None;
+    }
+    let mut m = LaneGuidanceInformation {
+        display_component_id: None,
+        index: None,
+        lanes: Vec::new(),
+        description: None,
+    };
+    for (id, b) in iap2_csm::split_params(payload) {
+        match id {
+            0 => m.display_component_id = lenient_be_u64(b).and_then(|v| u16::try_from(v).ok()),
+            1 => m.index = lenient_be_u64(b).and_then(|v| u16::try_from(v).ok()),
+            2 => {
+                let mut lane = LaneInformation {
+                    index: None,
+                    status: None,
+                    angles: Vec::new(),
+                    highlight_angle: None,
+                };
+                for (lid, lb) in iap2_csm::split_params(b) {
+                    match lid {
+                        0 => lane.index = lenient_be_u64(lb).and_then(|v| u16::try_from(v).ok()),
+                        1 => lane.status = lenient_be_u64(lb).and_then(|v| u8::try_from(v).ok()),
+                        2 => {
+                            if let Some(a) = lenient_be_i64(lb).and_then(|v| i16::try_from(v).ok()) {
+                                lane.angles.push(a);
+                            }
+                        }
+                        3 => lane.highlight_angle = lenient_be_i64(lb).and_then(|v| i16::try_from(v).ok()),
+                        _ => {}
+                    }
+                }
+                m.lanes.push(lane);
+            }
+            3 => m.description = Some(lenient_csm_str(b)),
+            _ => {}
+        }
+    }
+    Some(m)
+}
+
 fn system_utc() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -985,7 +1111,7 @@ impl Hud {
     pub fn new_for_car(tty: &str, profile_setting: &str, car_name: &str) -> Hud {
         let (profile, why) = detect_profile(profile_setting, car_name);
         let mut h = Self::new_with_profile(tty, profile, why);
-        h.profile_auto_fallback = why == "auto: default 3gen";
+        h.profile_auto_fallback = matches!(profile, Profile::Unknown);
         h.car_name = car_name.to_string();
         h
     }
@@ -1030,6 +1156,22 @@ impl Hud {
             owned_at: None,
             units: Units::Auto,
             decode_errs_5201: 0,
+            decode_errs_5202: 0,
+            decode_errs_5204: 0,
+        }
+    }
+
+    fn redetect_profile(&mut self) {
+        if !self.profile_auto_fallback {
+            return;
+        }
+        let (p, why) = detect_profile("auto", &self.car_name);
+        if p != Profile::Unknown {
+            self.profile_auto_fallback = false;
+            if p != self.profile {
+                self.profile = p;
+                log!("hud: late profile switch -> {} [{}]", p.name(), why);
+            }
         }
     }
 
@@ -1038,20 +1180,13 @@ impl Hud {
         if frame.len() < 6 {
             return;
         }
+        self.redetect_profile();
         match u16::from_be_bytes([frame[4], frame[5]]) {
             0x5201 => {
                 if self.aa_guiding {
                     self.aa_guiding = false;
                     self.aa_rich_nav = false;
                     self.route = Route::default();
-                }
-                if self.profile_auto_fallback {
-                    self.profile_auto_fallback = false;
-                    let (p, why) = detect_profile("auto", &self.car_name);
-                    if p != self.profile {
-                        self.profile = p;
-                        log!("hud: late profile switch -> {} [{}]", p.name(), why);
-                    }
                 }
                 let m = match RouteGuidanceUpdate::decode(frame) {
                     Ok(m) => m,
@@ -1070,7 +1205,20 @@ impl Hud {
                 self.guidance(m);
             }
             0x5202 => {
-                let Ok(m) = RouteGuidanceManeuverUpdate::decode(frame) else { return };
+                let m = match RouteGuidanceManeuverUpdate::decode(frame) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        self.decode_errs_5202 = self.decode_errs_5202.saturating_add(1);
+                        if self.decode_errs_5202 <= 5 {
+                            log!(
+                                "hud: 0x5202 strict decode error ({e}, {} bytes) - falling back to lenient TLV parser",
+                                frame.len()
+                            );
+                        }
+                        let Some(m) = lenient_decode_5202(frame) else { return };
+                        m
+                    }
+                };
                 let Some(i) = m.index else { return };
                 log!("hud: maneuver #{i} type {:?} side {:?} junction {:?} exit angle {:?} angles {:?} after {:?} \
                       between {:?} m lanes {:?}", m.maneuver_type, m.driving_side, m.junction_type, m.exit_angle,
@@ -1100,7 +1248,20 @@ impl Hud {
                 }
             }
             0x5204 => {
-                let Ok(m) = LaneGuidanceInformation::decode(frame) else { return };
+                let m = match LaneGuidanceInformation::decode(frame) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        self.decode_errs_5204 = self.decode_errs_5204.saturating_add(1);
+                        if self.decode_errs_5204 <= 5 {
+                            log!(
+                                "hud: 0x5204 strict decode error ({e}, {} bytes) - falling back to lenient TLV parser",
+                                frame.len()
+                            );
+                        }
+                        let Some(m) = lenient_decode_5204(frame) else { return };
+                        m
+                    }
+                };
                 let Some(i) = m.index else { return };
                 let lanes: Vec<String> = m.lanes.iter()
                     .map(|l| format!("{:?}:{:?}/{:?}", l.status, l.angles, l.highlight_angle))
@@ -1241,7 +1402,7 @@ impl Hud {
         }
         let stale_limit = if self.aa_guiding { AA_STALE } else { STALE };
         if self.last_rx.is_some_and(|t| t.elapsed() > stale_limit) {
-            self.end("no guidance from the phone");
+            self.blank_display("no guidance from the phone");
         } else if self.arrived_at.is_some_and(|t| t.elapsed() > ARRIVED_HOLD) {
             self.end("arrived");
             self.arrived_latched = true;
@@ -1342,14 +1503,7 @@ impl Hud {
     }
 
     pub fn on_aa_status(&mut self, status: i32) {
-        if self.profile_auto_fallback {
-            self.profile_auto_fallback = false;
-            let (p, why) = detect_profile("auto", &self.car_name);
-            if p != self.profile {
-                self.profile = p;
-                log!("hud: late profile switch -> {} [{}]", p.name(), why);
-            }
-        }
+        self.redetect_profile();
         self.refresh_car_tz();
         match status {
             1 => {
@@ -1388,14 +1542,7 @@ impl Hud {
         let Some(notif) = parse_aa_nav_notification(proto) else {
             return;
         };
-        if self.profile_auto_fallback {
-            self.profile_auto_fallback = false;
-            let (p, why) = detect_profile("auto", &self.car_name);
-            if p != self.profile {
-                self.profile = p;
-                log!("hud: late profile switch -> {} [{}]", p.name(), why);
-            }
-        }
+        self.redetect_profile();
         self.refresh_car_tz();
         if !self.aa_guiding {
             self.route = Route::default();
@@ -1572,6 +1719,7 @@ impl Hud {
         let Some(ev) = parse_aa_nav_distance_event(proto) else {
             return;
         };
+        self.redetect_profile();
         self.refresh_car_tz();
         if !self.aa_guiding {
             self.route = Route::default();
@@ -1665,14 +1813,7 @@ impl Hud {
     }
 
     pub fn on_aa_turn(&mut self, turn_side: i32, event: i32, turn_angle: i32, turn_number: i32, road: &str) {
-        if self.profile_auto_fallback {
-            self.profile_auto_fallback = false;
-            let (p, why) = detect_profile("auto", &self.car_name);
-            if p != self.profile {
-                self.profile = p;
-                log!("hud: late profile switch -> {} [{}]", p.name(), why);
-            }
-        }
+        self.redetect_profile();
         if !self.aa_guiding {
             self.route = Route::default();
             self.aa_guiding = true;
@@ -1789,6 +1930,7 @@ impl Hud {
     }
 
     pub fn on_aa_distance(&mut self, dist_m: i32, _time_s: i32, disp_e3: i32, unit: i32) {
+        self.redetect_profile();
         if !self.aa_guiding {
             self.route = Route::default();
             self.aa_guiding = true;
@@ -1845,20 +1987,18 @@ impl Hud {
         })
     }
 
-    /// The CarPlay/Android Auto session or the phone went away.
-    pub fn end(&mut self, why: &str) {
-        self.route = Route::default();
-        self.arrived_at = None;
-        self.arrived_latched = false;
-        self.aa_guiding = false;
-        self.aa_rich_nav = false;
-        if !self.active {
+    /// Blank the cluster/HUD and release `own` while preserving `self.route` (e.g. stale timeout
+    /// or transient paused state so delta-encoded 0x5201 resumption keeps the maneuver table).
+    pub fn blank_display(&mut self, why: &str) {
+        if !self.active || self.profile == Profile::Unknown {
+            self.active = false;
             return;
         }
         self.active = false;
-        log!("hud: guidance ended ({why}) - cluster/HUD back to no guidance");
+        log!("hud: guidance blanked ({why}) - cluster/HUD back to no guidance");
         self.disown();
         let out: Vec<Out> = match self.profile {
+            Profile::Unknown => return,
             Profile::Gen3 => {
                 let mut v: Vec<Out> = [
                     (0x4CC, [0x03, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF0]),
@@ -1903,12 +2043,22 @@ impl Hud {
         };
         self.sent = Frames::default();
         self.last_note.clear();
-        self.send(out);
+        let _ = self.send(out);
+    }
+
+    /// The CarPlay/Android Auto session or the phone went away.
+    pub fn end(&mut self, why: &str) {
+        self.route = Route::default();
+        self.arrived_at = None;
+        self.arrived_latched = false;
+        self.aa_guiding = false;
+        self.aa_rich_nav = false;
+        self.blank_display(why);
     }
 
     /// What the cluster/HUD should show now; None while there is nothing to guide.
     pub fn frames(&self) -> Option<Frames> {
-        if self.arrived_latched {
+        if self.profile == Profile::Unknown || self.arrived_latched {
             return None;
         }
         let r = &self.route;
@@ -1921,6 +2071,7 @@ impl Hud {
             // loading / rerouting: the built-in nav's "calculating" frame
             let mode = if r.state == Some(5) { 0x0A } else { 0x09 };
             match self.profile {
+                Profile::Unknown => return None,
                 Profile::Gen3 => {
                     f.can.push((0x4CC, [mode, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xF0]));
                     f.dest = r.dest.as_deref().map(text_destination);
@@ -1948,6 +2099,7 @@ impl Hud {
             // fresh and show the calculating indicator + destination so AppNavi's idle compass
             // does not overwrite the cluster.
             match self.profile {
+                Profile::Unknown => return None,
                 Profile::Gen3 => {
                     f.can.push((0x4CC, [0x09, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xF0]));
                     f.dest = r.dest.as_deref().map(text_destination);
@@ -1961,8 +2113,9 @@ impl Hud {
             }
             return Some(f);
         };
+        let dist_known = arrived || r.dist_to_maneuver.is_some();
         let dist = if arrived { 0 } else { r.dist_to_maneuver.unwrap_or(0) };
-        let near = arrived || r.dist_to_maneuver.map_or(true, |_| r.near);
+        let near = arrived || (r.dist_to_maneuver.is_some() && r.near);
         let arrow = if near { lk.arrow } else { 0xFF };
         let (eh, em) = if let Some((h, m)) = r.eta_hhmm {
             (h, m)
@@ -1972,7 +2125,10 @@ impl Hud {
             } else {
                 self.car_tz_min.unwrap_or(self.tz_min)
             };
-            let t = ((self.now_utc)() as i64 + s as i64 + i64::from(tz) * 60).rem_euclid(86400);
+            let now_i = (self.now_utc)().min(i64::MAX as u64) as i64;
+            let rem_i = s.min(i64::MAX as u64) as i64;
+            let tz_i = i64::from(tz).saturating_mul(60);
+            let t = now_i.saturating_add(rem_i).saturating_add(tz_i).rem_euclid(86400);
             ((t / 3600) as u8, ((t % 3600) / 60) as u8)
         } else {
             (0xFF, 0xFF)
@@ -1982,6 +2138,7 @@ impl Hud {
             .or_else(|| r.road.clone()).unwrap_or_default();
 
         match self.profile {
+            Profile::Unknown => return None,
             Profile::Gen3 => {
                 // Resolve the unit system once for the whole route. Auto follows the phone's
                 // CarPlay iAP2 / Android Auto route-guidance units first, then falls back to the
@@ -1996,13 +2153,17 @@ impl Hud {
                         .or_else(crate::ev::cluster_imperial)
                         .unwrap_or(false),
                 };
-                let (nb, val, t) = enc(dist, sub_for(dist, imp, r.dist_to_maneuver_units));
-                let v = le(val as u32);
-                f.can.push((0x4CC, if near {
-                    [lk.mode, 0, 0, lk.arrow, v[0], v[1], nb, t << 4]
+                if !dist_known {
+                    f.can.push((0x4CC, [lk.code, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xF0]));
                 } else {
-                    [lk.code, 0, 0, 0xFF, v[0], v[1], 0xF0 | nb, t << 4]
-                }));
+                    let (nb, val, t) = enc(dist, sub_for(dist, imp, r.dist_to_maneuver_units));
+                    let v = le(val as u32);
+                    f.can.push((0x4CC, if near {
+                        [lk.mode, 0, 0, lk.arrow, v[0], v[1], nb, t << 4]
+                    } else {
+                        [lk.code, 0, 0, 0xFF, v[0], v[1], 0xF0 | nb, t << 4]
+                    }));
+                }
                 // (unit nibble, tenths, LE value) for the 0x63E / 0x641 list entries
                 let list_entry = |m_opt: Option<u32>, unit: Option<PhoneUnit>| -> (u8, u8, [u8; 2]) {
                     match m_opt {
@@ -2017,19 +2178,23 @@ impl Hud {
                 // Google Maps leaves distance_between unset on most maneuvers: send "no distance"
                 // (unit F) rather than 0 m.
                 let next_gap = |k: u16| (!arrived).then(|| next(k)).flatten().and_then(|n| n.distance_between);
-                let (u1, t1, w1) = list_entry(Some(dist), r.dist_to_maneuver_units);
+                let (u1, t1, w1) = list_entry(dist_known.then_some(dist), r.dist_to_maneuver_units);
                 let (u2, t2, w2) = list_entry(next_gap(1), None);
                 let (_, _, w3) = list_entry(next_gap(2), None);
                 // byte 1 is <unit 2 << 4 | tenths 2> (IONIQ 6 built-in nav 2026-12-21: 1.6 km then
                 // 4.6 km -> `61 16 01 00 04 00 01 00`); the built-in nav sends no 0x641 while guiding.
                 f.can.push((0x63E, [(t1 << 4) | u1, (u2 << 4) | t2, w1[0], w1[1], w2[0], w2[1], w3[0], w3[1]]));
                 // the built-in nav sends no metres in 0x640 for a roundabout: `ff ff ff 00 ff ff ff <bar>`
-                let d_q = le(quantize_small(dist).min(990));
-                f.can.push((0x640, if is_roundabout_code(lk.code) {
-                    [0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, bar(dist, near)]
+                if !dist_known {
+                    f.can.push((0x640, [0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xFF]));
                 } else {
-                    [d_q[0], d_q[1], 0, 0, 0xFF, 0xFF, 0xFF, bar(dist, near)]
-                }));
+                    let d_q = le(quantize_small(dist).min(990));
+                    f.can.push((0x640, if is_roundabout_code(lk.code) {
+                        [0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, bar(dist, near)]
+                    } else {
+                        [d_q[0], d_q[1], 0, 0, 0xFF, 0xFF, 0xFF, bar(dist, near)]
+                    }));
+                }
                 f.can.push((0x4E8, match r.dist_remaining {
                     Some(rem_m) => {
                         let (nb, val, t) = enc(rem_m, sub_for(rem_m, imp, r.dist_remaining_units));
@@ -2058,10 +2223,18 @@ impl Hud {
                 // - near (<= 400 m): [mode, 0, 0, arrow, m_hi, m_lo, 0x00, bar_lvl<<4]
                 // - far < 1000 m:    [code, 0, 0, 0xFF,  m_hi, m_lo, 0x0F, 0xF0]
                 // - far >= 1000 m:   [code, 0, 0, 0xFF, km_hi, km_lo, 0x1F, 0xF0 | tenth]
-                let bar_pct = if arrived || lk.mode == 0x71 { 0 } else { bar(dist, near) };
-                let bar_lvl = bar_pct / 10;
+                let bar_pct = if !dist_known {
+                    0xFF
+                } else if arrived || lk.mode == 0x71 {
+                    0
+                } else {
+                    bar(dist, near)
+                };
+                let bar_lvl = if !dist_known { 0x0F } else { bar_pct / 10 };
                 let dist_q = quantize_small(dist).min(990);
-                f.can.push((0x115, if near {
+                f.can.push((0x115, if !dist_known {
+                    [lk.code, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xF0]
+                } else if near {
                     let d = be(dist_q);
                     [lk.mode, 0, 0, lk.arrow, d[0], d[1], 0x00, bar_lvl << 4]
                 } else if dist < 1000 {
@@ -2109,11 +2282,13 @@ impl Hud {
                         })
                         .collect()
                 };
-                let (u1, t1, w1) = list_dist(dist);
                 let mut f507 = LIST_EMPTY;
                 let mut f3ca = LIST_EMPTY;
-                f507[0] = (u1 << 4) | t1;
-                f507[2..4].copy_from_slice(&w1);
+                if dist_known {
+                    let (u1, t1, w1) = list_dist(dist);
+                    f507[0] = (u1 << 4) | t1;
+                    f507[2..4].copy_from_slice(&w1);
+                }
                 if let Some(&(_, d2)) = items.first() {
                     let (u2, t2, w2) = list_dist(d2);
                     f507[1] = (t2 << 4) | 0x0F;
@@ -2133,16 +2308,23 @@ impl Hud {
                 codes.extend(items.iter().map(|&(c, _)| c));
                 f.list = Some(text_list_2d(&codes, &street));
                 f.dest = r.dest.as_deref().filter(|s| !s.is_empty()).map(text_destination_2d);
-                f.street = (!street.is_empty()).then(|| text_street(&street));
+                f.street = (!street.is_empty()).then(|| text_street_2d(&street));
             }
         }
         Some(f)
     }
 
     fn render(&mut self, refresh: Refresh) {
+        if self.profile == Profile::Unknown {
+            return;
+        }
         let Some(f) = self.frames() else {
-            if self.active && self.route.state == Some(0) {
-                self.end("the phone ended guidance");
+            if self.active {
+                if self.route.state == Some(0) {
+                    self.end("the phone ended guidance");
+                } else {
+                    self.blank_display("guidance paused");
+                }
             }
             return;
         };
@@ -2183,7 +2365,11 @@ impl Hud {
             self.active = true;
         }
         self.touch_own();
-        let id_tag = match self.profile { Profile::Gen3 => "4CC", Profile::Classic2D => "115" };
+        let id_tag = match self.profile {
+            Profile::Gen3 => "4CC",
+            Profile::Classic2D => "115",
+            Profile::Unknown => "UNK",
+        };
         let note = format!("{id_tag} {} | list {} | lanes {}",
             f.can.first().map_or(String::new(), |(_, d)| crate::hex(&d[..8], 8)),
             f.list.as_deref().map_or(String::new(), |l| crate::hex(&l[..5], 5)),
@@ -2192,15 +2378,15 @@ impl Hud {
             log!("hud: -> {note} ({} m)", self.route.dist_to_maneuver.unwrap_or(0));
             self.last_note = note;
         }
-        self.sent = f;
+        let sent_ok = out.is_empty() || self.send(out);
+        if sent_ok {
+            self.sent = f;
+        }
         if refresh == Refresh::All {
             self.last_refresh = Instant::now();
         }
         if refresh != Refresh::No {
             self.last_fast = Instant::now();
-        }
-        if !out.is_empty() {
-            self.send(out);
         }
     }
 
@@ -2239,19 +2425,21 @@ impl Hud {
         }
     }
 
-    fn send(&mut self, frames: Vec<Out>) {
-        let Some(tx) = &self.out else { return };
+    fn send(&mut self, frames: Vec<Out>) -> bool {
+        let Some(tx) = &self.out else { return true };
         match tx.try_send(frames) {
-            Ok(()) => {}
+            Ok(()) => true,
             Err(mpsc::TrySendError::Full(_)) => {
                 self.out_drops = self.out_drops.saturating_add(1);
                 if self.out_drops == 1 || self.out_drops % 100 == 0 {
                     log!("hud: UART queue full, dropped {} refresh batch(es)", self.out_drops);
                 }
+                false
             }
             Err(mpsc::TrySendError::Disconnected(_)) => {
                 log!("hud: UART writer disconnected");
                 self.out = None;
+                false
             }
         }
     }
@@ -3617,6 +3805,7 @@ mod tests {
                 match profile {
                     Profile::Gen3 => f.can[0].1[0] == 0x0D && f.can[2].1[7] > 0,
                     Profile::Classic2D => f.can[0].1[0] == 0x0D && f.can[1].1[7] > 0,
+                    Profile::Unknown => unreachable!(),
                 }
             };
 
@@ -3778,18 +3967,37 @@ mod tests {
         let cmd = |parts: &[&str]| parts.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
         let canservice_4 = vec![cmd(&["/app/bin/CANService", "-v", "4"])];
 
-        // 1. CANService with trailing "4" (CAN_TYPE=4 = CAN-FD) must NEVER select Classic2D,
-        //    even when car_name is empty or generic.
+        // 1. CANService with trailing "4" (CAN_TYPE=4 = CAN-FD) without positive vehicle/HMI info
+        //    fails closed to Profile::Unknown (never guesses Gen3 and never emits CAN frames).
         assert_eq!(
             detect_profile_from_cmdlines("auto", "", canservice_4.clone()),
-            (Profile::Gen3, "auto: default 3gen")
+            (Profile::Unknown, "auto: unknown")
         );
         assert_eq!(
             detect_profile_from_cmdlines("auto", "Hyundai", canservice_4.clone()),
-            (Profile::Gen3, "auto: default 3gen")
+            (Profile::Unknown, "auto: unknown")
         );
 
-        // On an IONIQ 6 / IONIQ 5 / EV6, VBTConfig name selects Gen3 immediately with no fallback.
+        // Kia EV6 HMI flags (-vv:29 -dt:4 -et:8 -pvv:0x1D) MUST resolve Gen3 (never 2D).
+        assert_eq!(
+            detect_profile_from_cmdlines(
+                "auto",
+                "",
+                vec![cmd(&["/app/bin/ApplicationManager", "-vv:29", "-dt:4", "-et:8", "-pvv:0x1D"])],
+            ),
+            (Profile::Gen3, "auto: -dt:4")
+        );
+        // -dt:3 selects Classic2D when no explicit -vv/-pvv overrides it.
+        assert_eq!(
+            detect_profile_from_cmdlines(
+                "auto",
+                "",
+                vec![cmd(&["/app/bin/ApplicationManager", "-dt:3", "-et:0"])],
+            ),
+            (Profile::Classic2D, "auto: -dt:3")
+        );
+
+        // On an IONIQ 6 / IONIQ 5 / EV6, positive detected name selects Gen3 with no fallback.
         for name in ["IONIQ 6", "Ioniq 5", "EV6", "EV9", "GV60"] {
             assert_eq!(
                 detect_profile_from_cmdlines("auto", name, canservice_4.clone()),
@@ -3801,19 +4009,18 @@ mod tests {
             assert!(!h.profile_auto_fallback, "car_name={name} must not set profile_auto_fallback");
         }
 
-        // Even if profile_auto_fallback is true (e.g. generic/empty car_name) and a 0x5201 or AA
-        // nav update triggers the lazy re-check, it stays Gen3 and emits 0x4CC (not 0x115).
+        // Unknown profile fails closed: profile_auto_fallback stays true, frames() returns None,
+        // and render/end/blank_display never transmit or touch own flag.
         let mut h = Hud::new_for_car("", "auto", "");
-        assert_eq!(h.profile, Profile::Gen3);
+        assert_eq!(h.profile, Profile::Unknown);
         assert!(h.profile_auto_fallback);
         for (_, frame) in &demo_route()[..5] {
             h.on_frame(frame);
         }
-        assert_eq!(h.profile, Profile::Gen3);
-        assert!(!h.profile_auto_fallback);
-        let f = h.frames().expect("Gen3 frames after 0x5201");
-        assert_eq!(f.can[0].0, 0x4CC);
-        assert!(f.can.iter().all(|(id, _)| *id != 0x115));
+        assert_eq!(h.profile, Profile::Unknown);
+        assert!(h.profile_auto_fallback);
+        assert!(h.frames().is_none());
+        assert!(!h.active);
 
         // 2. Inster / Casper via VBTConfig name or -vv:85 / -pvv:0x55 selects Classic2D.
         assert_eq!(
@@ -3846,6 +4053,7 @@ mod tests {
 
         // 3. Universal OEM AppNavi CANService `1 <ecCanDBGeneration> 0 <ecoType>` detection
         //    + i30 Sedan N / Elantra (`CN7_PE` / `CN7N_PE`, `-vv:74` / `-pvv:0x12`, Issue #10).
+        //    CANService beats VBTConfig name and HMI flags.
         assert_eq!(
             detect_profile_from_cmdlines("auto", "i30 Sedan N", Vec::<Vec<String>>::new()),
             (Profile::Classic2D, "auto: VBTConfig name")
@@ -3865,10 +4073,10 @@ mod tests {
         assert_eq!(
             detect_profile_from_cmdlines(
                 "auto",
-                "Hyundai",
+                "Ioniq 5",
                 vec![cmd(&["/navi2/Bin/CANService", "1", "0", "0", "0"])],
             ),
-            (Profile::Classic2D, "auto: CANService ecCanDBGeneration<=1")
+            (Profile::Classic2D, "auto: CANService 2D")
         );
         assert_eq!(
             detect_profile_from_cmdlines(
@@ -3876,7 +4084,7 @@ mod tests {
                 "Kia",
                 vec![cmd(&["/navi/Bin/CANService", "1", "1", "0", "4"])],
             ),
-            (Profile::Classic2D, "auto: CANService ecCanDBGeneration<=1")
+            (Profile::Classic2D, "auto: CANService 2D")
         );
         assert_eq!(
             detect_profile_from_cmdlines(
@@ -3884,7 +4092,15 @@ mod tests {
                 "Hyundai",
                 vec![cmd(&["/navi2/Bin/CANService", "1", "2", "0", "4"])],
             ),
-            (Profile::Gen3, "auto: CANService ecCanDBGeneration>=2")
+            (Profile::Gen3, "auto: CANService 3Gen")
+        );
+        assert_eq!(
+            detect_profile_from_cmdlines(
+                "auto",
+                "Hyundai",
+                vec![cmd(&["/navi2/Bin/CANService", "1", "3", "0", "4"])],
+            ),
+            (Profile::Gen3, "auto: CANService 3Gen")
         );
     }
 
@@ -4473,5 +4689,127 @@ mod tests {
         let f = h.frames().unwrap();
         assert_eq!(f.can[0], (0x115, [0xAE, 0x00, 0x00, 0xFF, 0x00, 0x04, 0x1F, 0xF8]));
         assert_eq!(f.list.as_ref().map(|l| l[..5].to_vec()), Some(vec![0xF2, 0x03, 0xAE, 0xAE, 0xC9]));
+    }
+
+    #[test]
+    fn blank_display_preserves_route_on_pause_and_stale_and_unknown_dist_is_far() {
+        let mut h = Hud::new_with_profile("", Profile::Gen3, "test");
+        for (_, frame) in &demo_route()[..5] {
+            h.on_frame(frame);
+        }
+        assert!(h.active && !h.route.maneuvers.is_empty());
+        let saved_maneuvers = h.route.maneuvers.len();
+
+        // Paused state (state == 4) blanks display without wiping the maneuver table
+        let paused = RouteGuidanceUpdate {
+            display_component_id: None,
+            state: Some(4),
+            maneuver_state: None,
+            current_road_name: None,
+            destination_name: None,
+            eta: None,
+            time_remaining: None,
+            distance_remaining: None,
+            distance_remaining_display: None,
+            distance_remaining_units: None,
+            distance_to_maneuver: None,
+            distance_to_maneuver_display: None,
+            distance_to_maneuver_units: None,
+            current_maneuver_list: None,
+            maneuver_count: None,
+            visible_in_app: None,
+            lane_guidance_index: None,
+            lane_guidance_count: None,
+            lane_guidance_shown: None,
+            source_name: None,
+            source_supports_route_guidance: None,
+            destination_time_zone_offset_minutes: None,
+        };
+        h.on_frame(&paused.encode());
+        assert!(!h.active, "state=4 must blank display");
+        assert_eq!(h.route.maneuvers.len(), saved_maneuvers, "state=4 must preserve maneuvers");
+
+        // Resuming with delta state=1 restores guidance using preserved maneuver table
+        let mut resume = paused;
+        resume.state = Some(1);
+        h.on_frame(&resume.encode());
+        assert!(h.active && h.frames().is_some());
+
+        // Unknown distance while not arrived emits far unknown-distance form (never 0 m "turn now")
+        h.route.dist_to_maneuver = None;
+        let f_gen3 = h.frames().unwrap();
+        assert_eq!(f_gen3.can[0].1[3..8], [0xFF, 0xFF, 0xFF, 0xFF, 0xF0]);
+        assert_eq!(f_gen3.can[2].1[7], 0xFF);
+        h.profile = Profile::Classic2D;
+        let f_2d = h.frames().unwrap();
+        assert_eq!(f_2d.can[0].1[3..8], [0xFF, 0xFF, 0xFF, 0xFF, 0xF0]);
+        assert_eq!(f_2d.can[1].1[7], 0xFF);
+    }
+
+    #[test]
+    fn send_full_does_not_mark_sent_and_text_2d_saturating_and_lenient_5202_5204() {
+        // VEH-12: when UART channel is full, self.sent must not advance
+        let (tx, _rx) = mpsc::sync_channel::<Vec<Out>>(1);
+        tx.try_send(Vec::new()).unwrap(); // fill channel
+        let mut h = Hud::new_with_profile("", Profile::Gen3, "test");
+        h.out = Some(tx);
+        for (_, frame) in &demo_route()[..5] {
+            h.on_frame(frame);
+        }
+        assert!(h.out_drops > 0);
+        assert!(h.sent.can.is_empty(), "dropped UART write must not advance self.sent");
+
+        // VEH-28: saturating arithmetic on u32::MAX / u64::MAX
+        let _ = quantize_small(u32::MAX);
+        h.out = None;
+        h.now_utc = || u64::MAX;
+        h.route.time_remaining = Some(u64::MAX);
+        assert!(h.frames().is_some());
+
+        // VEH-29: 2D street TP capped to 72 UTF-16LE bytes (36 code units) + 3 framing bytes = 75 bytes max
+        let long = "A".repeat(80);
+        let st2d = text_street_2d(&long);
+        assert_eq!(st2d.len(), 1 + 72 + 2);
+        assert_eq!(st2d[0], 0xF0);
+
+        // LIV-05: lenient_decode_5202 and lenient_decode_5204 recover when strict decode fails
+        // (e.g. 4-byte integer for a u16 parameter or invalid UTF-8 byte in an optional string)
+        let mut f5202 = vec![0x40, 0x40, 0x00, 0x00, 0x52, 0x02];
+        // param 1: index = 3 encoded as 4 bytes (fails strict u16 decode!)
+        f5202.extend_from_slice(&[0x00, 0x08, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03]);
+        // param 3: maneuver_type = 2 (right)
+        f5202.extend_from_slice(&[0x00, 0x05, 0x00, 0x03, 0x02]);
+        // param 4: after_maneuver_road_name without trailing NUL
+        f5202.extend_from_slice(&[0x00, 0x08, 0x00, 0x04, b'M', b'a', b'i', b'n']);
+        let len5202 = f5202.len() as u16;
+        f5202[2..4].copy_from_slice(&len5202.to_be_bytes());
+        assert!(RouteGuidanceManeuverUpdate::decode(&f5202).is_err());
+        let m5202 = lenient_decode_5202(&f5202).expect("lenient 5202");
+        assert_eq!(m5202.index, Some(3));
+        assert_eq!(m5202.maneuver_type, Some(2));
+        assert_eq!(m5202.after_maneuver_road_name.as_deref(), Some("Main"));
+
+        let mut f5204 = vec![0x40, 0x40, 0x00, 0x00, 0x52, 0x04];
+        // param 1: index = 1 encoded as 4 bytes (fails strict u16 decode!)
+        f5204.extend_from_slice(&[0x00, 0x08, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01]);
+        // param 2: lane group with index=0, status=2, angle=0
+        let mut grp = Vec::new();
+        grp.extend_from_slice(&[0x00, 0x06, 0x00, 0x00, 0x00, 0x00]);
+        grp.extend_from_slice(&[0x00, 0x05, 0x00, 0x01, 0x02]);
+        grp.extend_from_slice(&[0x00, 0x06, 0x00, 0x02, 0x00, 0x00]);
+        let glen = (4 + grp.len()) as u16;
+        f5204.extend_from_slice(&glen.to_be_bytes());
+        f5204.extend_from_slice(&[0x00, 0x02]);
+        f5204.extend_from_slice(&grp);
+        // param 3: description without trailing NUL
+        f5204.extend_from_slice(&[0x00, 0x08, 0x00, 0x03, b'L', b'a', b'n', b'e']);
+        let len5204 = f5204.len() as u16;
+        f5204[2..4].copy_from_slice(&len5204.to_be_bytes());
+        assert!(LaneGuidanceInformation::decode(&f5204).is_err());
+        let m5204 = lenient_decode_5204(&f5204).expect("lenient 5204");
+        assert_eq!(m5204.index, Some(1));
+        assert_eq!(m5204.lanes.len(), 1);
+        assert_eq!(m5204.lanes[0].status, Some(2));
+        assert_eq!(m5204.description.as_deref(), Some("Lane"));
     }
 }

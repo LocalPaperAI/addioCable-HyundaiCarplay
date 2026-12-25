@@ -154,7 +154,7 @@ fn command(key: &str, target: &Value, now: &Value, step: bool) -> Option<Vec<Fra
         "ac" => vec![set(0x49F, 5, 0x3F | on(target)? << 6)],
         "recirculation" => vec![set(0x49F, 4, 0xF3 | on(target)? << 2), set(0x49F, 4, 0xFF)],
         "ventMode" => match target.as_i64()? {
-            m @ 1..=4 => vec![set(0x49F, 3, (m as u8) << 4 | 0x0F)],
+            m @ (1 | 2 | 3 | 4 | 7 | 9 | 10) => vec![set(0x49F, 3, ((m as u8) << 4) | 0x0F)],
             _ => return None,
         },
         "driverSeatHeating" | "passengerSeatHeating" => {
@@ -257,10 +257,39 @@ pub struct Commands {
     ultra: bool,
 }
 
-/// what the car shows, with the vent mode as the one value it is
+/// Compare target vs live car value (using 0.05 C tolerance for temperature setpoints).
+fn values_match(key: &str, a: &Value, b: &Value) -> bool {
+    if TEMPERATURES.contains(&key)
+        && let (Some(fa), Some(fb)) = (a.as_f64(), b.as_f64())
+    {
+        return (fa - fb).abs() < 0.05;
+    }
+    a == b
+}
+
+/// True when the goal itself wakes the HVAC from OFF (`on`, `maxDefrost`, `auto`, `ac`, or `fanLevel` 1..=8).
+fn wakes_from_off(key: &str, target: &Value) -> bool {
+    matches!(
+        (key, target),
+        ("on" | "maxDefrost" | "auto" | "ac", Value::Bool(true))
+    ) || (key == "fanLevel" && target.as_i64().is_some_and(|l| (1..=8).contains(&l)))
+}
+
+/// what the car shows, with the vent mode canonicalized to the commandable code
 fn shown(frames: &Frames) -> Map<String, Value> {
     let mut c = frames.climate();
     if let Some(m) = frames.vent_mode() {
+        let m = if frames.has_2d_climate_frames() {
+            m
+        } else {
+            match m {
+                11 => 7,
+                12 => 4,
+                13 => 9,
+                5 | 6 | 14 => 10,
+                other => other,
+            }
+        };
         c.insert("ventMode".into(), json!(m));
     }
     c
@@ -290,6 +319,9 @@ impl Commands {
                     [false, true, true] => json!(2),
                     [false, false, true] => json!(3),
                     [true, false, true] => json!(4),
+                    [true, true, false] if !is_2d => json!(7),
+                    [true, true, true] if !is_2d => json!(9),
+                    [true, false, false] if !is_2d => json!(10),
                     _ => json!(null),
                 })
             } else {
@@ -297,18 +329,22 @@ impl Commands {
             };
             let yes = target == json!(true) || target.as_i64().is_some_and(|l| l > 0);
             match key {
-                "maxAc" if allowed.takes(key) && yes && is("on", json!(true)) => {
+                "fanLevel" if target.as_i64() == Some(0) && allowed.takes("on") => {
+                    wanted.push(("on", json!(false)));
+                }
+                "maxAc" if allowed.takes(key) && yes => {
                     if !is("maxAc", json!(true)) {
                         self.before_max = Some(car.clone());
                     }
                     self.max_under_way = true;
+                    // Push fanLevel=8 and ac=true first so HVAC wakes from OFF before Lo setpoints leave.
+                    wanted.extend([("fanLevel", json!(8)), ("ac", json!(true))]);
                     let lo_target = if is_2d { LO_2D } else { LOWEST };
                     wanted.push(("driverTargetC", json!(lo_target)));
                     // with SYNC on the passenger side follows by itself
                     if !is("zonesSynced", json!(true)) {
                         wanted.push(("passengerTargetC", json!(lo_target)));
                     }
-                    wanted.extend([("ac", json!(true)), ("fanLevel", json!(8))]);
                     if is_2d {
                         wanted.push(("recirculation", json!(true)));
                     }
@@ -346,7 +382,17 @@ impl Commands {
                 "frontWindowHeating" | "maxDefrost" => {
                     if yes && !is("maxDefrost", json!(true)) {
                         let manual = is("auto", json!(false)) && is("on", json!(true));
-                        self.before_defrost = car.get("ventMode").filter(|m| manual && (1..=4).contains(&m.as_i64().unwrap_or(0))).cloned();
+                        self.before_defrost = car
+                            .get("ventMode")
+                            .filter(|m| {
+                                manual
+                                    && match m.as_i64().unwrap_or(0) {
+                                        1..=4 => true,
+                                        7 | 9 | 10 if !is_2d => true,
+                                        _ => false,
+                                    }
+                            })
+                            .cloned();
                     }
                     match self.before_defrost.clone() {
                         Some(mode) if !yes && is("maxDefrost", json!(true)) => wanted.push(("ventMode", mode)),
@@ -364,6 +410,7 @@ impl Commands {
                     && !self.ultra
                     && !is_2d
                     && !self.max_under_way
+                    && is("on", json!(true))
                     && !is("maxAc", json!(true))
                     && self.temperature_at.is_none_or(|t| at - t >= TOGETHER)
                     && is("ac", json!(true))
@@ -380,8 +427,16 @@ impl Commands {
                 }
             }
         }
+        let waking_batch = self.max_under_way || wanted.iter().any(|(k, t)| wakes_from_off(k, t));
         for (key, mut target) in wanted {
             let now = car.get(key).cloned().unwrap_or(Value::Null);
+            // VEH-22: snap incoming temperature setpoints to 0.5 C steps before gap adjustment.
+            if TEMPERATURES.contains(&key)
+                && let Some(t) = target.as_f64()
+            {
+                let snapped = (t * 2.0).round() / 2.0;
+                target = json!(snapped);
+            }
             // EU Type B (2D CF_Datc_TempDisp_Sts != 0 and 3DHigh) setpoints jump directly
             // 16.0 (LO) <-> 17.0..=27.0 <-> 28.0 (HI) with no 16.5 or 27.5 on the car: snap
             // those two gap values in the direction of travel so 2D step pulses never bounce.
@@ -401,20 +456,27 @@ impl Commands {
             let prev_sent = self
                 .goals
                 .iter()
-                .find(|g| g.key == key && is_slider && g.target != now)
+                .find(|g| g.key == key && is_slider && !values_match(key, &g.target, &now))
                 .and_then(|g| g.sent);
             self.goals.retain(|g| g.key != key);
             let apart = key.ends_with("SeatHeating") || key == "rearWindowHeating";
-            let same_car = (frames.has_3dhigh_climate_frames() || is_2d)
+            // VEH-03 + VEH-04: require live CAN climate frames matching the configured 2D vs 3DHigh family
+            let family_live_ok = if climate_can::is_2d() {
+                frames.has_live_2d_climate_frames()
+            } else {
+                frames.has_live_3dhigh_climate_frames()
+            };
+            let same_car = family_live_ok
                 && car.contains_key("zonesSynced")
                 && car.contains_key("ventMode");
+            let wakes = wakes_from_off(key, &target) || (self.max_under_way && waking_batch);
             let refused = if !allowed.takes(key) {
                 Some("not allowed")
             } else if !same_car {
                 Some("no climate frames of a supported car")
             } else if now.is_null() && key != "rearWindowHeating" {
                 Some("the car has not shown this value yet")
-            } else if !apart && !(target == json!(true) && matches!(key, "on" | "maxDefrost")) && car.get("on") != Some(&json!(true)) {
+            } else if !apart && !wakes && car.get("on") != Some(&json!(true)) {
                 Some("the climate is off")
             } else if steps(key, frames).zip(target.as_i64()).is_some_and(|((heat, vent), l)| l > heat || l < -vent) {
                 Some("this seat does not have it")
@@ -425,7 +487,7 @@ impl Commands {
             };
             if let Some(why) = refused {
                 log.push(format!("command {key} -> {target}: nothing sent, {why}"));
-            } else if now == target {
+            } else if values_match(key, &now, &target) {
                 log.push(format!("command {key} -> {target}: already so"));
             } else {
                 log.push(format!("command {key}: {now} -> {target}"));
@@ -437,6 +499,10 @@ impl Commands {
 
     pub fn is_empty(&self) -> bool {
         self.goals.is_empty()
+    }
+    /// what this key is on its way to, if anything
+    pub fn target(&self, key: &str) -> Option<&Value> {
+        self.goals.iter().find(|g| g.key == key).map(|g| &g.target)
     }
     pub fn clear(&mut self) {
         self.goals.clear();
@@ -486,7 +552,7 @@ impl Commands {
         let mut log = Vec::new();
         self.goals.retain_mut(|g| {
             let value = car.get(g.key).cloned().unwrap_or(Value::Null);
-            if value == g.target {
+            if values_match(g.key, &value, &g.target) {
                 log.push(format!("command {} -> {}: the car did it ({} sent)", g.key, g.target, g.total));
                 return false;
             }
@@ -553,6 +619,38 @@ impl Commands {
 
 pub fn hex(f: &Frame) -> String {
     f.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ")
+}
+
+pub fn hex_compact(f: &Frame) -> String {
+    f.iter().map(|b| format!("{b:02X}")).collect()
+}
+
+pub fn parse_hex_frame(s: &str) -> Option<Frame> {
+    let s = s.trim();
+    if s.len() != 22 {
+        return None;
+    }
+    let mut out = [0u8; 11];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Runs `<program> call-pair <delay_ms> <press_hex> <release_hex>`: atomic press+release inside
+/// one child process ignoring SIGTERM during the <=300 ms hold so press-without-release cannot happen.
+pub fn deliver_pair(program: &str, delay_ms: u64, press: &Frame, release: &Frame) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    let out = Command::new(program)
+        .args(["call-pair", &delay_ms.to_string(), &hex_compact(press), &hex_compact(release)])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("{program}: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    Err(if why.is_empty() { format!("failed ({})", out.status) } else { why })
 }
 
 /// Runs `<program> call <11 bytes>`: a copy of this program, staged by the bridge under a file name the
@@ -763,7 +861,7 @@ pub fn known(f: &Frame) -> bool {
             (0x49F, [(0, 0x7F | 0xBF | 0xDF | 0xEF)]) => true,
             (0x49F, [] | [(1, OFF)] | [(5, DEFROST)]) => true,
             (0x49F, [(1, v)]) => v & 0x0F == 0x0F && (2..=9).contains(&(v >> 4)),
-            (0x49F, [(3, v)]) => v & 0x0F == 0x0F && (1..=4).contains(&(v >> 4)),
+            (0x49F, [(3, v)]) => v & 0x0F == 0x0F && matches!(v >> 4, 1 | 2 | 3 | 4 | 7 | 9 | 10),
             (0x49F, [(4 | 5, 0x3F | 0x7F)]) => true,
             (0x49F, [(4, 0xF3 | 0xF7)]) => true,
             (0x4A2 | 0x4A1, []) => true,
@@ -793,10 +891,15 @@ mod tests {
     use super::*;
 
     const ON: &str = "E038001#0000001112131401 E038201#0000000100020900 E038301#0000001000000000 E038401#0000000400000003 496#16 475#16";
+    fn feed_live(f: &mut Frames, text: &str) {
+        for (id, d) in text.split_whitespace().filter_map(climate_can::parse) {
+            let _ = f.take(id, &d);
+        }
+    }
     fn car(more: &str) -> Frames {
         let mut f = Frames::default();
-        f.load(ON);
-        f.load(more);
+        feed_live(&mut f, ON);
+        feed_live(&mut f, more);
         f
     }
     fn h(f: &[Frame]) -> Vec<String> {
@@ -860,8 +963,8 @@ mod tests {
         assert!(c.is_empty());
         c.ask(Allowed::Temperature, &["fanLevel", "on"], &phone, &car(""), Instant::now());
         assert!(c.is_empty());
-        // climate off, or nothing heard from the car
-        c.ask(Allowed::All, &["driverTargetC", "fanLevel"], &phone, &car("E038001#0000000000000001 E038401#0000000000000001"), Instant::now());
+        // climate off (non-waking key), or nothing heard from the car
+        c.ask(Allowed::All, &["driverTargetC"], &phone, &car("E038001#0000000000000001 E038401#0000000000000001"), Instant::now());
         c.ask(Allowed::All, &["driverTargetC", "fanLevel"], &phone, &Frames::default(), Instant::now());
         assert!(c.is_empty());
         // another car: the seat ids alone
@@ -1007,7 +1110,7 @@ mod tests {
         let mut c = Commands::default();
         let auto = car("E038201#0000000000040800");
         write(&mut c, json!({"maxAc": true}), &auto, t);
-        assert_eq!(goals(&c), [("driverTargetC", json!(17.0)), ("ac", json!(true)), ("fanLevel", json!(8))]);
+        assert_eq!(goals(&c), [("fanLevel", json!(8)), ("ac", json!(true)), ("driverTargetC", json!(17.0))]);
         assert!(c.pending("maxAc"));
         let max = car("E038001#0000000606060601 E038201#0000000100010900 E038401#0000000900000001");
         assert_eq!(max.climate()["maxAc"], json!(true));
@@ -1043,7 +1146,7 @@ mod tests {
             (5, -1, Some("3F")), (5, 2, Some("8F")), (6, -2, Some("4F")), (6, 2, Some("7F")), (7, -1, None),
         ] {
             let mut f = Frames::default();
-            f.load(&format!("{climate} 496#{:02X} 475#16", 2 << 3 | option));
+            feed_live(&mut f, &format!("{climate} 496#{:02X} 475#16", 2 << 3 | option));
             let mut c = Commands::default();
             write(&mut c, json!({"driverSeatHeating": level}), &f, t);
             let sent = c.next(&f, t).0;
@@ -1087,8 +1190,8 @@ mod tests {
         // mode 3 (floor), AUTO off (0), A/C off (0), OpSts 1 (on), blower 4 (fan 3), SYNC off (2), Type B + fresh (0x90)
         let car_2d = |more: &str| {
             let mut f = Frames::default();
-            f.load("131#163B4B0010384800 132#1300001000040004 134#0000000200000000 135#9000000000000000 15E#0000000000000000 19E#2626000000000000");
-            f.load(more);
+            feed_live(&mut f, "131#163B4B0010384800 132#1300001000040004 134#0000000200000000 135#9000000000000000 15E#0000000000000000 19E#2626000000000000");
+            feed_live(&mut f, more);
             f
         };
 
@@ -1187,9 +1290,9 @@ mod tests {
         assert_eq!(
             goals(&c_max),
             [
-                ("driverTargetC", json!(16.0)),
-                ("ac", json!(true)),
                 ("fanLevel", json!(8)),
+                ("ac", json!(true)),
+                ("driverTargetC", json!(16.0)),
                 ("recirculation", json!(true)),
             ]
         );
@@ -1218,5 +1321,100 @@ mod tests {
         c_on.ask(Allowed::All, &["on"], json!({"on": true}).as_object().unwrap(), &dark_2d, t);
         assert_eq!(h(&c_on.next(&dark_2d, t).0), ["00 34 08 FF FF FF FF FD FF FF FF"]);
         });
+    }
+
+    #[test]
+    fn issue62_all_7_3dhigh_vents_and_modedef_confirm_and_2d_rejects_7_9_10() {
+        let t = Instant::now();
+        let base = car("");
+        for (vents, code, want_hex, confirm_mode) in [
+            ((true, true, false), 7, "04 9F 08 FF FF FF 7F FF FF FF FF", 11u8),
+            ((true, true, true), 9, "04 9F 08 FF FF FF 9F FF FF FF FF", 13u8),
+            ((true, false, false), 10, "04 9F 08 FF FF FF AF FF FF FF FF", 14u8),
+            ((true, false, true), 4, "04 9F 08 FF FF FF 4F FF FF FF FF", 12u8),
+        ] {
+            let phone = json!({
+                "ventUpper": vents.0,
+                "ventMiddle": vents.1,
+                "ventLower": vents.2,
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            let mut c = Commands::default();
+            c.ask(Allowed::All, &["ventUpper", "ventMiddle", "ventLower"], &phone, &base, t);
+            assert_eq!(goals(&c), [("ventMode", json!(code))]);
+            let out = c.next(&base, t).0;
+            assert_eq!(h(&out), [want_hex]);
+            assert!(out.iter().all(known));
+            let confirmed = car(&format!("E038201#000000{confirm_mode:02X}00020900"));
+            assert!(c.next(&confirmed, t + GAP).0.is_empty() && c.is_empty(), "mode {confirm_mode} must confirm {code}");
+        }
+
+        // 2D must still reject vent modes 7, 9, 10 so 0x034 0xFA never triggers defrost
+        climate_can::with_2d_for_test(true, || {
+            let mut f2d = Frames::default();
+            feed_live(&mut f2d, "131#163B4B0010384800 132#1300001000040004 134#0000000200000000 135#9000000000000000");
+            for (u, m, l) in [(true, true, false), (true, true, true), (true, false, false)] {
+                let phone = json!({"ventUpper": u, "ventMiddle": m, "ventLower": l}).as_object().unwrap().clone();
+                let mut c = Commands::default();
+                c.ask(Allowed::All, &["ventUpper", "ventMiddle", "ventLower"], &phone, &f2d, t);
+                assert!(c.is_empty(), "2D must reject upper-only/combo vent modes ({u},{m},{l})");
+            }
+        });
+    }
+
+    #[test]
+    fn issue63_fan_level_zero_turns_off_and_wakes_from_off_and_max_ac_from_off() {
+        let t = Instant::now();
+        let on_car = car("");
+        let off_car = car("E038001#0000000000000001 E038201#0000000000000800 E038301#0000001002000000 E038401#0000000000000001");
+
+        // fanLevel -> 0 translates to on -> false when Allowed::All
+        let mut c = Commands::default();
+        c.ask(Allowed::All, &["fanLevel"], json!({"fanLevel": 0}).as_object().unwrap(), &on_car, t);
+        assert_eq!(goals(&c), [("on", json!(false))]);
+
+        // fanLevel 1..=8, auto=true, ac=true wake HVAC from OFF
+        for (k, v) in [("fanLevel", json!(3)), ("auto", json!(true)), ("ac", json!(true))] {
+            let mut cw = Commands::default();
+            cw.ask(Allowed::All, &[k], json!({k: v}).as_object().unwrap(), &off_car, t);
+            assert_eq!(goals(&cw), [(k, v)], "{k} must wake HVAC from OFF");
+        }
+
+        // maxAc -> true from OFF pushes fanLevel=8 and ac=true BEFORE driverTargetC
+        let mut cm = Commands::default();
+        cm.ask(Allowed::All, &["maxAc"], json!({"maxAc": true}).as_object().unwrap(), &off_car, t);
+        assert_eq!(
+            goals(&cm),
+            [("fanLevel", json!(8)), ("ac", json!(true)), ("driverTargetC", json!(17.0))]
+        );
+    }
+
+    #[test]
+    fn veh03_veh04_veh22_guards() {
+        let t = Instant::now();
+        // VEH-04: disk-loaded (non-live) frames must NOT allow climate commands
+        let mut disk_only = Frames::default();
+        disk_only.load(ON);
+        let mut c = Commands::default();
+        c.ask(Allowed::All, &["driverTargetC"], json!({"driverTargetC": 21.0}).as_object().unwrap(), &disk_only, t);
+        assert!(c.is_empty(), "disk-cached non-live frames must not permit climate TX");
+
+        // VEH-03: disagreeing is_2d() vs live frame family must refuse climate TX
+        climate_can::with_2d_for_test(true, || {
+            let live_3d = car("");
+            let mut c3 = Commands::default();
+            c3.ask(Allowed::All, &["driverTargetC"], json!({"driverTargetC": 21.0}).as_object().unwrap(), &live_3d, t);
+            assert!(c3.is_empty(), "is_2d=true must reject TX when only 3DHigh frames are live");
+        });
+
+        // VEH-22: snap incoming float temperature targets to 0.5 C and confirm within 0.05 C
+        let live = car(""); // driverTargetC = 22.5
+        let mut c_snap = Commands::default();
+        c_snap.ask(Allowed::Temperature, &["driverTargetC"], json!({"driverTargetC": 22.49}).as_object().unwrap(), &live, t);
+        assert!(c_snap.is_empty(), "22.49 must snap to 22.5 and match current 22.5");
+        c_snap.ask(Allowed::Temperature, &["driverTargetC"], json!({"driverTargetC": 21.04}).as_object().unwrap(), &live, t);
+        assert_eq!(goals(&c_snap), [("driverTargetC", json!(21.0))]);
     }
 }

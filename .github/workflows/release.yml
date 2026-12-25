@@ -5,21 +5,20 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
-    inputs:
-      create_release_tag:
-        description: 'Optional tag to publish as a GitHub Release (e.g. v1.0.0). Leave empty to only build workflow artifacts.'
-        required: false
-        default: ''
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  # Pinned commit SHA for LocalPaperAI/ioniqApp (v2.8.16).
+  IONIQAPP_REF: 'fb1ca21bb5ccdf414fff727563aa57e62a2d9f5c'
 
 jobs:
   build-usb-wifi-drivers:
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Build USB Wi-Fi drivers from pinned upstream sources
         # Every module is cross-compiled from hash-pinned GPLv2 sources inside a no-network
@@ -31,7 +30,7 @@ jobs:
           ./scripts/package-usb-wifi.sh dist/wifi-check dist/zips/usb-wifi-source.tar.gz
 
       - name: Upload verified USB Wi-Fi build for packaging job
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: usb-wifi-built-internal
           retention-days: 1
@@ -45,10 +44,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Download verified USB Wi-Fi modules & corresponding source
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: usb-wifi-built-internal
           path: dist
@@ -59,17 +58,19 @@ jobs:
           sudo apt-get install -y --no-install-recommends clang llvm lld binutils python3 xz-utils
 
       - name: Install Zig
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.14.0
 
       - name: Install Rust (x86_64-unknown-linux-musl)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: x86_64-unknown-linux-musl
 
-      - name: Run Rust unit tests
-        run: cargo test --locked --all-targets --manifest-path third_party/ioniq5-mods/iap2-bridge/Cargo.toml
+      - name: Run Rust & C unit tests
+        run: |
+          cargo test --locked --all-targets --manifest-path third_party/ioniq5-mods/iap2-bridge/Cargo.toml
+          sh third_party/ioniq5-mods/iap2-bridge/hudshim/test/run.sh
 
       - name: Verify USB Wi-Fi selection & shell test suites
         run: |
@@ -82,15 +83,19 @@ jobs:
           ./tests/usb-workers.sh
           ./tests/ap-evict.sh
           ./tests/usb-failed.sh
+          sh tests/boot-recycle.sh
           sh tests/redact.sh
 
       - name: Build zero-proprietary-input universal bundle & ready-to-unzip USB zips
         run: |
           ./build/iap2-bridge/build_iap2bt.sh
-          ./scripts/build-socketonly-shim.sh
-          PUBLIC_RELEASE=1 CPINC=/tmp/cpaac-sock/cpaac.inc ./build/iap2-bridge/make_bundle.sh
+          OUT=build/iap2-bridge/out/cpaac-sock ./scripts/build-socketonly-shim.sh
+          PUBLIC_RELEASE=1 CPINC=build/iap2-bridge/out/cpaac-sock/cpaac.inc ./build/iap2-bridge/make_bundle.sh
           ./scripts/make-release.sh --zips-dir dist/zips
-          git clone --depth 1 https://github.com/LocalPaperAI/ioniqApp.git /tmp/ioniqApp-src
+          git init /tmp/ioniqApp-src
+          git -C /tmp/ioniqApp-src remote add origin https://github.com/LocalPaperAI/ioniqApp.git
+          git -C /tmp/ioniqApp-src fetch --depth 1 origin "$IONIQAPP_REF"
+          git -C /tmp/ioniqApp-src checkout --detach FETCH_HEAD
           make -C /tmp/ioniqApp-src release
           ./scripts/make-aio.sh --ioniqapp-dir /tmp/ioniqApp-src --zips-dir dist/zips
 
@@ -159,7 +164,7 @@ jobs:
           ( cd dist/zips && sha256sum *.zip usb-wifi-source.tar.gz > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt && cat SHA256SUMS.txt )
 
       - name: Upload USB zip artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: addioCable-USB-Packages
           path: |
@@ -168,18 +173,33 @@ jobs:
             dist/zips/usb-wifi-source.tar.gz
             dist/zips/SHA256SUMS.txt
 
+  publish-release:
+    needs: build-usb-packages
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Download USB zip artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: addioCable-USB-Packages
+          path: dist/zips
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.create_release_tag != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REL_TAG: ${{ inputs.create_release_tag != '' && inputs.create_release_tag || github.ref_name }}
+          REL_TAG: ${{ github.ref_name }}
         run: |
           python3 - "$REL_TAG" > /tmp/release-notes.md <<'PY'
           import re, sys
           tag = sys.argv[1]
           try:
               text = open("CHANGELOG.md", encoding="utf-8").read()
-              pat = re.compile(rf"^## \[?{re.escape(tag)}\]?[^\n]*\n(.*?)(?=^---\s*$|^## |\Z)", re.M | re.S)
+              pat = re.compile(rf"^## \[?{re.escape(tag)}\]?(?:\s|$)[^\n]*\n(.*?)(?=^---\s*$|^## |\Z)", re.M | re.S)
               m = pat.search(text)
               if m and m.group(1).strip():
                   print(f"## What's New in {tag}\n")
@@ -210,10 +230,10 @@ jobs:
           *(Zero proprietary Hyundai/LG files are included in these packages; each car generates its own private random 5 GHz Wi-Fi password on first boot.)*
           NOTES
           if gh release view "$REL_TAG" >/dev/null 2>&1; then
-            gh release upload "$REL_TAG" dist/zips/*.zip dist/zips/usb-wifi-source.tar.gz dist/zips/SHA256SUMS.txt --clobber
-          else
-            gh release create "$REL_TAG" dist/zips/*.zip dist/zips/usb-wifi-source.tar.gz dist/zips/SHA256SUMS.txt \
-              --target "${{ github.sha }}" \
-              --title "addioCable $REL_TAG — Ready-to-Install USB Packages" \
-              --notes-file /tmp/release-notes.md
+            echo "error: release $REL_TAG already exists; refusing to clobber published assets" >&2
+            exit 1
           fi
+          gh release create "$REL_TAG" dist/zips/*.zip dist/zips/usb-wifi-source.tar.gz dist/zips/SHA256SUMS.txt \
+            --target "${{ github.sha }}" \
+            --title "addioCable $REL_TAG — Ready-to-Install USB Packages" \
+            --notes-file /tmp/release-notes.md

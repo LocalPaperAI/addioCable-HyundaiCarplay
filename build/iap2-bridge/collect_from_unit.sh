@@ -4,7 +4,7 @@
 set -eu
 D=$(cd "$(dirname "$0")" && pwd)
 HOST=${HOST:?usage: HOST=<ssh-user>@<unit> PORT=2222 $0}; PORT=${PORT:-2222}
-SSH="ssh -p $PORT -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=8 $HOST"
+SSH="ssh -p $PORT -o StrictHostKeyChecking=accept-new -o ConnectTimeout=8 $HOST"
 echo "=== unit facts ==="
 $SSH 'echo -n "vbtd final: "; readlink -f /tmp/vbtd; ls -l /app/bin/vbtd /tmp/vbtd 2>/dev/null
   echo -n "framework: "; sha256sum /app/lib/libCarPlayAppFramework.so 2>/dev/null | cut -d" " -f1

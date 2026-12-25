@@ -44,6 +44,7 @@ pub struct Conf {
     pub channel: u32,
     pub wifi_iface: String,
     pub name: String,
+    pub detected_name: Option<String>,
     pub name_pinned: bool,
     pub bt_mac: [u8; 6],
     pub bt_mac_source: String,
@@ -132,6 +133,7 @@ impl std::fmt::Debug for Conf {
             .field("channel", &self.channel)
             .field("wifi_iface", &self.wifi_iface)
             .field("name", &self.name)
+            .field("detected_name", &self.detected_name)
             .field("name_pinned", &self.name_pinned)
             .field("bt_mac", &bt_mac_hex)
             .field("bt_mac_source", &self.bt_mac_source)
@@ -205,7 +207,7 @@ impl Conf {
         .unwrap_or(([0; 6], "NONE - identification will carry a zero Bluetooth address".to_string()));
         let ssid = get("ssid", "Hyundai-CarPlay");
         let name_pinned = kv.get("name").is_some_and(|s| !s.trim().is_empty());
-        let name = kv
+        let detected_name = kv
             .get("name")
             .cloned()
             .filter(|s| !s.trim().is_empty())
@@ -213,8 +215,8 @@ impl Conf {
                 json_str(&vbt, "Default Device Name")
                     .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("Soul"))
             })
-            .or_else(|| infer_name_from_ssid(&ssid))
-            .unwrap_or_else(|| "Ioniq 5".to_string());
+            .or_else(|| infer_name_from_ssid(&ssid));
+        let name = detected_name.clone().unwrap_or_else(|| "Ioniq 5".to_string());
 
         let mode = WirelessMode::parse(&get("mode", "carplay"))?;
         let default_listen = match mode {
@@ -241,6 +243,7 @@ impl Conf {
             channel: get("channel", "6").parse().map_err(|_| "bad channel")?,
             wifi_iface: get("wifi_iface", "wlan0"),
             name,
+            detected_name,
             name_pinned,
             bt_mac,
             bt_mac_source,
@@ -508,8 +511,15 @@ mod tests {
         let c = load("ssid=IONIQ6-CarPlay\n").unwrap();
         assert!(!c.name_pinned);
         assert_eq!(c.name, "Ioniq 6");
+        assert_eq!(c.detected_name.as_deref(), Some("Ioniq 6"));
         let c2 = load("ssid=IONIQ6-CarPlay\nname=My Car\n").unwrap();
         assert!(c2.name_pinned);
         assert_eq!(c2.name, "My Car");
+        assert_eq!(c2.detected_name.as_deref(), Some("My Car"));
+        // Generic SSID with no VBTConfig/name keeps "Ioniq 5" display fallback but leaves detected_name None
+        let c3 = load("ssid=Hyundai-CarPlay\n").unwrap();
+        assert!(!c3.name_pinned);
+        assert_eq!(c3.name, "Ioniq 5");
+        assert_eq!(c3.detected_name, None);
     }
 }

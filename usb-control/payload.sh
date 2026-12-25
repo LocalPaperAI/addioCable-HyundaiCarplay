@@ -90,6 +90,10 @@ usb_fsync() {
 }
 log() { echo "$(date 2>/dev/null) $*" >> "$usb_root/CONTROL.log"; "$BB" sync 2>/dev/null || sync; }
 reboot_hu() {
+	if [ "${MARKER_RO:-0}" = "1" ]; then
+		log "reboot_hu: skipped because USB stick is read-only (MARKER_RO=1) - remove stick and reboot manually"
+		return 0
+	fi
 	"$BB" sync 2>/dev/null || sync
 	# Detach reboot into /tmp and exit payload.sh immediately so synchronous USB listeners
 	# (SINON usbautomount / ERIS) release open handles on $usb_root and never deadlock
@@ -145,13 +149,19 @@ find_marker() {
 	return 1
 }
 has_marker() { [ -n "$(find_marker "$1")" ]; }
+MARKER_RO=0
 consume_marker() {
 	_cm_want=$(printf '%s' "$1" | tr 'A-Z' 'a-z')
 	for _cm_f in "$usb_root"/*; do
 		[ -f "$_cm_f" ] || continue
 		_cm_b=$(basename "$_cm_f" | tr 'A-Z' 'a-z')
 		if [ "$_cm_b" = "$_cm_want" ] || [ "$_cm_b" = "${_cm_want}.txt" ]; then
-			mv -f "$_cm_f" "$usb_root/$1.done" 2>/dev/null
+			mv -f "$_cm_f" "$usb_root/$1.done" 2>/dev/null || rm -f "$_cm_f" 2>/dev/null || true
+			if [ -f "$_cm_f" ]; then
+				MARKER_RO=1
+				: > /run/iap2_usb_done 2>/dev/null || true
+				log "WARNING: stick appears read-only (could not consume marker $_cm_f) - skipping reboot to prevent reboot loop"
+			fi
 		fi
 	done
 }
@@ -172,6 +182,8 @@ if has_marker uninstall-carplay || has_marker uninstall-all || has_marker uninst
 	rm -f /etc/systemd/system/om-iap2-boot.service
 	rm -f /etc/systemd/system/multi-user.target.wants/om-hudshim-early.service
 	rm -f /etc/systemd/system/om-hudshim-early.service
+	sync 2>/dev/null || true
+	mount -o remount,ro / 2>/dev/null || true
 	systemctl daemon-reload 2>/dev/null || true
 	umount -l /app/lib/libCarPlayAppFramework.so 2>/dev/null || true
 	umount -l /usr/lib/libdlt.so.2.17.0 2>/dev/null || true
@@ -199,50 +211,47 @@ fi
 # ---- Flight recorder blackbox (persistent across inserts, zero reboot) ----------------------
 if [ -f "$usb_root/flight-off" ]; then
 	for p in $(cat /run/iap2bt/flightwatch.pid /run/iap2bt/flightwatch-dbus.pid 2>/dev/null); do kill "$p" 2>/dev/null; done
-	rm -f /run/iap2bt/flightwatch.pid /run/iap2bt/flightwatch-dbus.pid /rw_data/om/iap2/flight_watch.sh "$usb_root/flight-box"
-	mv "$usb_root/flight-off" "$usb_root/flight-off.done" 2>/dev/null
+	rm -f /run/iap2bt/flightwatch.pid /run/iap2bt/flightwatch-dbus.pid /rw_data/om/iap2/flight_watch.sh /rw_data/om/iap2/flight_on "$usb_root/flight-box"
+	consume_marker flight-off
 	log "flight-off: flight recorder watcher stopped and removed (no reboot)"
 	exit 0
 fi
 
 if [ -f "$usb_root/flight-box" ]; then
 	if [ -f "$usb_root/scripts/flight_watch.sh" ] && [ -d /rw_data/om/iap2 ]; then
+		_fw_ok=0
+		if command -v sha256sum >/dev/null 2>&1; then
+			if [ -f "$usb_root/SHA256SUMS" ]; then
+				grep ' scripts/flight_watch.sh$' "$usb_root/SHA256SUMS" > /tmp/fw.sum 2>/dev/null || true
+				if [ -s /tmp/fw.sum ] && ( cd "$usb_root" && sha256sum -c /tmp/fw.sum >/dev/null 2>&1 ); then
+					_fw_ok=1
+				fi
+			elif [ -f "$usb_root/iap2/SHA256SUMS" ] && [ -f "$usb_root/iap2/flight_watch.sh" ]; then
+				grep ' flight_watch.sh$' "$usb_root/iap2/SHA256SUMS" > /tmp/fw.sum 2>/dev/null || true
+				if [ -s /tmp/fw.sum ] && ( cd "$usb_root/iap2" && sha256sum -c /tmp/fw.sum >/dev/null 2>&1 ) && \
+				   cmp -s "$usb_root/scripts/flight_watch.sh" "$usb_root/iap2/flight_watch.sh"; then
+					_fw_ok=1
+				fi
+			fi
+			rm -f /tmp/fw.sum
+		fi
 		_fw_changed=0
-		if ! cmp -s "$usb_root/scripts/flight_watch.sh" /rw_data/om/iap2/flight_watch.sh 2>/dev/null; then
-			_fw_changed=1
-			if cp "$usb_root/scripts/flight_watch.sh" /rw_data/om/iap2/flight_watch.sh.new 2>/dev/null; then
-				chmod 755 /rw_data/om/iap2/flight_watch.sh.new 2>/dev/null
-				chsmack -a '_' /rw_data/om/iap2/flight_watch.sh.new 2>/dev/null || true
-				mv -f /rw_data/om/iap2/flight_watch.sh.new /rw_data/om/iap2/flight_watch.sh
+		if [ "$_fw_ok" -eq 1 ]; then
+			if ! cmp -s "$usb_root/scripts/flight_watch.sh" /rw_data/om/iap2/flight_watch.sh 2>/dev/null; then
+				_fw_changed=1
+				if cp "$usb_root/scripts/flight_watch.sh" /rw_data/om/iap2/flight_watch.sh.new 2>/dev/null; then
+					chmod 755 /rw_data/om/iap2/flight_watch.sh.new 2>/dev/null
+					chsmack -a '_' /rw_data/om/iap2/flight_watch.sh.new 2>/dev/null || true
+					mv -f /rw_data/om/iap2/flight_watch.sh.new /rw_data/om/iap2/flight_watch.sh
+				fi
 			fi
+		else
+			log "flight-box: scripts/flight_watch.sh failed SHA256SUMS verification - keeping installed watcher"
 		fi
-		# Refresh iap2_bridge.sh in place (no reboot) if SHA256SUMS passes so next boot rotates history & autostarts watcher
-		if [ -f "$usb_root/iap2/iap2_bridge.sh" ] && command -v sha256sum >/dev/null 2>&1; then
-			_fb_ok=0
-			if [ -f "$usb_root/iap2/SHA256SUMS" ]; then
-				grep ' iap2_bridge.sh$' "$usb_root/iap2/SHA256SUMS" > /tmp/fb.sum 2>/dev/null || true
-				if [ -s /tmp/fb.sum ] && ( cd "$usb_root/iap2" && sha256sum -c /tmp/fb.sum >/dev/null 2>&1 ); then
-					_fb_ok=1
-				fi
-			elif [ -f "$usb_root/SHA256SUMS" ]; then
-				grep ' iap2/iap2_bridge.sh$' "$usb_root/SHA256SUMS" > /tmp/fb.sum 2>/dev/null || true
-				if [ -s /tmp/fb.sum ] && ( cd "$usb_root" && sha256sum -c /tmp/fb.sum >/dev/null 2>&1 ); then
-					_fb_ok=1
-				fi
-			fi
-			if [ "$_fb_ok" -eq 1 ]; then
-				if ! cmp -s "$usb_root/iap2/iap2_bridge.sh" /rw_data/om/iap2/iap2_bridge.sh 2>/dev/null; then
-					cp "$usb_root/iap2/iap2_bridge.sh" /rw_data/om/iap2/iap2_bridge.sh.new && \
-					chmod 755 /rw_data/om/iap2/iap2_bridge.sh.new && \
-					chsmack -a '_' /rw_data/om/iap2/iap2_bridge.sh.new 2>/dev/null && \
-					mv -f /rw_data/om/iap2/iap2_bridge.sh.new /rw_data/om/iap2/iap2_bridge.sh && \
-					log "flight-box: refreshed /rw_data/om/iap2/iap2_bridge.sh (boot history + watcher autostart)"
-				fi
-			fi
-			rm -f /tmp/fb.sum
-		fi
+		: > /rw_data/om/iap2/flight_on
+		open_smack /rw_data/om/iap2/flight_on
 		fwp=$(cat /run/iap2bt/flightwatch.pid 2>/dev/null)
-		if [ "$_fw_changed" -eq 1 ] || [ -z "$fwp" ] || ! kill -0 "$fwp" 2>/dev/null; then
+		if [ -f /rw_data/om/iap2/flight_watch.sh ] && { [ "$_fw_changed" -eq 1 ] || [ -z "$fwp" ] || ! kill -0 "$fwp" 2>/dev/null; }; then
 			if command -v setsid >/dev/null 2>&1; then
 				setsid sh /rw_data/om/iap2/flight_watch.sh < /dev/null > /dev/null 2>&1 &
 			else
@@ -402,7 +411,7 @@ if ( has_marker collect || has_marker logs || has_marker collect-keep ) && ! has
 			echo "== wifi wl =="; command -v wl >/dev/null 2>&1 && { wl -i wlan0 status 2>&1; wl -i wlan0 rate 2>&1; wl -i wlan0 counters 2>&1; wl -i wlan0 assoclist 2>&1; }
 			echo "== wifi iw =="; command -v iw >/dev/null 2>&1 && { iw dev wlan0 info 2>&1; iw dev wlan0 link 2>&1; iw dev wlan0 station dump 2>&1; }
 			echo "== wifi chanspec =="; command -v wl >/dev/null 2>&1 && { wl -i wlan0 chanspec 2>&1; wl -i wlan0 chanim_mode 2>&1; wl -i wlan0 chanim_stats 2>&1; wl -i wlan0 interference 2>&1; }
-			echo "== chanim switch =="; ls -l /rw_data/om/iap2/chanim_off 2>&1; grep -a 'CIM ' /rw_data/om/iap2-ap.log 2>/dev/null | tail -4
+			echo "== chanim switch =="; ls -l /rw_data/om/iap2/chanim_on 2>&1; grep -a 'CIM ' /rw_data/om/iap2-ap.log 2>/dev/null | tail -4
 			echo "== boot service =="; cat /rw_data/om/iap2/boot.trial 2>&1; ls -l /rw_data/om/iap2/autostart /rw_data/om/iap2/once 2>&1
 			systemctl is-enabled om-iap2-boot.service 2>&1; systemctl is-active om-iap2-boot.service 2>&1
 			echo "-- failed units --"; systemctl --failed --no-legend 2>&1 | head -10
@@ -499,10 +508,10 @@ if { [ -f "$usb_root/dock-bottom" ] || [ -f "$usb_root/dock-default" ]; } && ! h
 	if [ -f "$usb_root/dock-default" ]; then
 		if [ -f /rw_data/om/iap2/vs_listen ] || [ -f "$usb_root/vs-on" ]; then
 			echo stock > /rw_data/om/iap2/dock.conf; open_smack /rw_data/om/iap2/dock.conf
+			if [ -d /run/iap2bt ]; then echo 2 > /run/iap2bt/cpaac.dock; open_smack /run/iap2bt/cpaac.dock; fi
 		else
-			rm -f /rw_data/om/iap2/dock.conf
+			rm -f /rw_data/om/iap2/dock.conf /run/iap2bt/cpaac.dock
 		fi
-		rm -f /run/iap2bt/cpaac.dock
 		log "dock-default: stock CarPlay dock (from the next phone connection + next boots)"
 	else
 		echo 1 > /rw_data/om/iap2/dock.conf; open_smack /rw_data/om/iap2/dock.conf
@@ -752,7 +761,21 @@ if [ -f "$usb_root/finalize" ]; then
 		echo "== unit"; ls -l /etc/systemd/system/om-iap2-boot.service /etc/systemd/system/multi-user.target.wants/om-iap2-boot.service 2>&1
 		echo "== enabled"; systemctl is-enabled om-iap2-boot.service 2>&1
 		echo "== autostart / trial"; ls -l /rw_data/om/iap2/autostart /rw_data/om/iap2/boot.trial 2>&1; echo -n "trial="; cat /rw_data/om/iap2/boot.trial 2>&1
-		echo "== config"; for f in /rw_data/om/iap2/*.conf; do [ -f "$f" ] && { echo "-- $f"; cat "$f"; }; done 2>&1
+		echo "== config"
+		for f in /rw_data/om/iap2/*.conf; do
+			[ -f "$f" ] || continue
+			echo "-- $f"
+			if [ -f "$usb_root/scripts/collect_logs.sh" ]; then
+				sh "$usb_root/scripts/collect_logs.sh" --redact-stdin < "$f"
+			elif [ -f /rw_data/om/iap2/collect_logs.sh ]; then
+				sh /rw_data/om/iap2/collect_logs.sh --redact-stdin < "$f"
+			else
+				sed -e 's/\([[:space:]]*wpa_passphrase[[:space:]]*=\).*/\1<redacted>/g' \
+				    -e 's/\([[:space:]]*passphrase[[:space:]]*=\).*/\1<redacted>/g' \
+				    -e 's/\([[:space:]]*wpa_psk[[:space:]]*=\).*/\1<redacted>/g' \
+				    -e 's/\([[:space:]]*psk[[:space:]]*=\).*/\1<redacted>/g' "$f"
+			fi
+		done 2>&1
 	} > "$O/state.txt" 2>&1
 	rm -f /rw_data/om/iap2/smooth.conf /rw_data/om/iap2/delay.conf
 	: > /rw_data/om/iap2/autostart
@@ -792,7 +815,11 @@ if ( has_marker deploy || has_marker deploy-all ) && [ -d "$usb_root/iap2" ]; th
 	fi
 	sh "$usb_root/scripts/preflight.sh" > "$usb_root/INSTALL.log" 2>&1
 	if [ $? -ne 0 ]; then
-		log "deploy: preflight FAILED - unit untouched (see INSTALL.log)"
+		if [ "${IONIQAIO_FROM_IQ:-0}" = "1" ]; then
+			log "deploy: wireless projection preflight FAILED - addioCable skipped (see IONIQAPP-INSTALL.log for IONIQ Tools status)"
+		else
+			log "deploy: preflight FAILED - unit untouched (see INSTALL.log)"
+		fi
 		exit 1
 	fi
 	log "deploy: preflight OK (INSTALL.log)"
@@ -875,7 +902,7 @@ if ( has_marker deploy || has_marker deploy-all ) && [ -d "$usb_root/iap2" ]; th
 	if [ ! -f "$usb_root/iap2/alertpcm" ] && ! has_marker alertpcm-on; then
 		rm -f /rw_data/om/iap2/alertpcm /run/iap2bt/cpaac.alertpcm
 	fi
-	for f in mode.conf display.conf display_stock margin.conf alsa.conf extra.conf sniff nosniff diag chanim_off lane_default smooth.conf delay.conf corners.conf theme.conf nohudshim ht40 vht80 no_vht band_24 apsd_on p2p_on alertpcm altopus48 altopusall no_aa_ev vspi.bplist; do
+	for f in mode.conf display.conf display_stock margin.conf alsa.conf extra.conf sniff nosniff diag chanim_on lane_default smooth.conf delay.conf corners.conf theme.conf nohudshim ht40 vht80 no_vht band_24 apsd_on p2p_on alertpcm altopus48 altopusall no_aa_ev vspi.bplist; do
 		[ -f "$usb_root/iap2/$f" ] || continue
 		if [ "$f" = display.conf ] && [ ! -s "$usb_root/iap2/$f" ]; then
 			log "deploy: iap2/display.conf is empty - keeping the unit's override (clear-display removes it)"
@@ -954,6 +981,8 @@ if ( has_marker deploy || has_marker deploy-all ) && [ -d "$usb_root/iap2" ]; th
 		if ! mkdir -p /etc/systemd/system/multi-user.target.wants || \
 		   ! cp "$usb_root/iap2/om-iap2-boot.service" /etc/systemd/system/om-iap2-boot.service || \
 		   ! ln -sf ../om-iap2-boot.service /etc/systemd/system/multi-user.target.wants/om-iap2-boot.service; then
+			sync 2>/dev/null || true
+			mount -o remount,ro / 2>/dev/null || true
 			log "deploy: FAILED installing om-iap2-boot.service - aborting"
 			exit 1
 		fi
@@ -977,6 +1006,8 @@ if ( has_marker deploy || has_marker deploy-all ) && [ -d "$usb_root/iap2" ]; th
 				log "deploy: cluster TBT filter staging FAILED - left off"
 			fi
 		fi
+		sync 2>/dev/null || true
+		mount -o remount,ro / 2>/dev/null || true
 		systemctl daemon-reload 2>/dev/null || true
 		if ! : > /rw_data/om/iap2/autostart || ! echo 0 > /rw_data/om/iap2/boot.trial; then
 			log "deploy: FAILED writing autostart/boot.trial - aborting"
@@ -1000,8 +1031,10 @@ if [ -f "$usb_root/hudshim-off" ]; then
 	: > /run/iap2bt/hudshim.off; open_smack /run/iap2bt/hudshim.off
 	mount -o remount,rw / 2>/dev/null || true
 	rm -f /etc/systemd/system/multi-user.target.wants/om-hudshim-early.service /etc/systemd/system/om-hudshim-early.service
+	sync 2>/dev/null || true
+	mount -o remount,ro / 2>/dev/null || true
 	systemctl daemon-reload 2>/dev/null || true
-	mv "$usb_root/hudshim-off" "$usb_root/hudshim-off.done" 2>/dev/null
+	consume_marker hudshim-off
 	log "hudshim-off: live pass-through active + om-hudshim-early.service removed (stock micommanager from next boot, no reboot)"
 	exit 0
 fi
@@ -1021,10 +1054,15 @@ if [ -f "$usb_root/hudshim-on" ]; then
 		   ln -sf ../om-hudshim-early.service /etc/systemd/system/multi-user.target.wants/om-hudshim-early.service; then
 			chmod 755 /rw_data/om/mm /rw_data/om/mm/libdlt.real.so /rw_data/om/mm/libhudshim.so
 			chsmack -a '_' /rw_data/om/mm /rw_data/om/mm/libdlt.real.so /rw_data/om/mm/libhudshim.so /etc/systemd/system/om-hudshim-early.service 2>/dev/null || true
+			sync 2>/dev/null || true
+			mount -o remount,ro / 2>/dev/null || true
 			systemctl daemon-reload 2>/dev/null || true
+		else
+			sync 2>/dev/null || true
+			mount -o remount,ro / 2>/dev/null || true
 		fi
 	fi
-	mv "$usb_root/hudshim-on" "$usb_root/hudshim-on.done" 2>/dev/null
+	consume_marker hudshim-on
 	log "hudshim-on: om-hudshim-early.service armed - rebooting to load before micommanager"
 	reboot_hu; exit 0
 fi
@@ -1047,29 +1085,29 @@ fi
 
 if [ -f "$usb_root/sniff-on" ]; then
 	mkdir -p /rw_data/om/iap2; : > /rw_data/om/iap2/sniff; rm -f /rw_data/om/iap2/nosniff
-	mv "$usb_root/sniff-on" "$usb_root/sniff-on.done" 2>/dev/null
+	consume_marker sniff-on
 	log "sniff-on: 15-min UDP capture enabled for next boot - rebooting"
 	reboot_hu; exit 0
 fi
 
 if [ -f "$usb_root/sniff-off" ]; then
 	mkdir -p /rw_data/om/iap2; rm -f /rw_data/om/iap2/sniff; : > /rw_data/om/iap2/nosniff
-	mv "$usb_root/sniff-off" "$usb_root/sniff-off.done" 2>/dev/null
+	consume_marker sniff-off
 	log "sniff-off: UDP capture disabled - rebooting"
 	reboot_hu; exit 0
 fi
 
-if [ -f "$usb_root/chanim-off" ]; then
-	mkdir -p /rw_data/om/iap2; : > /rw_data/om/iap2/chanim_off
-	mv "$usb_root/chanim-off" "$usb_root/chanim-off.done" 2>/dev/null
-	log "chanim-off: CIM disabled - rebooting"
+if has_marker chanim-off; then
+	rm -f /rw_data/om/iap2/chanim_on /rw_data/om/iap2/chanim_off
+	consume_marker chanim-off
+	log "chanim-off: CIM disabled (default) - rebooting"
 	reboot_hu; exit 0
 fi
 
-if [ -f "$usb_root/chanim-on" ]; then
-	rm -f /rw_data/om/iap2/chanim_off
-	mv "$usb_root/chanim-on" "$usb_root/chanim-on.done" 2>/dev/null
-	log "chanim-on: CIM restored to firmware default - rebooting"
+if has_marker chanim-on; then
+	mkdir -p /rw_data/om/iap2; rm -f /rw_data/om/iap2/chanim_off; : > /rw_data/om/iap2/chanim_on; open_smack /rw_data/om/iap2/chanim_on
+	consume_marker chanim-on
+	log "chanim-on: firmware CIM re-enabled (chanim_on) - rebooting"
 	reboot_hu; exit 0
 fi
 
@@ -1195,14 +1233,14 @@ fi
 
 if [ -f "$usb_root/clear-smooth" ]; then
 	rm -f /rw_data/om/iap2/smooth.conf /run/iap2bt/cpaac.smooth
-	mv "$usb_root/clear-smooth" "$usb_root/clear-smooth.done" 2>/dev/null
+	consume_marker clear-smooth
 	log "clear-smooth: removed - rebooting"
 	reboot_hu; exit 0
 fi
 
 if [ -f "$usb_root/clear-display" ]; then
 	rm -f /rw_data/om/iap2/display.conf /rw_data/om/iap2/display_stock /run/iap2bt/cpaac.display
-	mv "$usb_root/clear-display" "$usb_root/clear-display.done" 2>/dev/null
+	consume_marker clear-display
 	log "clear-display: removed display.conf/display_stock - rebooting"
 	reboot_hu; exit 0
 fi
@@ -1214,7 +1252,7 @@ if [ -f "$usb_root/set-display" ] && [ -f "$usb_root/iap2_display.conf" ]; then
 	cp "$usb_root/iap2_display.conf" /run/iap2bt/cpaac.display
 	open_smack /rw_data/om/iap2/display.conf
 	open_smack /run/iap2bt/cpaac.display
-	mv "$usb_root/set-display" "$usb_root/set-display.done" 2>/dev/null
+	consume_marker set-display
 	log "set-display: applied from stick - rebooting"
 	reboot_hu; exit 0
 fi
@@ -1224,7 +1262,7 @@ if [ -f "$usb_root/display-stock" ]; then
 	rm -f /rw_data/om/iap2/display.conf /run/iap2bt/cpaac.display
 	: > /rw_data/om/iap2/display_stock
 	open_smack /rw_data/om/iap2/display_stock
-	mv "$usb_root/display-stock" "$usb_root/display-stock.done" 2>/dev/null
+	consume_marker display-stock
 	log "display-stock: opting into framework 243x91 default (display.conf removed) - rebooting"
 	reboot_hu; exit 0
 fi
@@ -1248,14 +1286,14 @@ fi
 
 if [ -f "$usb_root/wiredboot" ]; then
 	mkdir -p /rw_data/om/iap2; : > /rw_data/om/iap2/wiredboot
-	mv "$usb_root/wiredboot" "$usb_root/wiredboot.done" 2>/dev/null
+	consume_marker wiredboot
 	log "wiredboot: log-only shim, no AP - rebooting"
 	reboot_hu; exit 0
 fi
 
 if [ -f "$usb_root/wireless" ]; then
 	rm -f /rw_data/om/iap2/wiredboot
-	mv "$usb_root/wireless" "$usb_root/wireless.done" 2>/dev/null
+	consume_marker wireless
 	log "wireless: wiredboot cleared - rebooting to AP"
 	reboot_hu; exit 0
 fi

@@ -13,6 +13,7 @@ use std::io::{Read, Write};
 use tokio::sync::mpsc::{self, UnboundedSender};
 
 pub const DOWN_QUEUE_CAP: usize = 128;
+pub const MAX_RECORD_LEN: usize = 256 * 1024;
 
 pub enum Up {
     Start,
@@ -36,11 +37,21 @@ pub fn spawn_reader(path: &str, tx: UnboundedSender<Up>) -> std::io::Result<()> 
             };
             acc.extend_from_slice(&buf[..n]);
             while acc.len() >= 5 {
+                let kind = acc[0];
                 let len = u32::from_be_bytes([acc[1], acc[2], acc[3], acc[4]]) as usize;
+                if len > MAX_RECORD_LEN
+                    || (kind == 2 && len == 0)
+                    || (matches!(kind, 1 | 3) && len > 0)
+                    || 5usize.checked_add(len).is_none()
+                {
+                    crate::log!("tunnel: invalid record kind {kind} len {len} - dropping the buffer");
+                    acc.clear();
+                    break;
+                }
                 if acc.len() < 5 + len {
                     break;
                 }
-                let up = match acc[0] {
+                let up = match kind {
                     1 => Up::Start,
                     2 => Up::Data(acc[5..5 + len].to_vec()),
                     3 => Up::End,
@@ -128,5 +139,27 @@ mod tests {
         assert!(t0.elapsed() < std::time::Duration::from_secs(1), "try_send must not block");
         assert!(dropped >= 14, "expected bounded channel drops, got {dropped}");
         let _ = std::fs::remove_file(&down);
+    }
+
+    #[test]
+    fn oversized_and_empty_data_records_are_dropped_cleanly() {
+        let up = fifo("badlen");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        spawn_reader(&up, tx).unwrap();
+        let mut w = std::fs::OpenOptions::new().read(true).write(true).open(&up).unwrap();
+        // Oversized record (256 KiB + 1) followed by a valid Start record
+        let bad_len = (MAX_RECORD_LEN as u32) + 1;
+        let mut pkt = vec![2u8];
+        pkt.extend_from_slice(&bad_len.to_be_bytes());
+        w.write_all(&pkt).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Zero-length Data record (kind=2, len=0)
+        w.write_all(&[2, 0, 0, 0, 0]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Now a valid Start record must still be received
+        w.write_all(&[1, 0, 0, 0, 0]).unwrap();
+        let got = rx.blocking_recv().unwrap();
+        assert!(matches!(got, Up::Start));
+        let _ = std::fs::remove_file(&up);
     }
 }

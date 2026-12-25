@@ -154,7 +154,7 @@ pub(crate) fn parse(xml: &str) -> (Vec<(String, Vec<String>)>, Vec<String>) {
     let attr = |tag: &str, s: &str| -> Option<String> {
         let rest = &s[s.find(tag)? + tag.len()..];
         let q = rest.chars().next()?;
-        let rest = &rest[1..];
+        let rest = &rest[q.len_utf8()..];
         Some(rest[..rest.find(q)?].to_string())
     };
     let mut ifaces = Vec::new();

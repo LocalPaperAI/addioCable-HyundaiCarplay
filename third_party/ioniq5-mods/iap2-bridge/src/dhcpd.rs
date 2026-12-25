@@ -7,11 +7,13 @@ use std::collections::HashMap;
 use std::net::{Ipv4Addr, UdpSocket};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+use std::time::{Duration, Instant};
 
 use crate::log;
 
 const MAGIC: [u8; 4] = [99, 130, 83, 99];
 const LEASE_SECS: u32 = 86400;
+const LEASE_TTL: Duration = Duration::from_secs(LEASE_SECS as u64);
 const DISCOVER: u8 = 1;
 const OFFER: u8 = 2;
 const REQUEST: u8 = 3;
@@ -101,6 +103,50 @@ fn mac(c: &[u8; 16]) -> String {
     c[..6].iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
 }
 
+struct LeaseTable {
+    pool: Vec<Ipv4Addr>,
+    leases: HashMap<[u8; 16], (Ipv4Addr, Instant)>,
+}
+
+impl LeaseTable {
+    fn new(pool: Vec<Ipv4Addr>) -> Self {
+        Self { pool, leases: HashMap::new() }
+    }
+
+    fn expire(&mut self, now: Instant) {
+        self.leases.retain(|_, (_, granted)| now.saturating_duration_since(*granted) < LEASE_TTL);
+    }
+
+    fn allocate(&mut self, chaddr: [u8; 16], want: Option<Ipv4Addr>, now: Instant) -> Option<Ipv4Addr> {
+        self.expire(now);
+        if let Some((ip, granted)) = self.leases.get_mut(&chaddr) {
+            *granted = now;
+            return Some(*ip);
+        }
+        let is_taken = |leases: &HashMap<[u8; 16], (Ipv4Addr, Instant)>, a: &Ipv4Addr| {
+            leases.values().any(|(ip, _)| ip == a)
+        };
+        let ip = want
+            .filter(|w| self.pool.contains(w) && !is_taken(&self.leases, w))
+            .or_else(|| self.pool.iter().find(|a| !is_taken(&self.leases, a)).copied())
+            .or_else(|| {
+                let oldest = self
+                    .leases
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(k, (ip, _))| (*k, *ip))?;
+                self.leases.remove(&oldest.0);
+                Some(oldest.1)
+            })?;
+        self.leases.insert(chaddr, (ip, now));
+        Some(ip)
+    }
+
+    fn remove(&mut self, chaddr: &[u8; 16]) {
+        self.leases.remove(chaddr);
+    }
+}
+
 /// Serve `iface` (which must already carry `server`/`prefix`) until killed.
 pub fn serve(iface: &str, server: Ipv4Addr, prefix: u8) -> Result<(), String> {
     let mask = Ipv4Addr::from(u32::MAX.checked_shl(32 - prefix as u32).unwrap_or(0));
@@ -130,29 +176,22 @@ pub fn serve(iface: &str, server: Ipv4Addr, prefix: u8) -> Result<(), String> {
     let _ = iface;
     log!("dhcpd on {iface}: server {server}/{prefix}, pool {}-{}, no router/DNS", pool[0], pool[pool.len() - 1]);
 
-    let mut leases: HashMap<[u8; 16], Ipv4Addr> = HashMap::new();
+    let mut table = LeaseTable::new(pool);
     let mut buf = [0u8; 1500];
     loop {
         let (n, from) = match sock.recv_from(&mut buf) {
             Ok(v) => v,
             Err(e) => {
                 log!("dhcpd recv: {e}");
+                std::thread::sleep(Duration::from_millis(200));
                 continue;
             }
         };
         let Some(r) = parse(&buf[..n]) else { continue };
         let who = mac(&r.chaddr);
-        let lease_for = |leases: &mut HashMap<[u8; 16], Ipv4Addr>, want: Option<Ipv4Addr>| {
-            if let Some(a) = leases.get(&r.chaddr) {
-                return Some(*a);
-            }
-            let taken = |a: &Ipv4Addr| leases.values().any(|l| l == a);
-            let a = want.filter(|w| pool.contains(w) && !taken(w)).or_else(|| pool.iter().find(|a| !taken(a)).copied())?;
-            leases.insert(r.chaddr, a);
-            Some(a)
-        };
+        let now = Instant::now();
         let out = match r.kind {
-            DISCOVER => match lease_for(&mut leases, r.requested) {
+            DISCOVER => match table.allocate(r.chaddr, r.requested, now) {
                 Some(a) => {
                     log!("dhcpd DISCOVER from {who} -> OFFER {a}");
                     Some(reply(&r, OFFER, a, server, mask))
@@ -165,11 +204,11 @@ pub fn serve(iface: &str, server: Ipv4Addr, prefix: u8) -> Result<(), String> {
             REQUEST => {
                 if r.server_id.is_some_and(|s| s != server) {
                     log!("dhcpd REQUEST from {who} is for server {:?} - dropping our offer", r.server_id);
-                    leases.remove(&r.chaddr);
+                    table.remove(&r.chaddr);
                     None
                 } else {
                     let want = r.requested.or((!r.ciaddr.is_unspecified()).then_some(r.ciaddr));
-                    match (lease_for(&mut leases, want), want) {
+                    match (table.allocate(r.chaddr, want, now), want) {
                         (Some(a), Some(w)) if a == w => {
                             log!("dhcpd REQUEST from {who} for {w} -> ACK");
                             Some(reply(&r, ACK, a, server, mask))
@@ -191,7 +230,7 @@ pub fn serve(iface: &str, server: Ipv4Addr, prefix: u8) -> Result<(), String> {
             }
             RELEASE | DECLINE => {
                 log!("dhcpd {} from {who}", if r.kind == RELEASE { "RELEASE" } else { "DECLINE" });
-                leases.remove(&r.chaddr);
+                table.remove(&r.chaddr);
                 None
             }
             k => {
@@ -204,5 +243,32 @@ pub fn serve(iface: &str, server: Ipv4Addr, prefix: u8) -> Result<(), String> {
                 log!("dhcpd send: {e}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ch(b: u8) -> [u8; 16] {
+        let mut a = [0u8; 16];
+        a[0] = b;
+        a
+    }
+
+    #[test]
+    fn lease_table_expires_after_24h_and_evicts_oldest_when_full() {
+        let pool = vec![Ipv4Addr::new(10, 42, 0, 100), Ipv4Addr::new(10, 42, 0, 101)];
+        let mut t = LeaseTable::new(pool.clone());
+        let t0 = Instant::now();
+        assert_eq!(t.allocate(ch(1), None, t0), Some(pool[0]));
+        assert_eq!(t.allocate(ch(2), None, t0 + Duration::from_secs(10)), Some(pool[1]));
+        // Pool full: client 3 evicts oldest (client 1, pool[0])
+        assert_eq!(t.allocate(ch(3), None, t0 + Duration::from_secs(20)), Some(pool[0]));
+        assert_eq!(t.leases.len(), 2);
+        // After 24 h + 1 s, leases expire and pool[0] is cleanly reassigned
+        let t_later = t0 + LEASE_TTL + Duration::from_secs(30);
+        assert_eq!(t.allocate(ch(4), None, t_later), Some(pool[0]));
+        assert_eq!(t.leases.len(), 1);
     }
 }

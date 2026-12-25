@@ -43,23 +43,25 @@ mkdir -p "$OUT"
 echo 'void hudshim_dlt_stub(void) {}' > "$OUT/dltstub.c"
 $CC -shared -fPIC -nostdlib -Wl,-soname,"$DLT_SONAME" -o "$OUT/dltstub.so" "$OUT/dltstub.c"
 
-$CC -c -fPIC -O2 -Wall -Wextra -fno-stack-protector -U_FORTIFY_SOURCE \
+$CC -c -fPIC -O2 -Wall -Wextra -fstack-protector-strong -D_FORTIFY_SOURCE=2 \
   -fvisibility=hidden -o "$OUT/hudshim.o" "$SRC"
 
 if [ -s "$LIBS/libc.so.6" ] && [ -s "$LIBS/libdl.so.2" ]; then
   $CC -shared -fPIC -nostdlib \
-    -Wl,--no-as-needed -Wl,-soname,libdlt.so.2 -Wl,-z,now -Wl,--no-undefined \
+    -Wl,--no-as-needed -Wl,-soname,libdlt.so.2 -Wl,-z,relro,-z,now,-z,noexecstack -Wl,--no-undefined \
     -o "$OUT/libhudshim.so" "$OUT/hudshim.o" \
     "$OUT/dltstub.so" "$LIBS/libc.so.6" "$LIBS/libdl.so.2"
 else
   # Zero-proprietary-input build using Zig's built-in glibc 2.25 stubs
   $CC -shared -fPIC \
-    -Wl,--no-as-needed -Wl,-soname,libdlt.so.2 -Wl,-z,now -Wl,--no-undefined \
+    -Wl,--no-as-needed -Wl,-soname,libdlt.so.2 -Wl,-z,relro,-z,now,-z,noexecstack -Wl,--no-undefined \
     -o "$OUT/libhudshim.so" "$OUT/hudshim.o" \
     "$OUT/dltstub.so" -ldl -lc
 fi
 
 rm -f "$OUT/dltstub.c" "$OUT/dltstub.so" "$OUT/hudshim.o"
+
+"$NM" -D -u "$OUT/libhudshim.so" | grep -qE ' fstat(@|$)' && { echo "direct fstat symbol imported (glibc 2.25 incompatible)" >&2; exit 1; }
 
 bad=$("$OBJDUMP" -T "$OUT/libhudshim.so" | grep -oE 'GLIBC_[0-9.]+' | sort -u | awk -F_ '{split($2,v,"."); if (v[1]>2 || (v[1]==2 && v[2]>25)) print}' || true)
 [ -z "$bad" ] || { echo "symbol versions newer than glibc 2.25: $bad" >&2; exit 1; }

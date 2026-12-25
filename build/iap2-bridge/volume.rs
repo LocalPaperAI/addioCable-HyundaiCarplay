@@ -447,6 +447,14 @@ pub fn request_home_screen() -> Result<(), String> {
     Err("unsupported platform".into())
 }
 
+#[cfg(target_os = "linux")]
+macro_rules! vol_log {
+    ($($a:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout().lock(), $($a)*);
+    }};
+}
+
 /// Background worker watching `org.genivi.audiomanager` volumes and applying coalesced slider writes.
 #[cfg(target_os = "linux")]
 pub fn watch(on_list: impl Fn(Vec<u8>) + Send + 'static, set_rx: Receiver<(u16, u8)>) {
@@ -462,14 +470,14 @@ pub fn watch(on_list: impl Fn(Vec<u8>) + Send + 'static, set_rx: Receiver<(u16, 
                 Err(e) => {
                     if !logged_err {
                         logged_err = true;
-                        println!("[iap2vs] volume: system D-Bus unavailable ({e}) - retrying");
+                        vol_log!("[iap2vs] volume: system D-Bus unavailable ({e}) - retrying");
                     }
                     std::thread::sleep(Duration::from_secs(5));
                     continue;
                 }
             };
             if let Err(e) = bus.add_audio_match() {
-                println!("[iap2vs] volume: AddMatch failed ({e}) - polling every 20 s");
+                vol_log!("[iap2vs] volume: AddMatch failed ({e}) - polling every 20 s");
             }
             let mut last: Option<Vec<u8>> = None;
             let mut next_poll = Instant::now();
@@ -493,15 +501,15 @@ pub fn watch(on_list: impl Fn(Vec<u8>) + Send + 'static, set_rx: Receiver<(u16, 
                             continue;
                         }
                         match bus.set_volume(kind, step, &mut saw_sig) {
-                            Ok(0) => println!(
+                            Ok(0) => vol_log!(
                                 "[iap2vs] volume: source {kind} (0x{:02x}) -> step {step} (taken)",
                                 kind & 0xff
                             ),
-                            Ok(rc) => println!(
+                            Ok(rc) => vol_log!(
                                 "[iap2vs] volume: source {kind} -> step {step} REFUSED ({rc})"
                             ),
                             Err(e) => {
-                                println!("[iap2vs] volume: SetVolumeSource error: {e}");
+                                vol_log!("[iap2vs] volume: SetVolumeSource error: {e}");
                                 broke = true;
                                 break;
                             }
@@ -536,14 +544,14 @@ pub fn watch(on_list: impl Fn(Vec<u8>) + Send + 'static, set_rx: Receiver<(u16, 
                         Ok(None) => {
                             failed += 1;
                             if failed == 1 {
-                                println!("[iap2vs] volume: AudioManager returned no 57-byte volume list");
+                                vol_log!("[iap2vs] volume: AudioManager returned no 57-byte volume list");
                             }
                         }
                         Err(e) => {
                             let msg = e.to_string();
                             if msg != last_vol_err {
                                 last_vol_err = msg;
-                                println!("[iap2vs] volume: GetListMainSourceSoundVolume error ({e}) - reconnecting");
+                                vol_log!("[iap2vs] volume: GetListMainSourceSoundVolume error ({e}) - reconnecting");
                             }
                             break;
                         }

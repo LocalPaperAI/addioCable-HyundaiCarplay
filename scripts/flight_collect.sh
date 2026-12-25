@@ -244,8 +244,10 @@ proc_summary() {
 	echo ""
 
 	echo "=== WI-FI, BROADCOM RF SPECTRUM & FIREWALL ==="
-	wpa_cli -p /var/run/wpa_supplicant -i wlan0 status 2>&1
-	wpa_cli -p /var/run/wpa_supplicant -i wlan0 all_sta 2>&1
+	_wctrl=/var/run/wpa_supplicant
+	[ -e "$_wctrl/wlan0" ] || { [ -d "$R/usb-wpa" ] && _wctrl="$R/usb-wpa"; }
+	wpa_cli -p "$_wctrl" -i wlan0 status 2>&1
+	wpa_cli -p "$_wctrl" -i wlan0 all_sta 2>&1
 	iw dev wlan0 info 2>&1
 	iw dev wlan0 station dump 2>&1
 	command -v wl >/dev/null 2>&1 && {
@@ -350,7 +352,9 @@ dmesg 2>/dev/null | redact > "$OUT/dmesg-full.txt"
 	echo "AppProjection   : $(pidof AppProjection 2>/dev/null || echo NONE)"
 	echo "iap2bt          : $(cat "$R/pid" 2>/dev/null || echo NONE) | state: $(grep -v '^tap_event' "$R/state" 2>/dev/null | tail -n 1)"
 	echo "Dashcam         : $(pidof dashcam 2>/dev/null || echo none)"
-	echo "Wi-Fi AP        : $(wpa_cli -p /var/run/wpa_supplicant -i wlan0 status 2>/dev/null | grep -E '^(wpa_state|freq|ssid)=' | tr '\n' ' ')"
+	_wctrl=/var/run/wpa_supplicant
+	[ -e "$_wctrl/wlan0" ] || { [ -d "$R/usb-wpa" ] && _wctrl="$R/usb-wpa"; }
+	echo "Wi-Fi AP        : $(wpa_cli -p "$_wctrl" -i wlan0 status 2>/dev/null | grep -E '^(wpa_state|freq|ssid)=' | tr '\n' ' ')"
 	echo "iPhone RF       : $(iw dev wlan0 station dump 2>/dev/null | grep -E 'Station|signal:|tx bitrate:' | tr '\n' ' ')"
 	_ah=$(grep 'glitches +' "$R/cpaac.log" 2>/dev/null | tail -n 1)
 	echo "Audio health    : ${_ah:-(no audio session yet)}"

@@ -38,9 +38,11 @@
 
 #define AAW_MODE_FILE   CPAAC_RUNDIR "/mode"
 #define AAW_OFF_FLAG    CPAAC_RUNDIR "/aa.off"
+#define AAW_CPAAC_OFF_FLAG CPAAC_RUNDIR "/cpaac.off"
 #define AAW_ENV_FILE    CPAAC_RUNDIR "/aa.env"
 #define AAW_SOCK_PATH   CPAAC_RUNDIR "/aa_spp.sock"
 #define AAW_READY_FILE  CPAAC_RUNDIR "/aa.ready"
+#define AAW_FAILED_FILE CPAAC_RUNDIR "/aa.failed"
 #define AAW_ACTIVE_FILE CPAAC_RUNDIR "/aa.active"
 #define AAW_RX_SEQ_FILE CPAAC_RUNDIR "/aa.rx_seq"
 #define AAW_HANDOVER_FILE    CPAAC_RUNDIR "/aa.handover"
@@ -189,6 +191,72 @@ static double aaw_mono_ms(void)
 	return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
 }
 
+/* 1 s monotonic cached hot-path flag bitmask (AAW-03 / AAW-13) */
+enum {
+	AAW_F_OFF            = 1u << 0,
+	AAW_F_DIAG           = 1u << 1,
+	AAW_F_STOCK_PING     = 1u << 2,
+	AAW_F_STOCK_GST      = 1u << 3,
+	AAW_F_NO_NP          = 1u << 4,
+	AAW_F_NO_EV          = 1u << 5,
+	AAW_F_EV_DISABLED    = 1u << 6,
+	AAW_F_EV_FORCE       = 1u << 7,
+	AAW_F_STOCK_UNACKED  = 1u << 8,
+	AAW_F_STOCK_AUNACKED = 1u << 9,
+	AAW_F_STOCK_RCVTIMEO = 1u << 10,
+	AAW_F_STOCK_RCVBUF   = 1u << 11,
+	AAW_F_PDK15          = 1u << 12,
+};
+
+static pthread_mutex_t g_aaw_flags_mu = PTHREAD_MUTEX_INITIALIZER;
+static double g_aaw_flags_ms = 0.0;
+static uint32_t g_aaw_flags_mask = 0;
+static int g_aaw_flags_init = 0;
+
+static uint32_t aaw_flags_get(void)
+{
+	double now = aaw_mono_ms();
+	pthread_mutex_lock(&g_aaw_flags_mu);
+	if (!g_aaw_flags_init || (now - g_aaw_flags_ms) >= 1000.0) {
+		uint32_t m = 0;
+		if (access(AAW_OFF_FLAG, F_OK) == 0 || access(AAW_CPAAC_OFF_FLAG, F_OK) == 0) m |= AAW_F_OFF;
+		if (access(CPAAC_RUNDIR "/cpaac.diag", F_OK) == 0) m |= AAW_F_DIAG;
+		if (access(CPAAC_RUNDIR "/aa.stock_ping", F_OK) == 0) m |= AAW_F_STOCK_PING;
+		if (access(CPAAC_RUNDIR "/aa.stock_gst", F_OK) == 0) m |= AAW_F_STOCK_GST;
+		if (access(CPAAC_RUNDIR "/aa.no_np", F_OK) == 0) m |= AAW_F_NO_NP;
+		if (access(AAW_NO_EV_FLAG, F_OK) == 0) m |= AAW_F_NO_EV;
+		if (access(AAW_EV_DISABLED_FILE, F_OK) == 0) m |= AAW_F_EV_DISABLED;
+		if (access(AAW_EV_FORCE_FILE, F_OK) == 0) m |= AAW_F_EV_FORCE;
+		if (access(CPAAC_RUNDIR "/aa.stock_unacked", F_OK) == 0) m |= AAW_F_STOCK_UNACKED;
+		if (access(CPAAC_RUNDIR "/aa.stock_audio_unacked", F_OK) == 0) m |= AAW_F_STOCK_AUNACKED;
+		if (access(CPAAC_RUNDIR "/aa.stock_rcvtimeo", F_OK) == 0) m |= AAW_F_STOCK_RCVTIMEO;
+		if (access(CPAAC_RUNDIR "/aa.stock_rcvbuf", F_OK) == 0) m |= AAW_F_STOCK_RCVBUF;
+		if (access(AAW_PDK15_FLAG, F_OK) == 0) m |= AAW_F_PDK15;
+		g_aaw_flags_mask = m;
+		g_aaw_flags_ms = now;
+		g_aaw_flags_init = 1;
+	}
+	uint32_t out = g_aaw_flags_mask;
+	pthread_mutex_unlock(&g_aaw_flags_mu);
+	return out;
+}
+
+static int aaw_diag_enabled(void)
+{
+	return (aaw_flags_get() & (AAW_F_OFF | AAW_F_DIAG)) == AAW_F_DIAG;
+}
+
+static int ptr_plausible(const void *p)
+{
+	uintptr_t v = (uintptr_t)p;
+	return v >= 0x10000u && (v & 7u) == 0;
+}
+
+static int get_vma_prot(uintptr_t addr);
+static pthread_mutex_t g_vtable_mu = PTHREAD_MUTEX_INITIALIZER;
+static void aa_ev_on_disconnect(void);
+static int is_aa_5288_sock(int fd);
+
 static void trim_right(char *s)
 {
 	size_t n = strlen(s);
@@ -216,14 +284,14 @@ static int read_small_file(const char *path, char *buf, size_t cap)
 
 static void write_status_file(const char *path, const char *content)
 {
-	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
 	if (fd < 0) return;
 	if (content && content[0]) {
 		(void)!write(fd, content, strlen(content));
 	}
+	(void)fchmod(fd, 0644);
+	(void)fsetxattr(fd, "security.SMACK64", "*", 1, 0);
 	close(fd);
-	(void)chmod(path, 0644);
-	(void)setxattr(path, "security.SMACK64", "*", 1, 0);
 }
 
 static void cxx_str_init(const AawSyms *syms, CxxString *s, const char *cstr)
@@ -248,11 +316,13 @@ static void cxx_str_destroy(const AawSyms *syms, CxxString *s)
 
 static void *get_device_manager(void *aa_main, void **p_dm_cb)
 {
-	if (p_dm_cb && *p_dm_cb) {
+	if (p_dm_cb && ptr_plausible(*p_dm_cb)) {
 		void *dm = *((void **)(*p_dm_cb) + 1);
-		if (dm) return dm;
+		if (ptr_plausible(dm)) return dm;
 	}
-	return *(void **)((char *)aa_main + 0x80160);
+	if (!ptr_plausible(aa_main)) return NULL;
+	void *dm = *(void **)((char *)aa_main + 0x80160);
+	return ptr_plausible(dm) ? dm : NULL;
 }
 
 static void read_aa_env(AaEnv *env)
@@ -340,8 +410,20 @@ static int g_nav_fd = -1;
  * CAndroidAutoMain::mEnableNavigationStatusService == 0 so NavigationStatusService is omitted
  * from ServiceDiscoveryResponse. Passing this dummy instance enables the service and gives
  * CEventThread::handleOptionCallbackEvent a valid vtable if it ever dispatches to mNavStatusCB. */
-static void aaw_dummy_nav_cb_noop(void) {}
-static void *const g_dummy_nav_cb_vtable[8] = {
+static intptr_t aaw_dummy_nav_cb_noop(void) { return 0; }
+static void *const g_dummy_nav_cb_vtable[32] = {
+	(void *)aaw_dummy_nav_cb_noop, (void *)aaw_dummy_nav_cb_noop,
+	(void *)aaw_dummy_nav_cb_noop, (void *)aaw_dummy_nav_cb_noop,
+	(void *)aaw_dummy_nav_cb_noop, (void *)aaw_dummy_nav_cb_noop,
+	(void *)aaw_dummy_nav_cb_noop, (void *)aaw_dummy_nav_cb_noop,
+	(void *)aaw_dummy_nav_cb_noop, (void *)aaw_dummy_nav_cb_noop,
+	(void *)aaw_dummy_nav_cb_noop, (void *)aaw_dummy_nav_cb_noop,
+	(void *)aaw_dummy_nav_cb_noop, (void *)aaw_dummy_nav_cb_noop,
+	(void *)aaw_dummy_nav_cb_noop, (void *)aaw_dummy_nav_cb_noop,
+	(void *)aaw_dummy_nav_cb_noop, (void *)aaw_dummy_nav_cb_noop,
+	(void *)aaw_dummy_nav_cb_noop, (void *)aaw_dummy_nav_cb_noop,
+	(void *)aaw_dummy_nav_cb_noop, (void *)aaw_dummy_nav_cb_noop,
+	(void *)aaw_dummy_nav_cb_noop, (void *)aaw_dummy_nav_cb_noop,
 	(void *)aaw_dummy_nav_cb_noop, (void *)aaw_dummy_nav_cb_noop,
 	(void *)aaw_dummy_nav_cb_noop, (void *)aaw_dummy_nav_cb_noop,
 	(void *)aaw_dummy_nav_cb_noop, (void *)aaw_dummy_nav_cb_noop,
@@ -426,8 +508,13 @@ static void aaw_nav_turn_cb(void *self, const CxxString *road, int turn_side, in
 		size_t plen = (size_t)n < sizeof(pkt) ? (size_t)n : sizeof(pkt) - 1;
 		aaw_nav_send(pkt, plen);
 	}
-	cpaac_log_ext("aaw-nav: turn event=%d side=%d angle=%d num=%d road='%s'",
-		      event, turn_side, turn_angle, turn_number, clean_road);
+	if (aaw_diag_enabled()) {
+		cpaac_log_ext("aaw-nav: turn event=%d side=%d angle=%d num=%d road='%s'",
+			      event, turn_side, turn_angle, turn_number, clean_road);
+	} else {
+		cpaac_log_ext("aaw-nav: turn event=%d side=%d angle=%d num=%d road_len=%zu",
+			      event, turn_side, turn_angle, turn_number, rlen);
+	}
 	if (!__atomic_load_n(&g_nav_dummy_installed, __ATOMIC_ACQUIRE)) {
 		NavTurnCbFn orig = __atomic_load_n(&g_orig_nav_turn, __ATOMIC_ACQUIRE);
 		if (orig) orig(self, road, turn_side, event, image, turn_angle, turn_number);
@@ -451,16 +538,24 @@ static void install_nav_vtable_hooks(void)
 	static int installed = 0;
 	if (__atomic_load_n(&installed, __ATOMIC_ACQUIRE)) return;
 
+	pthread_mutex_lock(&g_vtable_mu);
+	if (__atomic_load_n(&installed, __ATOMIC_RELAXED)) {
+		pthread_mutex_unlock(&g_vtable_mu);
+		return;
+	}
+
 	void **vtv = (void **)dlsym(RTLD_DEFAULT, "_ZTV24NavigationStatusCallback");
 	void *fn_st = dlsym(RTLD_DEFAULT, "_ZN24NavigationStatusCallback24navigationStatusCallbackEi");
 	void *fn_tn = dlsym(RTLD_DEFAULT, "_ZN24NavigationStatusCallback26navigationNextTurnCallbackERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEiiS7_ii");
 	void *fn_ds = dlsym(RTLD_DEFAULT, "_ZN24NavigationStatusCallback34navigationNextTurnDistanceCallbackEiii45NavigationNextTurnDistanceEvent_DistanceUnits");
 	if (!vtv || !fn_st || !fn_tn || !fn_ds) {
+		pthread_mutex_unlock(&g_vtable_mu);
 		cpaac_log_ext("aaw-nav: NavigationStatusCallback symbols unavailable (vtv=%p st=%p tn=%p ds=%p)",
 			      (void *)vtv, fn_st, fn_tn, fn_ds);
 		return;
 	}
 	if (vtv[4] != fn_st || vtv[5] != fn_tn || vtv[6] != fn_ds) {
+		pthread_mutex_unlock(&g_vtable_mu);
 		cpaac_log_ext("aaw-nav: vtable layout mismatch ([4]=%p [5]=%p [6]=%p) - left stock",
 			      vtv[4], vtv[5], vtv[6]);
 		return;
@@ -471,7 +566,10 @@ static void install_nav_vtable_hooks(void)
 	uintptr_t mask = ~(uintptr_t)(psize - 1);
 	uintptr_t p0 = (uintptr_t)&vtv[4] & mask;
 	uintptr_t p1 = ((uintptr_t)(&vtv[7]) + (uintptr_t)psize - 1) & mask;
-	if (mprotect((void *)p0, (size_t)(p1 - p0), PROT_READ | PROT_WRITE) != 0) {
+	int orig_prot = get_vma_prot((uintptr_t)&vtv[4]);
+	int need_mprot = (orig_prot < 0 || !(orig_prot & PROT_WRITE));
+	if (need_mprot && mprotect((void *)p0, (size_t)(p1 - p0), PROT_READ | PROT_WRITE) != 0) {
+		pthread_mutex_unlock(&g_vtable_mu);
 		cpaac_log_ext("aaw-nav: mprotect RW failed (errno=%d)", errno);
 		return;
 	}
@@ -481,8 +579,11 @@ static void install_nav_vtable_hooks(void)
 	vtv[4] = (void *)aaw_nav_status_cb;
 	vtv[5] = (void *)aaw_nav_turn_cb;
 	vtv[6] = (void *)aaw_nav_dist_cb;
-	(void)mprotect((void *)p0, (size_t)(p1 - p0), PROT_READ);
+	if (need_mprot) {
+		(void)mprotect((void *)p0, (size_t)(p1 - p0), orig_prot >= 0 ? orig_prot : PROT_READ);
+	}
 	__atomic_store_n(&installed, 1, __ATOMIC_RELEASE);
+	pthread_mutex_unlock(&g_vtable_mu);
 	cpaac_log_ext("aaw-nav: hooked NavigationStatusCallback vtable for Wireless AA Cluster/HUD TBT");
 }
 
@@ -557,8 +658,7 @@ static char     g_np_last_sig[256] = "";
 static int aaw_np_wireless_active(void)
 {
 	if (!__atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE)) return 0;
-	if (access(AAW_OFF_FLAG, F_OK) == 0) return 0;
-	if (access(CPAAC_RUNDIR "/aa.no_np", F_OK) == 0) return 0;
+	if (aaw_flags_get() & (AAW_F_OFF | AAW_F_NO_NP)) return 0;
 	if (__atomic_load_n(&g_aa_tcp_fd, __ATOMIC_ACQUIRE) >= 0) return 1;
 	return access(AAW_ACTIVE_FILE, F_OK) == 0;
 }
@@ -695,8 +795,13 @@ static void aaw_media_meta_cb(void *self, const AaMediaPlaybackMetadata *md)
 			(void)aaw_invoke_set_cluster_update(1, 0);
 		}
 		if (log_change) {
-			cpaac_log_ext("aaw-np: track title='%s' artist='%s' album='%s' dur=%us art=%zuB",
-				      song, artist, album, (unsigned)md->duration_seconds, art_len);
+			if (aaw_diag_enabled()) {
+				cpaac_log_ext("aaw-np: track title='%s' artist='%s' album='%s' dur=%us art=%zuB",
+					      song, artist, album, (unsigned)md->duration_seconds, art_len);
+			} else {
+				cpaac_log_ext("aaw-np: track title_len=%zu artist_len=%zu album_len=%zu dur=%us art=%zuB",
+					      strlen(song), strlen(artist), strlen(album), (unsigned)md->duration_seconds, art_len);
+			}
 		}
 	}
 	if (orig) orig(self, md);
@@ -757,17 +862,25 @@ static void install_media_vtable_hooks(void)
 	static int installed = 0;
 	if (__atomic_load_n(&installed, __ATOMIC_ACQUIRE)) return;
 
+	pthread_mutex_lock(&g_vtable_mu);
+	if (__atomic_load_n(&installed, __ATOMIC_RELAXED)) {
+		pthread_mutex_unlock(&g_vtable_mu);
+		return;
+	}
+
 	void **vtv = (void **)dlsym(RTLD_DEFAULT, "_ZTV27MediaPlaybackStatusCallback");
 	void *fn_st = dlsym(RTLD_DEFAULT,
 		"_ZN27MediaPlaybackStatusCallback27mediaPlaybackStatusCallbackERK25MediaPlaybackStatusStruct");
 	void *fn_md = dlsym(RTLD_DEFAULT,
 		"_ZN27MediaPlaybackStatusCallback29mediaPlaybackMetadataCallbackERK27MediaPlaybackMetadataStruct");
 	if (!vtv || !fn_st || !fn_md) {
+		pthread_mutex_unlock(&g_vtable_mu);
 		cpaac_log_ext("aaw-np: MediaPlaybackStatusCallback symbols unavailable (vtv=%p st=%p md=%p)",
 			      (void *)vtv, fn_st, fn_md);
 		return;
 	}
 	if (vtv[4] != fn_st || vtv[5] != fn_md) {
+		pthread_mutex_unlock(&g_vtable_mu);
 		cpaac_log_ext("aaw-np: vtable layout mismatch ([4]=%p [5]=%p) - left stock",
 			      vtv[4], vtv[5]);
 		return;
@@ -778,7 +891,10 @@ static void install_media_vtable_hooks(void)
 	uintptr_t mask = ~(uintptr_t)(psize - 1);
 	uintptr_t p0 = (uintptr_t)&vtv[4] & mask;
 	uintptr_t p1 = ((uintptr_t)(&vtv[6]) + (uintptr_t)psize - 1) & mask;
-	if (mprotect((void *)p0, (size_t)(p1 - p0), PROT_READ | PROT_WRITE) != 0) {
+	int orig_prot = get_vma_prot((uintptr_t)&vtv[4]);
+	int need_mprot = (orig_prot < 0 || !(orig_prot & PROT_WRITE));
+	if (need_mprot && mprotect((void *)p0, (size_t)(p1 - p0), PROT_READ | PROT_WRITE) != 0) {
+		pthread_mutex_unlock(&g_vtable_mu);
 		cpaac_log_ext("aaw-np: mprotect RW failed (errno=%d)", errno);
 		return;
 	}
@@ -786,9 +902,30 @@ static void install_media_vtable_hooks(void)
 	__atomic_store_n(&g_orig_media_meta,   (MediaMetaCbFn)fn_md,   __ATOMIC_RELEASE);
 	vtv[4] = (void *)aaw_media_status_cb;
 	vtv[5] = (void *)aaw_media_meta_cb;
-	(void)mprotect((void *)p0, (size_t)(p1 - p0), PROT_READ);
+	if (need_mprot) {
+		(void)mprotect((void *)p0, (size_t)(p1 - p0), orig_prot >= 0 ? orig_prot : PROT_READ);
+	}
 	__atomic_store_n(&installed, 1, __ATOMIC_RELEASE);
+	pthread_mutex_unlock(&g_vtable_mu);
 	cpaac_log_ext("aaw-np: hooked MediaPlaybackStatusCallback vtable for Wireless AA Cluster Now Playing");
+}
+
+static int is_aa_5288_sock(int fd)
+{
+	if (fd < 0) return 0;
+	struct sockaddr_storage local, peer;
+	socklen_t llen = sizeof(local), plen = sizeof(peer);
+	int stype = 0;
+	socklen_t slen = sizeof(stype);
+	if (getsockname(fd, (struct sockaddr *)&local, &llen) != 0) return 0;
+	if (local.ss_family != AF_INET && local.ss_family != AF_INET6) return 0;
+	if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) != 0 || stype != SOCK_STREAM) return 0;
+	uint16_t lport = (local.ss_family == AF_INET)
+		? ntohs(((struct sockaddr_in *)&local)->sin_port)
+		: ntohs(((struct sockaddr_in6 *)&local)->sin6_port);
+	if (lport != 5288) return 0;
+	if (getpeername(fd, (struct sockaddr *)&peer, &plen) != 0) return 0;
+	return 1;
 }
 
 /* Purge any active/stale TCP :5288 client + server and DeviceListManager entries (both by the
@@ -797,18 +934,8 @@ static void install_media_vtable_hooks(void)
 static void reset_aa_dlm_and_tcp(const AawSyms *syms, void *aa_main, const char *rfcomm_path, int wait_gal_stop)
 {
 	int tfd = __atomic_exchange_n(&g_aa_tcp_fd, -1, __ATOMIC_ACQ_REL);
-	if (tfd >= 0) {
-		struct sockaddr_storage local, peer;
-		socklen_t llen = sizeof(local), plen = sizeof(peer);
-		int stype = 0;
-		socklen_t slen = sizeof(stype);
-		if (getsockname(tfd, (struct sockaddr *)&local, &llen) == 0 &&
-		    (local.ss_family == AF_INET || local.ss_family == AF_INET6) &&
-		    getsockopt(tfd, SOL_SOCKET, SO_TYPE, &stype, &slen) == 0 &&
-		    stype == SOCK_STREAM &&
-		    getpeername(tfd, (struct sockaddr *)&peer, &plen) == 0) {
-			(void)shutdown(tfd, SHUT_RDWR);
-		}
+	if (tfd >= 0 && is_aa_5288_sock(tfd)) {
+		(void)shutdown(tfd, SHUT_RDWR);
 	}
 
 	int have_path = (rfcomm_path && rfcomm_path[0] != '\0');
@@ -872,6 +999,7 @@ static void reset_aa_dlm_and_tcp(const AawSyms *syms, void *aa_main, const char 
 	}
 	aaw_nav_send("S\t0\n", 4);
 	aaw_np_on_disconnect();
+	aa_ev_on_disconnect();
 }
 
 static void teardown_pty(const AawSyms *syms, void *aa_main,
@@ -907,6 +1035,11 @@ static int force_teardown_aa(const AawSyms *syms, void *aa_main,
 	int est = (syms->is_aap_est && syms->is_aap_est(aa_main) != 0);
 	int tracked_fd = __atomic_load_n(&g_aa_tcp_fd, __ATOMIC_ACQUIRE);
 	void *dm = get_device_manager(aa_main, syms->p_dm_cb);
+	int dev_type = (dm && syms->get_dev_type) ? syms->get_dev_type(dm) : AA_DEV_TYPE_NONE;
+	if (dev_type == AA_DEV_TYPE_USB && *pty_m < 0 && *rfcomm_fd < 0 && tracked_fd < 0) {
+		cpaac_log_ext("aaw: force_teardown_aa: wired USB AA active - leaving untouched");
+		return 0;
+	}
 	void *dlm = dm ? *(void **)((char *)dm + 0x40) : NULL;
 	const CxxString *cid = (dlm && syms->get_conn_dev_id) ? syms->get_conn_dev_id(dlm) : NULL;
 	int have_dlm_id = (cid && cid->ptr && cid->len > 0);
@@ -953,10 +1086,10 @@ static int force_teardown_aa(const AawSyms *syms, void *aa_main,
 static void write_aa_rx_seq(int *rx_fd, uint64_t *rx_seq)
 {
 	if (*rx_fd < 0) {
-		int fd = open(AAW_RX_SEQ_FILE, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+		int fd = open(AAW_RX_SEQ_FILE, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
 		if (fd < 0) return;
-		(void)chmod(AAW_RX_SEQ_FILE, 0644);
-		(void)setxattr(AAW_RX_SEQ_FILE, "security.SMACK64", "*", 1, 0);
+		(void)fchmod(fd, 0644);
+		(void)fsetxattr(fd, "security.SMACK64", "*", 1, 0);
 		*rx_fd = fd;
 	}
 	uint64_t next = ++(*rx_seq);
@@ -972,13 +1105,24 @@ static void close_aa_rx_seq(int *rx_fd)
 	unlink(AAW_RX_SEQ_FILE);
 }
 
+typedef int (*SetsockoptFn)(int, int, int, const void *, socklen_t);
+static SetsockoptFn real_setsockopt_fn(void);
+
 /* Zero-ioctl kernel TCP_INFO heartbeat for iap2bt: advances /run/iap2bt/aa.rx_seq once per second
  * while :5288 is actively receiving Wi-Fi frames with 0 TCP retransmits, so iap2bt never needs to
- * spawn `wl -i wlan0 assoclist` (PCIe dongle ioctl) every second during active streaming (#61). */
+ * spawn `wl -i wlan0 assoclist` (PCIe dongle ioctl) every second during active streaming (#61).
+ * Also re-asserts Linux one-shot TCP_QUICKACK on :5288 at 1 Hz. */
 static void poll_aa_rx_heartbeat(int *rx_fd, uint64_t *rx_seq)
 {
 	int tfd = __atomic_load_n(&g_aa_tcp_fd, __ATOMIC_ACQUIRE);
-	if (tfd < 0) return;
+	if (tfd < 0 || !is_aa_5288_sock(tfd)) return;
+#ifdef TCP_QUICKACK
+	SetsockoptFn sfn = real_setsockopt_fn();
+	if (sfn) {
+		int one = 1;
+		(void)sfn(tfd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+	}
+#endif
 #ifdef TCP_INFO
 	struct tcp_info ti;
 	memset(&ti, 0, sizeof(ti));
@@ -1007,12 +1151,7 @@ static int probe_aa_tcp_alive(const AawSyms *syms, void *aa_main)
 		return 0;
 	}
 	int tfd = __atomic_load_n(&g_aa_tcp_fd, __ATOMIC_ACQUIRE);
-	if (tfd < 0) {
-		return 0;
-	}
-	struct sockaddr_storage peer;
-	socklen_t plen = sizeof(peer);
-	if (getpeername(tfd, (struct sockaddr *)&peer, &plen) != 0) {
+	if (tfd < 0 || !is_aa_5288_sock(tfd)) {
 		return 0;
 	}
 #ifdef TCP_INFO
@@ -1084,7 +1223,6 @@ static int flush_buf(int fd, FwdBuf *fb)
 }
 
 /* ---- setsockopt / accept / accept4 interposers: unleash 6 MB Linux TCP autotuning + WMM AC_VI QoS ---- */
-typedef int (*SetsockoptFn)(int, int, int, const void *, socklen_t);
 
 static SetsockoptFn real_setsockopt_fn(void)
 {
@@ -1104,6 +1242,14 @@ static void apply_aa_tcp_tuning(SetsockoptFn fn, int fd, int family)
 #ifdef TCP_QUICKACK
 	(void)fn(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
 #endif
+#ifndef TCP_THIN_LINEAR_TIMEOUTS
+#define TCP_THIN_LINEAR_TIMEOUTS 16
+#endif
+#ifndef TCP_THIN_DUPACK
+#define TCP_THIN_DUPACK 17
+#endif
+	(void)fn(fd, IPPROTO_TCP, TCP_THIN_LINEAR_TIMEOUTS, &one, sizeof(one));
+	(void)fn(fd, IPPROTO_TCP, TCP_THIN_DUPACK, &one, sizeof(one));
 	(void)fn(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
 #ifdef TCP_KEEPIDLE
 	int keep_idle = 15;
@@ -1129,8 +1275,9 @@ static void apply_aa_tcp_tuning(SetsockoptFn fn, int fd, int family)
 
 static void tune_accepted_aa_client(int cfd)
 {
+	uint32_t fl = aaw_flags_get();
 	if (cfd < 0 || !__atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE) ||
-	    access(AAW_OFF_FLAG, F_OK) == 0) {
+	    (fl & AAW_F_OFF)) {
 		return;
 	}
 	int saved_errno = errno;
@@ -1149,7 +1296,7 @@ static void tune_accepted_aa_client(int cfd)
 				/* TcpServer::setSocketOption sets SO_RCVTIMEO = 5 s on the listening
 				 * socket BEFORE bind(5288), and accept() inherits sk_rcvtimeo onto cfd.
 				 * Apply SO_RCVTIMEO = 300 s directly on the accepted :5288 client fd. */
-				if (access(CPAAC_RUNDIR "/aa.stock_rcvtimeo", F_OK) != 0) {
+				if (!(fl & AAW_F_STOCK_RCVTIMEO)) {
 					struct timeval wide_tv;
 					wide_tv.tv_sec = AAW_TCP_RCVTIMEO_SEC;
 					wide_tv.tv_usec = 0;
@@ -1161,7 +1308,7 @@ static void tune_accepted_aa_client(int cfd)
 			__atomic_store_n(&g_aa_tcp_fd, cfd, __ATOMIC_RELEASE);
 			__atomic_store_n(&g_aa_tcp_accept_ms, (uint64_t)aaw_mono_ms(), __ATOMIC_RELEASE);
 			__atomic_add_fetch(&g_aa_tcp_accept_gen, 1, __ATOMIC_ACQ_REL);
-			cpaac_log_ext("aaw: accepted :5288 client fd=%d (TCP_NODELAY + TCP_QUICKACK + KEEPALIVE + WMM AC_VI%s)",
+			cpaac_log_ext("aaw: accepted :5288 client fd=%d (TCP_NODELAY + QUICKACK + THIN_TCP + KEEPALIVE + WMM AC_VI%s)",
 				      cfd, widened_rcvtimeo ? " + SO_RCVTIMEO=300s" : "");
 		}
 	}
@@ -1177,18 +1324,17 @@ int setsockopt(int fd, int level, int optname, const void *optval, socklen_t opt
 		return -1;
 	}
 
-	if (__atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE) &&
-	    level == SOL_SOCKET &&
-	    access(AAW_OFF_FLAG, F_OK) != 0) {
+	uint32_t fl = __atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE) ? aaw_flags_get() : AAW_F_OFF;
+	if (level == SOL_SOCKET && !(fl & AAW_F_OFF)) {
 		/* Stock TcpServer::setSocketOption (liblinux-head-unit.so 0x41056) sets
 		 * SO_RCVTIMEO = 5 s on the blocking :5288 client socket, while TcpTransport::readBytes
 		 * (0x5b4c0) treats ANY negative read() return — including EAGAIN/EWOULDBLOCK when the
 		 * phone stops sending video/touch frames while AA is backgrounded on Home/Nav — as a
 		 * fatal TCP error! PeriodicPingChecker already monitors GAL link liveness via PingRequest.
-		 * Widen small (< 30 s) SO_RCVTIMEO on :5288 TCP sockets to 120 s (opt-out: aa.stock_rcvtimeo). */
+		 * Widen small (< 30 s) SO_RCVTIMEO on :5288 TCP sockets to 300 s (opt-out: aa.stock_rcvtimeo). */
 		if (optname == SO_RCVTIMEO &&
 		    optval && optlen >= (socklen_t)sizeof(struct timeval) &&
-		    access(CPAAC_RUNDIR "/aa.stock_rcvtimeo", F_OK) != 0) {
+		    !(fl & AAW_F_STOCK_RCVTIMEO)) {
 			const struct timeval *tv = (const struct timeval *)optval;
 			if (tv->tv_sec > 0 && tv->tv_sec < 30) {
 				struct sockaddr_storage local;
@@ -1202,7 +1348,7 @@ int setsockopt(int fd, int level, int optname, const void *optval, socklen_t opt
 					uint16_t lport = (local.ss_family == AF_INET)
 						? ntohs(((struct sockaddr_in *)&local)->sin_port)
 						: ntohs(((struct sockaddr_in6 *)&local)->sin6_port);
-					if (lport == 5288 || lport == 0) {
+					if (lport == 5288) {
 						struct timeval wide_tv;
 						wide_tv.tv_sec = AAW_TCP_RCVTIMEO_SEC;
 						wide_tv.tv_usec = 0;
@@ -1216,7 +1362,7 @@ int setsockopt(int fd, int level, int optname, const void *optval, socklen_t opt
 
 		if (optname == SO_RCVBUF &&
 		    optval && optlen >= (socklen_t)sizeof(int) &&
-		    access(CPAAC_RUNDIR "/aa.stock_rcvbuf", F_OK) != 0) {
+		    !(fl & AAW_F_STOCK_RCVBUF)) {
 			int req = *(const int *)optval;
 			if (req > 0 && req < 262144) {
 				struct sockaddr_storage local;
@@ -1233,13 +1379,15 @@ int setsockopt(int fd, int level, int optname, const void *optval, socklen_t opt
 					uint16_t lport = (local.ss_family == AF_INET)
 						? ntohs(((struct sockaddr_in *)&local)->sin_port)
 						: ntohs(((struct sockaddr_in6 *)&local)->sin6_port);
-					if (is_client && lport == 5288) {
-						__atomic_store_n(&g_aa_tcp_fd, fd, __ATOMIC_RELEASE);
+					if (lport == 5288) {
+						if (is_client) {
+							__atomic_store_n(&g_aa_tcp_fd, fd, __ATOMIC_RELEASE);
+						}
+						apply_aa_tcp_tuning(fn, fd, local.ss_family);
+						cpaac_log_ext("aaw: unlocked 6MB tcp_rmem autotuning + WMM AC_VI QoS on fd=%d (skipped %d B SO_RCVBUF lock, client=%d)",
+							      fd, req, is_client);
+						return 0;
 					}
-					apply_aa_tcp_tuning(fn, fd, local.ss_family);
-					cpaac_log_ext("aaw: unlocked 6MB tcp_rmem autotuning + WMM AC_VI QoS on fd=%d (skipped %d B SO_RCVBUF lock, client=%d)",
-						      fd, req, is_client);
-					return 0;
 				}
 			}
 		}
@@ -1366,8 +1514,7 @@ static void *resolve_lhu_real_sym(const char *sym_name)
 static int aaw_ping_fix_enabled(void)
 {
 	return __atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE) &&
-	       access(AAW_OFF_FLAG, F_OK) != 0 &&
-	       access(CPAAC_RUNDIR "/aa.stock_ping", F_OK) != 0;
+	       (aaw_flags_get() & (AAW_F_OFF | AAW_F_STOCK_PING)) == 0;
 }
 
 /* Note: each hook body is `static` so `install_lhu_got_hooks()` takes a direct PC-relative
@@ -1447,17 +1594,36 @@ static long aaw_hook_ppc_checkTimeout(void *self, long rtt, long sent_ts)
 	if (aaw_ping_fix_enabled()) {
 		if (rtt < 0) {
 			rtt = 0;
-		} else if (rtt > AAW_PING_WIRED_TIMEOUT_MS && rtt <= AAW_PING_WIFI_TIMEOUT_MS) {
-			static unsigned int spike_logs = 0;
-			unsigned int n = __atomic_add_fetch(&spike_logs, 1, __ATOMIC_RELAXED);
-			if (n <= 30 || (n % 50) == 0) {
-				cpaac_log_ext("aaw: tolerated Wi-Fi ping spike RTT=%ld ms (> %ld ms wired threshold, #%u)",
-					      rtt, AAW_PING_WIRED_TIMEOUT_MS, n);
+		} else if (rtt > AAW_PING_WIRED_TIMEOUT_MS) {
+			char ti_buf[144] = "";
+#ifdef TCP_INFO
+			int tfd = __atomic_load_n(&g_aa_tcp_fd, __ATOMIC_ACQUIRE);
+			if (tfd >= 0 && is_aa_5288_sock(tfd)) {
+				struct tcp_info ti;
+				memset(&ti, 0, sizeof(ti));
+				socklen_t tilen = sizeof(ti);
+				if (getsockopt(tfd, IPPROTO_TCP, TCP_INFO, &ti, &tilen) == 0 &&
+				    tilen >= offsetof(struct tcp_info, tcpi_total_retrans) + sizeof(uint32_t)) {
+					snprintf(ti_buf, sizeof(ti_buf),
+						 " [retrans=%u total_retrans=%u backoff=%u rto_ms=%u srtt_ms=%u unacked=%u]",
+						 (unsigned)ti.tcpi_retransmits, (unsigned)ti.tcpi_total_retrans,
+						 (unsigned)ti.tcpi_backoff, (unsigned)(ti.tcpi_rto / 1000u),
+						 (unsigned)(ti.tcpi_rtt / 1000u), (unsigned)ti.tcpi_unacked);
+				}
 			}
-			rtt = AAW_PING_WIRED_TIMEOUT_MS - 500L;
-		} else if (rtt > AAW_PING_WIFI_TIMEOUT_MS) {
-			cpaac_log_ext("aaw: Wi-Fi ping RTT=%ld ms exceeded %ld ms wireless limit",
-				      rtt, AAW_PING_WIFI_TIMEOUT_MS);
+#endif
+			if (rtt <= AAW_PING_WIFI_TIMEOUT_MS) {
+				static unsigned int spike_logs = 0;
+				unsigned int n = __atomic_add_fetch(&spike_logs, 1, __ATOMIC_RELAXED);
+				if (n <= 30 || (n % 50) == 0) {
+					cpaac_log_ext("aaw: tolerated Wi-Fi ping spike RTT=%ld ms (> %ld ms wired threshold, #%u)%s",
+						      rtt, AAW_PING_WIRED_TIMEOUT_MS, n, ti_buf);
+				}
+				rtt = AAW_PING_WIRED_TIMEOUT_MS - 500L;
+			} else {
+				cpaac_log_ext("aaw: Wi-Fi ping RTT=%ld ms exceeded %ld ms wireless limit%s",
+					      rtt, AAW_PING_WIFI_TIMEOUT_MS, ti_buf);
+			}
 		}
 	}
 	return fn(self, rtt, sent_ts);
@@ -1543,11 +1709,10 @@ static void aaw_hook_lvs_addSupportedConfigurations(
 	if (!fn) return;
 
 	if (__atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE) &&
-	    access(AAW_OFF_FLAG, F_OK) != 0 &&
-	    access(CPAAC_RUNDIR "/aa.stock_unacked", F_OK) != 0 &&
-	    max_unacked > 0 && max_unacked < 8) {
-		cpaac_log_ext("aaw: increased VideoSink maxUnacked %d -> 8 for 60 FPS Wi-Fi streaming", max_unacked);
-		max_unacked = 8;
+	    (aaw_flags_get() & (AAW_F_OFF | AAW_F_STOCK_UNACKED)) == 0 &&
+	    max_unacked > 0 && max_unacked < 16) {
+		cpaac_log_ext("aaw: increased VideoSink maxUnacked %d -> 16 for 60 FPS Wi-Fi streaming", max_unacked);
+		max_unacked = 16;
 	}
 	fn(self, max_unacked, screens);
 }
@@ -1579,13 +1744,12 @@ int _ZN9VideoSink25addSupportedConfigurationEiiiiiiii(
 
 	if (video_sink != NULL &&
 	    __atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE) &&
-	    access(AAW_OFF_FLAG, F_OK) != 0 &&
-	    access(CPAAC_RUNDIR "/aa.stock_unacked", F_OK) != 0) {
+	    (aaw_flags_get() & (AAW_F_OFF | AAW_F_STOCK_UNACKED)) == 0) {
 		int32_t *p_max_unacked = (int32_t *)((unsigned char *)video_sink + 0x20);
 		int32_t cur = *p_max_unacked;
-		if (cur >= 1 && cur < 8) {
-			*p_max_unacked = 8;
-			cpaac_log_ext("aaw: increased VideoSink maxUnacked %d -> 8 for 60 FPS Wi-Fi streaming (VideoSink)",
+		if (cur >= 1 && cur < 16) {
+			*p_max_unacked = 16;
+			cpaac_log_ext("aaw: increased VideoSink maxUnacked %d -> 16 for 60 FPS Wi-Fi streaming (VideoSink)",
 				      (int)cur);
 		}
 	}
@@ -1616,8 +1780,33 @@ static AapPipeSlot g_aap_audio_pipes[4];
 static int aaw_gst_fix_enabled(void)
 {
 	return __atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE) &&
-	       access(AAW_OFF_FLAG, F_OK) != 0 &&
-	       access(CPAAC_RUNDIR "/aa.stock_gst", F_OK) != 0;
+	       (aaw_flags_get() & (AAW_F_OFF | AAW_F_STOCK_GST)) == 0;
+}
+
+static void **aaw_vtv_audio_player(void)
+{
+	static void **vtv = NULL;
+	static int looked = 0;
+	void **vt = __atomic_load_n(&vtv, __ATOMIC_ACQUIRE);
+	if (!vt && !__atomic_load_n(&looked, __ATOMIC_ACQUIRE)) {
+		vt = (void **)dlsym(RTLD_DEFAULT, "_ZTV11AudioPlayer");
+		__atomic_store_n(&vtv, vt, __ATOMIC_RELEASE);
+		__atomic_store_n(&looked, 1, __ATOMIC_RELEASE);
+	}
+	return vt;
+}
+
+static void **aaw_vtv_video_player(void)
+{
+	static void **vtv = NULL;
+	static int looked = 0;
+	void **vt = __atomic_load_n(&vtv, __ATOMIC_ACQUIRE);
+	if (!vt && !__atomic_load_n(&looked, __ATOMIC_ACQUIRE)) {
+		vt = (void **)dlsym(RTLD_DEFAULT, "_ZTV11VideoPlayer");
+		__atomic_store_n(&vtv, vt, __ATOMIC_RELEASE);
+		__atomic_store_n(&looked, 1, __ATOMIC_RELEASE);
+	}
+	return vt;
 }
 
 static GObjectSetFn aaw_get_g_object_set(void)
@@ -1669,7 +1858,8 @@ static int aaw_hook_ap_startPipeline(void *self)
 	if (!fn || aaw_is_self_addr((const void *)fn)) return -1;
 
 	int rc = fn(self);
-	if (self != NULL) {
+	void **vt = aaw_vtv_audio_player();
+	if (ptr_plausible(self) && vt != NULL && *(void * const *)self == (void *)(vt + 2)) {
 		void *pipe = *(void * const *)((const char *)self + 0xf0);
 		aap_track_audio_pipe(pipe);
 		if (aaw_gst_fix_enabled()) {
@@ -1699,7 +1889,8 @@ static int aaw_hook_vp_startPipeline(void *self)
 	if (!fn || aaw_is_self_addr((const void *)fn)) return 0;
 
 	int rc = fn(self);
-	if (self != NULL && aaw_gst_fix_enabled()) {
+	void **vt = aaw_vtv_video_player();
+	if (ptr_plausible(self) && vt != NULL && *(void * const *)self == (void *)(vt + 2) && aaw_gst_fix_enabled()) {
 		void *vqueue = *(void * const *)((const char *)self + 0x88);
 		GObjectSetFn gset = aaw_get_g_object_set();
 		if (vqueue != NULL && gset != NULL) {
@@ -1782,16 +1973,9 @@ static void aaw_hook_mfi_queueEOSFrame(void *mfi, int session_id, long ts)
 	if (!fn || aaw_is_self_addr((const void *)fn)) return;
 
 	if (mfi != NULL && aaw_gst_fix_enabled()) {
-		static void **vtv_ap = NULL;
-		static int vtv_looked_up = 0;
-		void **vt = __atomic_load_n(&vtv_ap, __ATOMIC_ACQUIRE);
-		if (!vt && !__atomic_load_n(&vtv_looked_up, __ATOMIC_ACQUIRE)) {
-			vt = (void **)dlsym(RTLD_DEFAULT, "_ZTV11AudioPlayer");
-			__atomic_store_n(&vtv_ap, vt, __ATOMIC_RELEASE);
-			__atomic_store_n(&vtv_looked_up, 1, __ATOMIC_RELEASE);
-		}
+		void **vt = aaw_vtv_audio_player();
 		void *player = *(void * const *)mfi;
-		if (player != NULL && vt != NULL && *(void * const *)player == (void *)(vt + 2)) {
+		if (ptr_plausible(player) && vt != NULL && *(void * const *)player == (void *)(vt + 2)) {
 			uint8_t play_called = *(const uint8_t *)((const char *)player + 0xea);
 			uint8_t gst_started = *(const uint8_t *)((const char *)player + 0x168);
 			size_t qlen         = *(const size_t *)((const char *)player + 0x80);
@@ -2069,12 +2253,12 @@ static void install_aap_audio_patches(void)
 	uint8_t *daf = (uint8_t *)dlsym(RTLD_DEFAULT, "_ZN11AudioPlayer17dequeueAudioFrameEP10AudioFrame");
 	int ok_prebuf = 0, ok_cap = 0;
 	if (qmf && !aaw_is_self_addr(qmf)) {
-		ok_prebuf = patch_verified_text_u8(qmf + 0x131, sizeof(qmf_sig), qmf_sig, 20, 0x09);
+		ok_prebuf = patch_verified_text_u8(qmf + 0x131, sizeof(qmf_sig), qmf_sig, 20, 0x11);
 	}
 	if (daf && !aaw_is_self_addr(daf)) {
 		ok_cap = patch_verified_text_u8(daf + 0xcf, sizeof(daf_sig), daf_sig, 14, 0x7f);
 	}
-	cpaac_log_ext("aaw-gst: AudioPlayer Wi-Fi buffer tuning prebuf_4_to_10=%d drop_cap_40_to_127=%d",
+	cpaac_log_ext("aaw-gst: AudioPlayer Wi-Fi buffer tuning prebuf_4_to_18=%d drop_cap_40_to_127=%d",
 		      ok_prebuf, ok_cap);
 }
 
@@ -2180,14 +2364,12 @@ int _ZN9AudioSink25addSupportedConfigurationEjjj(
 
 	if (audio_sink != NULL &&
 	    __atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE) &&
-	    access(AAW_OFF_FLAG, F_OK) != 0 &&
-	    access(CPAAC_RUNDIR "/aa.stock_unacked", F_OK) != 0 &&
-	    access(CPAAC_RUNDIR "/aa.stock_audio_unacked", F_OK) != 0) {
+	    (aaw_flags_get() & (AAW_F_OFF | AAW_F_STOCK_UNACKED | AAW_F_STOCK_AUNACKED)) == 0) {
 		int32_t *p_max_unacked = (int32_t *)((unsigned char *)audio_sink + 0x20);
 		int32_t cur = *p_max_unacked;
-		if (cur >= 1 && cur < 16) {
-			*p_max_unacked = 16;
-			cpaac_log_ext("aaw: increased AudioSink maxUnacked %d -> 16 (%u Hz %u-bit %u-ch PCM) for stutter-free Wi-Fi audio",
+		if (cur >= 1 && cur < 48) {
+			*p_max_unacked = 48;
+			cpaac_log_ext("aaw: increased AudioSink maxUnacked %d -> 48 (%u Hz %u-bit %u-ch PCM) for stutter-free Wi-Fi audio",
 				      (int)cur, sample_rate, num_bits, num_channels);
 		}
 	}
@@ -2208,7 +2390,7 @@ unsigned char _ZN16CAndroidAutoMain20initOptionalServicesEPh(void *aa_main, unsi
 	if (!fn) return 0;
 
 	if (__atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE) &&
-	    access(AAW_OFF_FLAG, F_OK) != 0 &&
+	    !(aaw_flags_get() & AAW_F_OFF) &&
 	    aa_main != NULL) {
 		if (access(CPAAC_RUNDIR "/aa.no_tbt", F_OK) != 0) {
 			install_nav_vtable_hooks();
@@ -2270,7 +2452,20 @@ typedef struct {
 
 static pthread_mutex_t g_aa_ev_mu = PTHREAD_MUTEX_INITIALIZER;
 static AaEvState g_aa_ev;
-static uintptr_t g_ev_reentry_tid = 0;
+static __thread __attribute__((tls_model("initial-exec"))) int g_ev_reentry = 0;
+
+static void aa_ev_on_disconnect(void)
+{
+	__atomic_store_n(&g_aa_ev_active_fast, 0, __ATOMIC_RELEASE);
+	pthread_mutex_lock(&g_aa_ev_mu);
+	g_aa_ev.active = 0;
+	g_aa_ev.router = NULL;
+	g_aa_ev.sensor_self = NULL;
+	g_aa_ev.sub_6 = 0;
+	g_aa_ev.sub_23 = 0;
+	g_aa_ev.sub_25 = 0;
+	pthread_mutex_unlock(&g_aa_ev_mu);
+}
 
 static QueueOutgoingFn real_queue_outgoing_fn(void)
 {
@@ -2322,11 +2517,27 @@ static int aa_self_is_non_ev(void)
 static int aa_ev_enabled(void)
 {
 	if (!__atomic_load_n(&g_aa_ev_exe_ok, __ATOMIC_ACQUIRE)) return 0;
-	if (access(AAW_OFF_FLAG, F_OK) == 0) return 0;
-	if (access(AAW_NO_EV_FLAG, F_OK) == 0) return 0;
-	if (access(AAW_EV_DISABLED_FILE, F_OK) == 0) return 0;
-	if (access(AAW_EV_FORCE_FILE, F_OK) == 0) return 1;
+	uint32_t f = aaw_flags_get();
+	if (f & (AAW_F_OFF | AAW_F_NO_EV | AAW_F_EV_DISABLED)) return 0;
+	if (f & AAW_F_EV_FORCE) return 1;
 	return !aa_self_is_non_ev();
+}
+
+static int pread_full(int fd, void *buf, size_t n, off_t off)
+{
+	uint8_t *p = (uint8_t *)buf;
+	size_t done = 0;
+	while (done < n) {
+		ssize_t r = pread(fd, p + done, n - done, off + (off_t)done);
+		if (r > 0) {
+			done += (size_t)r;
+		} else if (r < 0 && errno == EINTR) {
+			continue;
+		} else {
+			return -1;
+		}
+	}
+	return 0;
 }
 
 /* Refresh cached /run/iap2bt/aa_ev.bin using lseek+pread (never fstat() on glibc 2.25). */
@@ -2349,7 +2560,7 @@ static void aa_ev_refresh_locked(double now_ms, int force)
 	}
 
 	AaEvSnapshotHdr hdr;
-	if (pread(fd, &hdr, sizeof(hdr), 0) != (ssize_t)sizeof(hdr) ||
+	if (pread_full(fd, &hdr, sizeof(hdr), 0) != 0 ||
 	    hdr.magic != AA_EV_MAGIC ||
 	    hdr.version != AA_EV_VERSION ||
 	    hdr.model_len > AA_EV_MAX_MODEL_LEN ||
@@ -2360,11 +2571,15 @@ static void aa_ev_refresh_locked(double now_ms, int force)
 
 	if (!g_aa_ev.have_hdr || hdr.seq != g_aa_ev.hdr.seq) {
 		if (hdr.model_len > 0) {
-			ssize_t nr = pread(fd, g_aa_ev.model, hdr.model_len, (off_t)sizeof(AaEvSnapshotHdr));
-			if (nr != (ssize_t)hdr.model_len) {
+			uint8_t *tmp_model = (uint8_t *)malloc(hdr.model_len);
+			if (!tmp_model ||
+			    pread_full(fd, tmp_model, hdr.model_len, (off_t)sizeof(AaEvSnapshotHdr)) != 0) {
+				free(tmp_model);
 				close(fd);
 				return;
 			}
+			memcpy(g_aa_ev.model, tmp_model, hdr.model_len);
+			free(tmp_model);
 		}
 		g_aa_ev.hdr = hdr;
 		g_aa_ev.have_hdr = 1;
@@ -2621,10 +2836,18 @@ static int aa_ev_rewrite_sdr(const uint8_t *in_proto, size_t in_len,
 				pb_buf_put(&sss_out, cev, sizeof(cev));
 			}
 
-			pb_buf_bytes(&svc_out, 2, sss_out.data, sss_out.len);
+			if (sss_out.oom) {
+				svc_out.oom = 1;
+			} else {
+				pb_buf_bytes(&svc_out, 2, sss_out.data, sss_out.len);
+			}
 			pb_buf_free(&sss_out);
 		}
-		pb_buf_bytes(&top, 1, svc_out.data, svc_out.len);
+		if (svc_out.oom) {
+			top.oom = 1;
+		} else {
+			pb_buf_bytes(&top, 1, svc_out.data, svc_out.len);
+		}
 		pb_buf_free(&svc_out);
 	}
 
@@ -2666,7 +2889,11 @@ static uint8_t *aa_ev_build_batch_locked(size_t *out_len)
 		}
 		pb_buf_tag(&fl, 3, 0);
 		pb_buf_varint(&fl, (g_aa_ev.hdr.flags & AA_EV_FLAG_LOW_BATTERY) ? 1u : 0u);
-		pb_buf_bytes(&batch, 6, fl.data, fl.len);
+		if (fl.oom) {
+			batch.oom = 1;
+		} else {
+			pb_buf_bytes(&batch, 6, fl.data, fl.len);
+		}
 		pb_buf_free(&fl);
 	}
 	if (g_aa_ev.sub_23) {
@@ -2676,7 +2903,11 @@ static uint8_t *aa_ev_build_batch_locked(size_t *out_len)
 		PbBuf raw;
 		pb_buf_init(&raw);
 		pb_buf_bytes(&raw, 1, g_aa_ev.model, g_aa_ev.hdr.model_len);
-		pb_buf_bytes(&batch, 25, raw.data, raw.len);
+		if (raw.oom) {
+			batch.oom = 1;
+		} else {
+			pb_buf_bytes(&batch, 25, raw.data, raw.len);
+		}
 		pb_buf_free(&raw);
 	}
 
@@ -2693,8 +2924,7 @@ void _ZN13MessageRouter13queueOutgoingEhPvm(void *router, uint8_t ch, void *buf,
 {
 	QueueOutgoingFn fn = real_queue_outgoing_fn();
 	if (!fn) return;
-	uintptr_t self_tid = (uintptr_t)pthread_self();
-	if (self_tid != 0 && __atomic_load_n(&g_ev_reentry_tid, __ATOMIC_ACQUIRE) == self_tid) {
+	if (g_ev_reentry) {
 		fn(router, ch, buf, len);
 		return;
 	}
@@ -2745,9 +2975,9 @@ void _ZN13MessageRouter13queueOutgoingEhPvm(void *router, uint8_t ch, void *buf,
 			if (rewritten != NULL) {
 				cpaac_log_ext("aaw-ev: advertised EV SensorSource in ServiceDiscoveryResponse (ch=%d, fuel=ELECTRIC, connectors=%zu, %zu->%zu B)",
 					      sensor_ch, n_conns, len, rewritten_len);
-				__atomic_store_n(&g_ev_reentry_tid, self_tid, __ATOMIC_RELEASE);
+				g_ev_reentry++;
 				fn(router, 0, rewritten, rewritten_len);
-				__atomic_store_n(&g_ev_reentry_tid, (uintptr_t)0, __ATOMIC_RELEASE);
+				g_ev_reentry--;
 				free(rewritten);
 				return;
 			}
@@ -2798,9 +3028,9 @@ void _ZN13MessageRouter13queueOutgoingEhPvm(void *router, uint8_t ch, void *buf,
 		pthread_mutex_unlock(&g_aa_ev_mu);
 
 		if (batch != NULL) {
-			__atomic_store_n(&g_ev_reentry_tid, self_tid, __ATOMIC_RELEASE);
+			g_ev_reentry++;
 			fn(router, send_ch, batch, batch_len);
-			__atomic_store_n(&g_ev_reentry_tid, (uintptr_t)0, __ATOMIC_RELEASE);
+			g_ev_reentry--;
 			free(batch);
 			if (log_cnt <= 3 || (log_cnt % 60) == 0) {
 				cpaac_log_ext("aaw-ev: sent SensorBatch #%llu (%zu B, soc=%u%%, range=%u km) on ch=%u",
@@ -2892,13 +3122,12 @@ int _ZN12SensorSource12routeMessageEhtRK10shared_ptrI8IoBufferE(
 					QueueOutgoingFn qfn = real_queue_outgoing_fn();
 					if (qfn && router != NULL && send_ch != 0) {
 						uint8_t ok_resp[4] = { 0x80, 0x02, 0x08, 0x00 };
-						uintptr_t stid = (uintptr_t)pthread_self();
-						__atomic_store_n(&g_ev_reentry_tid, stid, __ATOMIC_RELEASE);
+						g_ev_reentry++;
 						qfn(router, send_ch, ok_resp, sizeof(ok_resp));
 						if (init_batch != NULL) {
 							qfn(router, send_ch, init_batch, init_len);
 						}
-						__atomic_store_n(&g_ev_reentry_tid, (uintptr_t)0, __ATOMIC_RELEASE);
+						g_ev_reentry--;
 					}
 					free(init_batch);
 					cpaac_log_ext("aaw-ev: subscribed SensorRequest(type=%u, period=%lld ms) on ch=%u -> STATUS_SUCCESS (init_batch=%zu B, soc=%u%%, range=%u km)",
@@ -2938,8 +3167,7 @@ void _ZN13MessageRouter24queueOutgoingUnencryptedEhPvm(
 
 	if (ch == 0 && buf != NULL && len == 6 &&
 	    __atomic_load_n(&g_aa_ev_exe_ok, __ATOMIC_ACQUIRE) &&
-	    access(AAW_OFF_FLAG, F_OK) != 0 &&
-	    access(AAW_PDK15_FLAG, F_OK) != 0) {
+	    (aaw_flags_get() & (AAW_F_OFF | AAW_F_PDK15)) == 0) {
 		const uint8_t *u8 = (const uint8_t *)buf;
 		if (u8[0] == 0x00 && u8[1] == 0x01 &&
 		    u8[2] == 0x00 && u8[3] == 0x01 &&
@@ -2969,7 +3197,7 @@ int _ZN24NavigationStatusEndpoint12routeMessageEhtRK10shared_ptrI8IoBufferE(
 	if (!fn) return -1;
 
 	if (io_sp != NULL && __atomic_load_n(&g_aa_ev_exe_ok, __ATOMIC_ACQUIRE) &&
-	    access(AAW_OFF_FLAG, F_OK) != 0) {
+	    !(aaw_flags_get() & AAW_F_OFF)) {
 		const void *iob = *(void * const *)((const char *)io_sp + 0x08);
 		if (iob != NULL) {
 			const uint8_t *base = *(const uint8_t * const *)iob;
@@ -3144,6 +3372,14 @@ static void request_aa_foreground_if_ready(const AawSyms *syms, const char *tag)
 		      tag, up_s, eng, (unsigned)ok);
 }
 
+static void aaw_abort_thread(const char *reason)
+{
+	__atomic_store_n(&g_aaw_hooks_active, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_aaw_want_capture, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_aa_ev_exe_ok, 0, __ATOMIC_RELEASE);
+	write_status_file(AAW_FAILED_FILE, reason);
+}
+
 static void *aaw_thread(void *arg)
 {
 	(void)arg;
@@ -3173,6 +3409,7 @@ static void *aaw_thread(void *arg)
 		cpaac_log_ext("aaw: missing critical symbols (mAAMain=%p setWifiInfo=%p strReplace=%p delete=%p) - exiting",
 			      (void *)syms.p_aa_main, (void *)syms.set_wifi_info,
 			      (void *)syms.cxx_str_replace, (void *)syms.cxx_delete);
+		aaw_abort_thread("missing_symbols\n");
 		return NULL;
 	}
 
@@ -3220,6 +3457,7 @@ static void *aaw_thread(void *arg)
 
 	if (!aa_main) {
 		cpaac_log_ext("aaw: timed out waiting for CAndroidAutoMain (30 s) - exiting");
+		aaw_abort_thread("timeout_aa_main\n");
 		return NULL;
 	}
 
@@ -3241,6 +3479,7 @@ static void *aaw_thread(void *arg)
 	int srv_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	if (srv_fd < 0) {
 		cpaac_log_ext("aaw: socket(AF_UNIX) failed: errno=%d", errno);
+		aaw_abort_thread("socket_failed\n");
 		return NULL;
 	}
 	struct sockaddr_un sa;
@@ -3250,15 +3489,17 @@ static void *aaw_thread(void *arg)
 	if (bind(srv_fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
 		cpaac_log_ext("aaw: bind(%s) failed: errno=%d", AAW_SOCK_PATH, errno);
 		close(srv_fd);
+		aaw_abort_thread("bind_failed\n");
 		return NULL;
 	}
-	(void)chmod(AAW_SOCK_PATH, 0666);
+	(void)chmod(AAW_SOCK_PATH, 0660);
 	(void)setxattr(AAW_SOCK_PATH, "security.SMACK64", "*", 1, 0);
 	(void)fsetxattr(srv_fd, "security.SMACK64IPIN", "*", 1, 0);
 	(void)fsetxattr(srv_fd, "security.SMACK64IPOUT", "@", 1, 0);
 	if (listen(srv_fd, 4) != 0) {
 		cpaac_log_ext("aaw: listen(%s) failed: errno=%d", AAW_SOCK_PATH, errno);
 		close(srv_fd);
+		aaw_abort_thread("listen_failed\n");
 		return NULL;
 	}
 
@@ -3270,7 +3511,7 @@ static void *aaw_thread(void *arg)
 		csa.sun_family = AF_UNIX;
 		snprintf(csa.sun_path, sizeof(csa.sun_path), "%s", AAW_CTRL_SOCK);
 		if (bind(ctrl_fd, (struct sockaddr *)&csa, sizeof(csa)) == 0 && listen(ctrl_fd, 4) == 0) {
-			(void)chmod(AAW_CTRL_SOCK, 0666);
+			(void)chmod(AAW_CTRL_SOCK, 0660);
 			(void)setxattr(AAW_CTRL_SOCK, "security.SMACK64", "*", 1, 0);
 			(void)fsetxattr(ctrl_fd, "security.SMACK64IPIN", "*", 1, 0);
 			(void)fsetxattr(ctrl_fd, "security.SMACK64IPOUT", "@", 1, 0);
@@ -3281,12 +3522,14 @@ static void *aaw_thread(void *arg)
 		}
 	}
 
+	unlink(AAW_FAILED_FILE);
 	char ready_buf[64];
 	snprintf(ready_buf, sizeof(ready_buf), "pid=%d\n", (int)getpid());
 	write_status_file(AAW_READY_FILE, ready_buf);
 
 	int rfcomm_fd = -1;
 	int pty_m = -1;
+	int pty_hup = 0;
 	int rx_seq_fd = -1;
 	uint64_t rx_seq = 0;
 	double last_rx_seq_ms = 0.0;
@@ -3319,13 +3562,17 @@ static void *aaw_thread(void *arg)
 		if (rfcomm_fd >= 0) {
 			idx_rf = nfds++;
 			pfds[idx_rf].fd = rfcomm_fd;
-			pfds[idx_rf].events = POLLIN | (pty_to_bt.off < pty_to_bt.len ? POLLOUT : 0);
+			pfds[idx_rf].events = (bt_to_pty.off == bt_to_pty.len ? POLLIN : 0) |
+					      (pty_to_bt.off < pty_to_bt.len ? POLLOUT : 0);
 			pfds[idx_rf].revents = 0;
 		}
-		if (pty_m >= 0) {
+		if (pty_m >= 0 && !pty_hup) {
 			idx_pty = nfds++;
 			pfds[idx_pty].fd = pty_m;
-			pfds[idx_pty].events = POLLIN | (bt_to_pty.off < bt_to_pty.len ? POLLOUT : 0);
+			short pe = 0;
+			if (rfcomm_fd < 0 || pty_to_bt.off == pty_to_bt.len) pe |= POLLIN;
+			if (bt_to_pty.off < bt_to_pty.len) pe |= POLLOUT;
+			pfds[idx_pty].events = pe;
 			pfds[idx_pty].revents = 0;
 		}
 
@@ -3342,20 +3589,24 @@ static void *aaw_thread(void *arg)
 					ssize_t n = read(cfd, cmd, sizeof(cmd) - 1);
 					if (n > 0) cmd[n] = '\0';
 				}
-				if (strstr(cmd, "PROBE") != NULL) {
+				if (strncmp(cmd, "PROBE", 5) == 0 &&
+				    (cmd[5] == '\0' || cmd[5] == '\n' || cmd[5] == '\r')) {
 					if (probe_aa_tcp_alive(&syms, aa_main)) {
-						(void)!write(cfd, "ALIVE\n", 6);
+						(void)send(cfd, "ALIVE\n", 6, MSG_NOSIGNAL);
 					} else {
 						(void)force_teardown_aa(&syms, aa_main, &rfcomm_fd, &pty_m, pty_path, sizeof(pty_path),
 									&was_established, &handover_deadline_ms, &pty_to_bt, &bt_to_pty);
-						(void)!write(cfd, "DEAD\n", 5);
+						pty_hup = 0;
+						(void)send(cfd, "DEAD\n", 5, MSG_NOSIGNAL);
 					}
+				} else if (strncmp(cmd, "DISCONNECT", 10) == 0 &&
+					   (cmd[10] == '\0' || cmd[10] == '\n' || cmd[10] == '\r')) {
+					(void)force_teardown_aa(&syms, aa_main, &rfcomm_fd, &pty_m, pty_path, sizeof(pty_path),
+								&was_established, &handover_deadline_ms, &pty_to_bt, &bt_to_pty);
+					pty_hup = 0;
+					(void)send(cfd, "OK\n", 3, MSG_NOSIGNAL);
 				} else {
-					if (strstr(cmd, "DISCONNECT") != NULL || cmd[0] == '\0') {
-						(void)force_teardown_aa(&syms, aa_main, &rfcomm_fd, &pty_m, pty_path, sizeof(pty_path),
-									&was_established, &handover_deadline_ms, &pty_to_bt, &bt_to_pty);
-					}
-					(void)!write(cfd, "OK\n", 3);
+					(void)send(cfd, "ERR\n", 4, MSG_NOSIGNAL);
 				}
 				close(cfd);
 			}
@@ -3385,6 +3636,7 @@ static void *aaw_thread(void *arg)
 
 					rfcomm_fd = cfd;
 					pty_m = new_pty;
+					pty_hup = 0;
 					snprintf(pty_path, sizeof(pty_path), "%s", new_path);
 					was_established = 0;
 					fg_retry_done = 0;
@@ -3534,33 +3786,42 @@ static void *aaw_thread(void *arg)
 
 		/* 4. Read from PTY -> RFCOMM (or drain if RFCOMM is closed) */
 		if (pr > 0 && idx_pty >= 0 && pty_m >= 0 && (pfds[idx_pty].revents & (POLLIN | POLLHUP | POLLERR))) {
-			if (rfcomm_fd < 0) {
-				unsigned char drain[512];
-				ssize_t r = read(pty_m, drain, sizeof(drain));
-				(void)r;
-			} else if (pty_to_bt.off == pty_to_bt.len) {
-				ssize_t r = read(pty_m, pty_to_bt.data, sizeof(pty_to_bt.data));
-				if (r > 0) {
-					pty_to_bt.off = 0;
-					pty_to_bt.len = (size_t)r;
-					log_wpp_frame("pty->bt", pty_to_bt.data, pty_to_bt.len);
-					if (flush_buf(rfcomm_fd, &pty_to_bt) < 0) {
-						close(rfcomm_fd);
-						rfcomm_fd = -1;
-						pty_to_bt.off = pty_to_bt.len = 0;
-						if (!was_established) {
-							handover_deadline_ms = aaw_mono_ms() + 45000.0;
-							cpaac_log_ext("aaw: RFCOMM write closed - keeping PTY open for TCP :5288 handover (45 s)");
+			if (pfds[idx_pty].revents & POLLIN) {
+				if (rfcomm_fd < 0) {
+					unsigned char drain[512];
+					ssize_t r = read(pty_m, drain, sizeof(drain));
+					if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+						pty_hup = 1;
+					}
+				} else if (pty_to_bt.off == pty_to_bt.len) {
+					ssize_t r = read(pty_m, pty_to_bt.data, sizeof(pty_to_bt.data));
+					if (r > 0) {
+						pty_to_bt.off = 0;
+						pty_to_bt.len = (size_t)r;
+						log_wpp_frame("pty->bt", pty_to_bt.data, pty_to_bt.len);
+						if (flush_buf(rfcomm_fd, &pty_to_bt) < 0) {
+							close(rfcomm_fd);
+							rfcomm_fd = -1;
+							pty_to_bt.off = pty_to_bt.len = 0;
+							if (!was_established) {
+								handover_deadline_ms = aaw_mono_ms() + 45000.0;
+								cpaac_log_ext("aaw: RFCOMM write closed - keeping PTY open for TCP :5288 handover (45 s)");
+							}
 						}
+					} else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+						pty_hup = 1;
 					}
 				}
+			} else if (pfds[idx_pty].revents & (POLLHUP | POLLERR)) {
+				pty_hup = 1;
 			}
 		}
 
 		/* 5. Periodic session state check */
 		aaw_np_poll_refresh(aaw_mono_ms());
-		if (pty_m < 0 && rx_seq_fd >= 0) {
-			close_aa_rx_seq(&rx_seq_fd);
+		if (pty_m < 0) {
+			pty_hup = 0;
+			if (rx_seq_fd >= 0) close_aa_rx_seq(&rx_seq_fd);
 		}
 		if (pty_m >= 0) {
 			int est = syms.is_aap_est ? (syms.is_aap_est(aa_main) != 0) : 0;
@@ -3630,7 +3891,7 @@ int aaw_force_disconnect(void)
 		close(fd);
 		return 0;
 	}
-	(void)!write(fd, "DISCONNECT\n", 11);
+	(void)send(fd, "DISCONNECT\n", 11, MSG_NOSIGNAL);
 	struct pollfd pf = { fd, POLLIN, 0 };
 	int ok = 0;
 	if (poll(&pf, 1, 600) > 0) {
@@ -3650,8 +3911,8 @@ void aaw_init(const char *exe)
 	size_t slen = sizeof(suffix) - 1;
 	if (elen < slen || strcmp(exe + elen - slen, suffix) != 0) return;
 
-	if (access(AAW_OFF_FLAG, F_OK) == 0) {
-		cpaac_log_ext("aaw: disabled by aa.off");
+	if (access(AAW_OFF_FLAG, F_OK) == 0 || access(AAW_CPAAC_OFF_FLAG, F_OK) == 0) {
+		cpaac_log_ext("aaw: disabled by aa.off / cpaac.off");
 		return;
 	}
 
@@ -3676,6 +3937,7 @@ void aaw_init(const char *exe)
 		__atomic_store_n(&g_aaw_tid_valid, 1, __ATOMIC_RELEASE);
 	} else {
 		cpaac_log_ext("aaw: pthread_create failed: errno=%d", errno);
+		aaw_abort_thread("pthread_create_failed\n");
 	}
 	pthread_attr_destroy(&attr);
 }

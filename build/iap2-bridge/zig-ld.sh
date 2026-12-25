@@ -1,2 +1,2 @@
 #!/bin/sh
-exec zig ld.lld "$@"
+exec "${ZIG:-zig}" ld.lld "$@"

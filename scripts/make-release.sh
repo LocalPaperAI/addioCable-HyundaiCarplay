@@ -68,8 +68,8 @@ if [ "${#stale_reasons[@]}" -gt 0 ]; then
 	for r in "${stale_reasons[@]}"; do echo "  - $r" >&2; done
 	cat >&2 <<'EOF'
 Rebuild the bundle before running make-release.sh:
-  ./scripts/build-socketonly-shim.sh
-  CPINC=/tmp/cpaac-sock/cpaac.inc ./build/iap2-bridge/make_bundle.sh
+  OUT=build/iap2-bridge/out/cpaac-sock ./scripts/build-socketonly-shim.sh
+  CPINC=build/iap2-bridge/out/cpaac-sock/cpaac.inc ./build/iap2-bridge/make_bundle.sh
 EOF
 	exit 1
 fi
@@ -100,6 +100,10 @@ install -m 755 "$D/uninstall.sh" "$OUT/uninstall.sh"
 for f in docs/INSTALL.md docs/SUPPORTED.md docs/USB-WIFI.md AGENTS.md README.md LICENSE NOTICE.md; do
 	if [ -s "$D/$f" ]; then install -m 644 "$D/$f" "$OUT/$f"; else echo "warn: missing $D/$f"; fi
 done
+OPUS_COPYING="$D/third_party/ioniq5-mods/iap2-bridge/third_party/opus-1.6.1/COPYING"
+if [ -s "$OPUS_COPYING" ]; then
+	install -m 644 "$OPUS_COPYING" "$OUT/LICENSE.opus"
+fi
 
 sha256_run() {
 	if command -v shasum >/dev/null 2>&1; then
@@ -267,6 +271,9 @@ def build_install_zip(filename, mode_marker=None):
             p = os.path.join(repo_dir, doc)
             if os.path.isfile(p):
                 add_file(zf, doc, p)
+        opus_copying = os.path.join(repo_dir, "third_party/ioniq5-mods/iap2-bridge/third_party/opus-1.6.1/COPYING")
+        if os.path.isfile(opus_copying):
+            add_file(zf, "LICENSE.opus", opus_copying)
     print(f"usb-zip: {out_path} ({os.path.getsize(out_path)} B)")
 
 # No control payload or deployment marker in the standalone read-only probe.

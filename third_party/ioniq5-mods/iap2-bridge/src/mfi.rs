@@ -5,6 +5,7 @@
 //! The vendor stack (iAP2Service) uses the same chip for wired CarPlay, so a wired phone must not
 //! be authenticating while we do.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -19,10 +20,38 @@ const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const BUSY_RETRY: Duration = Duration::from_micros(500);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(3);
 const AUTH_POLL: Duration = Duration::from_millis(10);
+const SIG_RATE_LIMIT: usize = 32;
+const SIG_RATE_WINDOW: Duration = Duration::from_secs(60);
+
+struct SigRateLimiter {
+    times: VecDeque<Instant>,
+}
+
+impl SigRateLimiter {
+    fn new() -> Self {
+        Self { times: VecDeque::with_capacity(SIG_RATE_LIMIT) }
+    }
+
+    fn check_and_record(&mut self, now: Instant) -> Result<(), MfiError> {
+        while let Some(&front) = self.times.front() {
+            if now.saturating_duration_since(front) >= SIG_RATE_WINDOW {
+                self.times.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.times.len() >= SIG_RATE_LIMIT {
+            return Err(MfiError::Io("MFi signature rate limit exceeded".into()));
+        }
+        self.times.push_back(now);
+        Ok(())
+    }
+}
 
 pub struct FixedCp {
     file: File,
     major: Option<u8>,
+    limiter: SigRateLimiter,
 }
 
 impl FixedCp {
@@ -45,7 +74,7 @@ impl FixedCp {
                 std::io::Error::last_os_error()
             )));
         };
-        Ok((FixedCp { file, major: None }, how))
+        Ok((FixedCp { file, major: None, limiter: SigRateLimiter::new() }, how))
     }
 
     fn retry(&mut self, what: &str, mut op: impl FnMut(&mut File) -> bool) -> Result<(), MfiError> {
@@ -110,6 +139,7 @@ impl AuthCoprocessor for FixedCp {
     }
 
     fn generate_challenge_response(&mut self, challenge: &[u8]) -> Result<Vec<u8>, MfiError> {
+        self.limiter.check_and_record(Instant::now())?;
         let n = challenge.len();
         if !(CHALLENGE_MIN..=CHALLENGE_MAX).contains(&n) {
             return Err(MfiError::ChallengeSize(n));
@@ -133,5 +163,23 @@ impl AuthCoprocessor for FixedCp {
         }
         let size = self.read_len(REG_SIGNATURE_LENGTH)?;
         self.read_reg(REG_SIGNATURE_DATA, size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signature_rate_limiter_caps_32_per_minute_and_recovers() {
+        let mut lim = SigRateLimiter::new();
+        let t0 = Instant::now();
+        for i in 0..SIG_RATE_LIMIT {
+            assert!(lim.check_and_record(t0 + Duration::from_millis(i as u64 * 10)).is_ok());
+        }
+        // 33rd call within 60 s window must be rejected
+        assert!(lim.check_and_record(t0 + Duration::from_secs(10)).is_err());
+        // Once the oldest entry leaves the 60 s window, calls succeed again
+        assert!(lim.check_and_record(t0 + SIG_RATE_WINDOW + Duration::from_millis(1)).is_ok());
     }
 }

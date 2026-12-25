@@ -22,6 +22,7 @@
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -44,7 +45,11 @@
 #ifndef SHIM_TTY
 #define SHIM_TTY "/dev/ttyS1"
 #endif
+#ifndef PRECOND_FLAG
+#define PRECOND_FLAG "/run/om_precond_own"
+#endif
 #define FRESH_S 3      /* the flag counts while touched within this many seconds */
+#define FRESH_PRECOND_S 10 /* precond flag counts while touched within this many seconds */
 #define SHOW_WRITES 40 /* UART writes logged in hex after loading */
 #define LOG_MAX (256u * 1024u)
 #define MAX_BUF 4096
@@ -56,10 +61,11 @@ static write_fn real_write;
 static int active;
 static dev_t tty_rdev;
 static int logfd = -1;
-static unsigned shown, unparsed, owned_now;
-static unsigned long dropped, passed;
+static unsigned shown, unparsed, owned_now, precond_owned_now;
+static unsigned long dropped, passed, precond_dropped;
 static time_t last_summary;
 static int last_tz_min = -99999;
+static const char *precond_flag_path = PRECOND_FLAG;
 
 /* Capture the head unit's displayed local clock from HU_TIME_01 (CAN 0x012F:
  * AA 04 00 0B 01 2F 08 <b0> <HH> <MM> <SS> <b4> <YY> <DD> <b7> <xor>) so iap2bt can compute local
@@ -161,6 +167,12 @@ static void hexlog(const char *what, const uint8_t *b, size_t n) {
 }
 
 __attribute__((constructor)) static void init(void) {
+    /* Resolve libc write() eagerly in the constructor so raw_write() never triggers lazy dlsym
+     * from arbitrary signal/thread contexts (AAW-17). */
+    write_fn fn = (write_fn)dlsym(RTLD_NEXT, "write");
+    if (fn)
+        __atomic_store_n(&real_write, fn, __ATOMIC_RELEASE);
+
     char exe[256];
     ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
     if (n <= 0)
@@ -169,6 +181,11 @@ __attribute__((constructor)) static void init(void) {
     const char *base = strrchr(exe, '/');
     if (!base || strcmp(base + 1, "micommanager_userspace") != 0)
         return;
+    if (getenv("OM_HUDSHIM_TEST")) {
+        const char *pf = getenv("OM_PRECOND_FLAG");
+        if (pf && pf[0])
+            precond_flag_path = pf;
+    }
     struct stat st;
     logfd = open(SHIM_LOG, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
     if (st_path(SHIM_TTY, &st) != 0 || !S_ISCHR(st.st_mode)) {
@@ -181,15 +198,48 @@ __attribute__((constructor)) static void init(void) {
        getpid(), SHIM_TTY, major(tty_rdev), minor(tty_rdev), SHIM_FLAG);
 }
 
+static int shim_off(void) {
+    struct stat st;
+    return st_path(SHIM_OFF, &st) == 0;
+}
+
+static uint64_t mono_ms_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)(ts.tv_nsec / 1000000l);
+}
+
 /* iap2bt guides right now */
 static int owned(void) {
     struct stat st;
-    if (st_path(SHIM_OFF, &st) == 0)
+    if (shim_off())
         return 0;
     if (st_path(SHIM_FLAG, &st) != 0)
         return 0;
     time_t now = time(NULL);
     return now - st.st_mtime <= FRESH_S && st.st_mtime - now <= FRESH_S;
+}
+
+/* manual HV battery preconditioning is active (Issue #66): cached 100 ms */
+static int precond_owned(void) {
+    static uint64_t cache_ms;
+    static int cache_val;
+    uint64_t now_m = mono_ms_now();
+    uint64_t prev_m = __atomic_load_n(&cache_ms, __ATOMIC_ACQUIRE);
+    if (prev_m != 0 && now_m >= prev_m && (now_m - prev_m) < 100ull)
+        return __atomic_load_n(&cache_val, __ATOMIC_ACQUIRE);
+    int res = 0;
+    if (!shim_off()) {
+        struct stat st;
+        if (st_path(precond_flag_path, &st) == 0) {
+            time_t now = time(NULL);
+            if (now - st.st_mtime <= FRESH_PRECOND_S && st.st_mtime - now <= FRESH_PRECOND_S)
+                res = 1;
+        }
+    }
+    __atomic_store_n(&cache_val, res, __ATOMIC_RELEASE);
+    __atomic_store_n(&cache_ms, now_m ? now_m : 1ull, __ATOMIC_RELEASE);
+    return res;
 }
 
 static int listed(uint16_t id, const uint16_t *ids, size_t n) {
@@ -209,6 +259,15 @@ static int nav_frame(const uint8_t *f, size_t len) {
     if (f[2] == 0x03)
         return listed(id, NAV_TP, sizeof NAV_TP / sizeof *NAV_TP);
     return 0;
+}
+
+/* AppNavi's EV battery preconditioning CAN TX frames (0x04ED / 0x00C7) that cancel manual
+ * preconditioning when built-in nav is not guiding to a charger (Issue #66). */
+static int precond_frame(const uint8_t *f, size_t len) {
+    if (len < 7 || f[1] != 0x04 || f[2] != 0x00)
+        return 0;
+    uint16_t id = (uint16_t)(f[4] << 8 | f[5]);
+    return id == 0x04ED || id == 0x00C7;
 }
 
 /* whole frames AA <cat> <op> <n> <n bytes> <xor of all before>: their count, 0 if b is not that */
@@ -238,32 +297,44 @@ static ssize_t write_all(int fd, const uint8_t *b, size_t n) {
         if (w < 0 && errno == EINTR)
             continue;
         if (w <= 0)
-            return -1;
+            return done > 0 ? (ssize_t)done : -1;
         done += (size_t)w;
     }
-    return 0;
+    return (ssize_t)done;
 }
 
-/* the filter itself, also used by the desk test: returns the bytes to write in out (*out_n) */
-EXPORT int hudshim_filter(const uint8_t *b, size_t n, int own, uint8_t *out, size_t *out_n) {
+static int hudshim_filter_ex(const uint8_t *b, size_t n, int own_nav, int own_precond,
+                             uint8_t *out, size_t *out_n, int *nav_left_out, int *precond_left_out) {
     size_t ends[MAX_BUF / 5];
     size_t k = n <= MAX_BUF ? frames(b, n, ends, sizeof ends / sizeof *ends) : 0;
     if (!k)
         return -1;
     size_t start = 0, o = 0;
-    int left_out = 0;
+    int nav_left = 0, precond_left = 0;
     for (size_t i = 0; i < k; i++) {
         size_t len = ends[i] - start;
-        if (own && nav_frame(b + start, len)) {
-            left_out++;
+        const uint8_t *f = b + start;
+        if (own_nav && nav_frame(f, len)) {
+            nav_left++;
+        } else if (own_precond && precond_frame(f, len)) {
+            precond_left++;
         } else {
-            memcpy(out + o, b + start, len);
+            memcpy(out + o, f, len);
             o += len;
         }
         start = ends[i];
     }
     *out_n = o;
-    return left_out;
+    if (nav_left_out)
+        *nav_left_out = nav_left;
+    if (precond_left_out)
+        *precond_left_out = precond_left;
+    return nav_left + precond_left;
+}
+
+/* the filter itself, also used by the desk test: returns the bytes to write in out (*out_n) */
+EXPORT int hudshim_filter(const uint8_t *b, size_t n, int own, uint8_t *out, size_t *out_n) {
+    return hudshim_filter_ex(b, n, own, 0, out, out_n, NULL, NULL);
 }
 
 EXPORT ssize_t write(int fd, const void *buf, size_t n) {
@@ -276,49 +347,90 @@ EXPORT ssize_t write(int fd, const void *buf, size_t n) {
     if (__atomic_load_n(&shown, __ATOMIC_RELAXED) < SHOW_WRITES &&
         __atomic_fetch_add(&shown, 1u, __ATOMIC_RELAXED) < SHOW_WRITES)
         hexlog("uart write", b, n);
-    uint8_t out[MAX_BUF];
-    size_t out_n = 0;
-    int left_out = hudshim_filter(b, n, 0, out, &out_n);
-    if (left_out < 0) {
+    size_t ends[MAX_BUF / 5];
+    size_t k = n <= MAX_BUF ? frames(b, n, ends, sizeof ends / sizeof *ends) : 0;
+    if (!k) {
         if (__atomic_load_n(&unparsed, __ATOMIC_RELAXED) < 10 &&
             __atomic_fetch_add(&unparsed, 1u, __ATOMIC_RELAXED) < 10)
             hexlog("not whole micom frames, written as is:", b, n);
         return raw_write(fd, buf, n);
     }
-    /* any nav frame at all? only then look at the flag */
-    size_t ends[MAX_BUF / 5], k = frames(b, n, ends, sizeof ends / sizeof *ends), start = 0;
+    /* scan frames for car clock, nav CAN/TP IDs, and precond cancel CAN IDs */
+    size_t start = 0;
     const uint8_t *first_nav = NULL;
+    int has_precond = 0;
     for (size_t i = 0; i < k; start = ends[i++]) {
-        note_car_clock(b + start, ends[i] - start);
-        if (!first_nav && nav_frame(b + start, ends[i] - start)) {
+        size_t len = ends[i] - start;
+        note_car_clock(b + start, len);
+        if (!first_nav && nav_frame(b + start, len))
             first_nav = b + start;
+        if (!has_precond && precond_frame(b + start, len))
+            has_precond = 1;
+    }
+    if (!first_nav && !has_precond)
+        return raw_write(fd, buf, n);
+
+    int own = 0;
+    if (first_nav) {
+        own = owned();
+        unsigned prev_own = __atomic_exchange_n(&owned_now, (unsigned)own, __ATOMIC_ACQ_REL);
+        if (own != (int)prev_own) {
+            lg(own ? "CarPlay guides: the built-in nav's cluster frames are left out"
+                   : "CarPlay stopped guiding: the built-in nav's cluster frames go through again");
         }
     }
-    if (!first_nav)
+
+    int p_own = 0;
+    if (has_precond) {
+        p_own = precond_owned();
+        unsigned prev_pown = __atomic_exchange_n(&precond_owned_now, (unsigned)p_own, __ATOMIC_ACQ_REL);
+        if (p_own != (int)prev_pown) {
+            lg(p_own ? "precond active: AppNavi 0x04ED/0x00C7 frames are left out"
+                     : "precond inactive: AppNavi 0x04ED/0x00C7 frames go through again");
+        }
+    }
+
+    if (!(first_nav && own) && !(has_precond && p_own)) {
+        if (first_nav && !own)
+            __atomic_add_fetch(&passed, 1ul, __ATOMIC_RELAXED);
         return raw_write(fd, buf, n);
-    int own = owned();
-    unsigned prev_own = __atomic_exchange_n(&owned_now, (unsigned)own, __ATOMIC_ACQ_REL);
-    if (own != (int)prev_own) {
-        lg(own ? "CarPlay guides: the built-in nav's cluster frames are left out"
-               : "CarPlay stopped guiding: the built-in nav's cluster frames go through again");
     }
-    if (!own) {
-        __atomic_add_fetch(&passed, 1ul, __ATOMIC_RELAXED);
-        return raw_write(fd, buf, n);
+
+    if (has_precond && p_own) {
+        start = 0;
+        for (size_t i = 0; i < k; start = ends[i++]) {
+            size_t len = ends[i] - start;
+            if (precond_frame(b + start, len)) {
+                unsigned long pd = __atomic_fetch_add(&precond_dropped, 1ul, __ATOMIC_RELAXED);
+                if (pd < 100)
+                    hexlog("precond: dropped AppNavi cancel frame", b + start, len);
+            }
+        }
     }
-    left_out = hudshim_filter(b, n, 1, out, &out_n);
-    if (__atomic_fetch_add(&dropped, 1ul, __ATOMIC_RELAXED) < 20)
-        lg("left out %d nav frame(s) of 0x%02x%02x (%zu bytes written of %zu)",
-           left_out, first_nav[4], first_nav[5], out_n, n);
-    time_t now = time(NULL);
-    time_t prev_sum = __atomic_load_n(&last_summary, __ATOMIC_RELAXED);
-    if (now - prev_sum >= 60 &&
-        __atomic_compare_exchange_n(&last_summary, &prev_sum, now, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-        unsigned long d_total = __atomic_load_n(&dropped, __ATOMIC_RELAXED);
-        unsigned long p_total = __atomic_load_n(&passed, __ATOMIC_RELAXED);
-        lg("%lu nav write(s) left out so far, %lu passed while CarPlay was not guiding", d_total, p_total);
+
+    uint8_t out[MAX_BUF];
+    size_t out_n = 0;
+    int nav_left = 0, precond_left = 0;
+    (void)hudshim_filter_ex(b, n, own, p_own, out, &out_n, &nav_left, &precond_left);
+    if (nav_left > 0) {
+        if (__atomic_fetch_add(&dropped, 1ul, __ATOMIC_RELAXED) < 20)
+            lg("left out %d nav frame(s) of 0x%02x%02x (%zu bytes written of %zu)",
+               nav_left, first_nav[4], first_nav[5], out_n, n);
+        time_t now = time(NULL);
+        time_t prev_sum = __atomic_load_n(&last_summary, __ATOMIC_RELAXED);
+        if (now - prev_sum >= 60 &&
+            __atomic_compare_exchange_n(&last_summary, &prev_sum, now, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            unsigned long d_total = __atomic_load_n(&dropped, __ATOMIC_RELAXED);
+            unsigned long p_total = __atomic_load_n(&passed, __ATOMIC_RELAXED);
+            lg("%lu nav write(s) left out so far, %lu passed while CarPlay was not guiding", d_total, p_total);
+        }
     }
-    if (out_n && write_all(fd, out, out_n) < 0)
-        return -1;
+    if (out_n) {
+        ssize_t w = write_all(fd, out, out_n);
+        if (w < 0)
+            return -1;
+        if ((size_t)w < out_n)
+            return w;
+    }
     return (ssize_t)n;
 }

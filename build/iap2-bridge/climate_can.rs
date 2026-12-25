@@ -37,21 +37,34 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 /// E_REAT_SEAT_OPTION. Not heard yet: heating only, so that no car is offered a ventilation it does not have.
 const UNKNOWN: u8 = 7;
 static SEATS: [AtomicU8; 2] = [AtomicU8::new(UNKNOWN), AtomicU8::new(UNKNOWN)];
+#[cfg(not(test))]
 static IS_2D: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+thread_local! {
+    static IS_2D_TLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 static IS_RHD: AtomicBool = AtomicBool::new(false);
 
 pub fn set_is_2d(on: bool) {
+    #[cfg(not(test))]
     IS_2D.store(on, Ordering::Relaxed);
+    #[cfg(test)]
+    IS_2D_TLS.with(|c| c.set(on));
 }
 
 pub fn is_2d() -> bool {
-    IS_2D.load(Ordering::Relaxed)
+    #[cfg(not(test))]
+    {
+        IS_2D.load(Ordering::Relaxed)
+    }
+    #[cfg(test)]
+    {
+        IS_2D_TLS.with(|c| c.get())
+    }
 }
 
 #[cfg(test)]
 pub fn with_2d_for_test<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let prev = is_2d();
     set_is_2d(on);
     let out = f();
@@ -157,7 +170,7 @@ pub const IDS: [u32; SLOT_COUNT] = [
 ];
 
 /// Base 3Gen wire CAN IDs accepted by the kernel SocketCAN filter.
-pub const FILTER_IDS: [u32; 29] = [
+pub const FILTER_IDS: [u32; 30] = [
     0x0E03_8001,
     0x0E03_8201,
     0x0E03_8301,
@@ -174,6 +187,7 @@ pub const FILTER_IDS: [u32; 29] = [
     0x0882_2501,
     0x2FC,
     0x0BC2_FA02,
+    0x0541_5002,
     0x0C83_2001,
     0x25C,
     0x0942_5A02,
@@ -194,9 +208,10 @@ pub const FILTER_2D_IDS: [u32; 9] = [
     0x55D, 0x56A, 0x5AE, 0x131, 0x132, 0x134, 0x135, 0x15E, 0x19E,
 ];
 
-/// Quiet / event-driven slots persisted across reboots in `/rw_data/om/iap2/vs_kept`
-/// so climate, seat/wheel state, outside temp, range, and odometer are populated immediately on boot.
-const KEPT_SLOTS: [usize; 17] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 19, 20, 21, 22, 23, 24];
+/// Quiet / event-driven climate & seat/defog/wheel slots persisted across reboots in
+/// `/rw_data/om/iap2/vs_kept` (fast-changing odometer/range/outside-temp slots 8, 12, 13 are
+/// intentionally excluded to avoid eMMC flash wear).
+const KEPT_SLOTS: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 19, 20, 21, 22, 23, 24];
 
 /// the blower's last step on the panel, as the car sends it
 const BLOWER_MAX: u8 = 9;
@@ -207,6 +222,8 @@ const WH_PER_KM: f64 = 180.0;
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct Frames {
     raw: [Option<[u8; 8]>; SLOT_COUNT],
+    /// Bitmask of slots received live via `take()` (NEVER set by `load()` from disk cache).
+    live_mask: u32,
     /// the set temperatures survive "climate off", which blanks them
     driver: Option<f64>,
     passenger: Option<f64>,
@@ -220,6 +237,10 @@ pub struct Frames {
     slot9_has_temp: bool,
     /// true when slot 11 came from 11-bit 0x25C (which carries energy_wh in d[4..6])
     slot11_has_wh: bool,
+    /// Live-only 29-bit IONIQ 6 HV battery min/max temperature (0x0541_5002 & 0x0BC2_FA02).
+    /// Cleared by `forget_live()` on bus quiet and never persisted in `KEPT_SLOTS`.
+    batt_min_c: Option<i8>,
+    batt_max_c: Option<i8>,
 }
 
 fn temperature(raw: u8) -> Option<f64> {
@@ -308,12 +329,47 @@ fn min_len(slot: usize, id: u32) -> usize {
 }
 
 impl Frames {
-    /// true when the frame is one of ours and changed a decoded field
+    /// Clear live-only battery temperature telemetry (e.g. when CAN bus goes quiet).
+    pub fn forget_live(&mut self) -> bool {
+        let had = self.batt_min_c.is_some() || self.batt_max_c.is_some();
+        self.batt_min_c = None;
+        self.batt_max_c = None;
+        had
+    }
+
+    fn take_batt_min(&mut self, raw: u8) -> bool {
+        let t = raw as i8;
+        if !(-40..=85).contains(&t) {
+            return false;
+        }
+        if t == 0 && !self.batt_min_c.is_some_and(|prev| prev.abs() <= 2) {
+            return false;
+        }
+        if self.batt_min_c == Some(t) {
+            return false;
+        }
+        self.batt_min_c = Some(t);
+        true
+    }
+
+    /// true when the frame is one of ours and changed a decoded field (live CAN input).
     pub fn take(&mut self, raw_id: u32, data: &[u8]) -> bool {
+        self.take_inner(raw_id, data, true)
+    }
+
+    fn take_inner(&mut self, raw_id: u32, data: &[u8], live: bool) -> bool {
         if raw_id & 0x6000_0000 != 0 {
             return false;
         }
         let id = raw_id & 0x1FFF_FFFF;
+        // Live-only 29-bit IONIQ 6 HV battery temperature frame (`0x0541_5002`, every 2 s on can1;
+        // `data[6..8] == [0, 0]` on the can0 zero-omission copy).
+        if id == 0x0541_5002 {
+            if !live || data.len() < 8 || data[6..8] == [0, 0] {
+                return false;
+            }
+            return self.take_batt_min(data[0]);
+        }
         let Some((n, is_11bit)) = map_slot(id) else {
             return false;
         };
@@ -329,6 +385,22 @@ impl Frames {
         }
         let mut d = [0u8; 8];
         d[..len].copy_from_slice(&data[..len]);
+
+        // Live 29-bit IONIQ 6 HV battery min/max temperatures carried in 0x0BC2_FA02 (`d[2]` min,
+        // `d[3]` max when `d[..2] != [0, 0]`, valid only when `d[7]` SoC is 1..=200).
+        let mut batt_changed = false;
+        if live && id == 0x0BC2_FA02 && (1..=200).contains(&d[7]) {
+            if self.take_batt_min(d[2]) {
+                batt_changed = true;
+            }
+            if d[..2] != [0, 0] {
+                let tmax = d[3] as i8;
+                if (-40..=85).contains(&tmax) && self.batt_max_c != Some(tmax) {
+                    self.batt_max_c = Some(tmax);
+                    batt_changed = true;
+                }
+            }
+        }
 
         // Normalize each slot to ONLY the bits we decode so high-rate CAN counters/voltages
         // in unrelated bytes never cause spurious wakeups or log/tmpfs churn.
@@ -426,8 +498,11 @@ impl Frames {
             _ => {}
         }
 
+        if live && n < 32 {
+            self.live_mask |= 1u32 << n;
+        }
         if self.raw[n] == Some(d) {
-            return false;
+            return batt_changed;
         }
         self.raw[n] = Some(d);
         if n == 0 {
@@ -457,6 +532,10 @@ impl Frames {
         self.raw[n].map(|d| (d[byte] >> bit) & (0xFFu8 >> (8 - len)))
     }
 
+    pub fn is_slot_live(&self, n: usize) -> bool {
+        n < 32 && (self.live_mask & (1u32 << n)) != 0
+    }
+
     pub fn has_3dhigh_anchor(&self) -> bool {
         self.raw[0].is_some() || self.raw[1].is_some()
     }
@@ -465,8 +544,16 @@ impl Frames {
         self.raw[1].is_some() && self.raw[2].is_some()
     }
 
+    pub fn has_live_3dhigh_climate_frames(&self) -> bool {
+        self.is_slot_live(1) && self.is_slot_live(2)
+    }
+
     pub fn has_2d_climate_frames(&self) -> bool {
         !self.has_3dhigh_anchor() && (self.raw[19].is_some() || self.raw[20].is_some())
+    }
+
+    pub fn has_live_2d_climate_frames(&self) -> bool {
+        !self.has_3dhigh_anchor() && (self.is_slot_live(19) || self.is_slot_live(20))
     }
 
     pub fn is_2d_type_a(&self) -> bool {
@@ -475,6 +562,19 @@ impl Frames {
 
     pub fn has_climate_frames(&self) -> bool {
         self.has_3dhigh_climate_frames() || self.has_2d_climate_frames()
+    }
+
+    pub fn has_live_climate_frames(&self) -> bool {
+        self.has_live_3dhigh_climate_frames() || self.has_live_2d_climate_frames()
+    }
+
+    pub fn has_live_wheel_frame(&self) -> bool {
+        self.has_live_3dhigh_climate_frames() && self.is_slot_live(7)
+    }
+
+    pub fn has_live_rear_defog_frame(&self) -> bool {
+        (self.has_live_3dhigh_climate_frames() && self.is_slot_live(6))
+            || (self.has_live_2d_climate_frames() && self.is_slot_live(23))
     }
 
     pub fn vent_mode(&self) -> Option<u8> {
@@ -577,15 +677,21 @@ impl Frames {
     }
 
     pub fn battery_c(&self) -> Option<i32> {
-        if !self.slot9_has_temp {
-            return None;
-        }
-        let d = self.raw[9]?;
-        if d[7] == 0 || d[7] > 200 {
-            return None;
-        }
-        let c = i32::from(d[2] as i8);
-        (-40..=85).contains(&c).then_some(c)
+        self.batt_min_c.map(i32::from).or_else(|| {
+            if !self.slot9_has_temp {
+                return None;
+            }
+            let d = self.raw[9]?;
+            if d[7] == 0 || d[7] > 200 {
+                return None;
+            }
+            let c = i32::from(d[2] as i8);
+            (-40..=85).contains(&c).then_some(c)
+        })
+    }
+
+    pub fn battery_max_c(&self) -> Option<i32> {
+        self.batt_max_c.map(i32::from)
     }
 
     pub fn energy_wh(&self) -> Option<u32> {
@@ -866,9 +972,13 @@ impl Frames {
                 2 => Some((false, true, true)),
                 3 => Some((false, false, true)),
                 4 => Some((true, false, true)),
+                12 if !use_2d => Some((true, false, true)),
                 5 | 6 | 10 => Some((true, false, false)),
+                14 if !use_2d => Some((true, false, false)),
                 7 => Some((true, true, false)),
+                11 if !use_2d => Some((true, true, false)),
                 9 => Some((true, true, true)),
+                13 if !use_2d => Some((true, true, true)),
                 _ => None,
             };
             if let Some((up, mid, low)) = vents {
@@ -998,7 +1108,7 @@ impl Frames {
             {
                 continue;
             }
-            self.take(id, &d);
+            self.take_inner(id, &d, false);
         }
     }
 }
@@ -1362,8 +1472,11 @@ mod tests {
         assert_eq!(c2["driverSeatHeating"], json!(2));
         assert_eq!(c2["passengerSeatHeating"], json!(-1));
 
-        // dump_kept round-trip preserves 2D climate & blanked-off setpoints
-        assert_eq!(frames(&f.dump_kept()), f);
+        // dump_kept round-trip preserves 2D climate & blanked-off setpoints, without setting live_mask
+        let kept_reloaded = frames(&f.dump_kept());
+        assert_eq!(kept_reloaded.dump(), f.dump());
+        assert!(!kept_reloaded.has_live_climate_frames());
+        assert!(f.has_live_climate_frames());
         assert!(f.take(0x131, &[0, 0, 0, 0, 0, 0, 0, 0]));
         assert!(f.take(0x132, &[0x16, 0x00, 0x00, 0x20, 0, 0, 0, 0x00])); // OpSts=2 (off), blower=0
         let reloaded = frames(&f.dump_kept());
@@ -1381,5 +1494,54 @@ mod tests {
         assert_eq!(mixed.climate()["driverTargetC"], json!(24.0));
         assert_eq!(mixed.climate()["zonesSynced"], json!(true));
         });
+    }
+
+    #[test]
+    fn issue65_29bit_ioniq6_battery_temp_and_issue62_modedef_feedback_and_veh23_kept() {
+        let mut f = Frames::default();
+        // 0x0541_5002 can0 copy (d6..8 == [0, 0]) must be ignored
+        assert!(!f.take(0x0541_5002, &[14, 0, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(f.battery_c(), None);
+        // 0x0541_5002 can1 copy with 0 C ignored when no prior near-0 temp
+        assert!(!f.take(0x0541_5002, &[0, 0, 0, 0, 0, 0, 0x12, 0x34]));
+        assert_eq!(f.battery_c(), None);
+        // 0x0541_5002 can1 copy with 14 C accepted
+        assert!(f.take(0x0541_5002, &[14, 0, 0, 0, 0, 0, 0x12, 0x34]));
+        assert_eq!(f.battery_c(), Some(14));
+        // 0x0BC2_FA02 with valid SoC (120 = 60%) updates min=12 C, max=16 C (when d0..2 != [0,0])
+        assert!(f.take(0x0BC2_FA02, &[0xAA, 0xBB, 12, 16, 0, 0, 0, 120]));
+        assert_eq!(f.battery_c(), Some(12));
+        assert_eq!(f.battery_max_c(), Some(16));
+        // can0 copy of 0x0BC2_FA02 (d0..2 == [0,0]) does not overwrite max with 0
+        assert!(!f.take(0x0BC2_FA02, &[0x00, 0x00, 12, 0, 0, 0, 0, 120]));
+        assert_eq!(f.battery_max_c(), Some(16));
+        // forget_live clears live-only 29-bit temps
+        assert!(f.forget_live());
+        assert_eq!(f.battery_c(), None);
+        assert_eq!(f.battery_max_c(), None);
+        // Near-zero transition: 1 C -> 0 C accepted
+        assert!(f.take(0x0541_5002, &[1, 0, 0, 0, 0, 0, 0x11, 0x22]));
+        assert!(f.take(0x0541_5002, &[0, 0, 0, 0, 0, 0, 0x11, 0x22]));
+        assert_eq!(f.battery_c(), Some(0));
+
+        // Issue #62: 3DHigh modeDefType > 0 feedback values 11/12/13/14
+        for (mode, want) in [
+            (11u8, (true, true, false)),
+            (12u8, (true, false, true)),
+            (13u8, (true, true, true)),
+            (14u8, (true, false, false)),
+        ] {
+            let fm = frames(&format!("E038201#000000{mode:02X}00020900 E038301#0000001001000000"));
+            let c = fm.climate();
+            assert_eq!(
+                (c["ventUpper"].as_bool(), c["ventMiddle"].as_bool(), c["ventLower"].as_bool()),
+                (Some(want.0), Some(want.1), Some(want.2)),
+                "mode={mode}"
+            );
+        }
+
+        // VEH-23: KEPT_SLOTS excludes fast-changing odometer (13), range (12), outside temp (8)
+        let f_fast = frames("226#0000002E0010 2B7#E800 227#001C9D08");
+        assert!(f_fast.dump_kept().is_empty(), "fast-changing slots must not persist in vs_kept");
     }
 }

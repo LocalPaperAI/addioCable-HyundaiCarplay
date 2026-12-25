@@ -126,12 +126,46 @@ typedef int32_t (*InProc)(void *conv, uint32_t *io_packets, ABL *io_data, APD **
 /* ---- logging & cached hot-path config ---- */
 static pthread_mutex_t g_log_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_log_capped;
+static int g_log_rotated;
 
 static double mono_ms(void)
 {
 	struct timespec t;
 	clock_gettime(CLOCK_MONOTONIC, &t);
 	return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+
+static int open_log_locked(void)
+{
+	int fd = open(LOG_FILE, O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0) return -1;
+	off_t sz = lseek(fd, 0, SEEK_END);
+	if (sz >= (off_t)LOG_MAX_BYTES) {
+		if (!g_log_rotated) {
+			close(fd);
+			if (rename(LOG_FILE, PREV_LOG_FILE) == 0) {
+				g_log_rotated = 1;
+				g_log_capped = 0;
+				fd = open(LOG_FILE, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0644);
+				if (fd >= 0) {
+					static const char rot_msg[] = "[cpaac] rotated log at 4 MB cap -> cpaac-prev.log\n";
+					(void)!write(fd, rot_msg, sizeof rot_msg - 1);
+				}
+				return fd;
+			}
+			fd = open(LOG_FILE, O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW);
+			if (fd < 0) return -1;
+		}
+		if (!g_log_capped) {
+			static const char cap_msg[] = "[cpaac] log size cap reached (4 MB, post-rotation) - further logging paused\n";
+			(void)!write(fd, cap_msg, sizeof cap_msg - 1);
+			g_log_capped = 1;
+		}
+		close(fd);
+		return -1;
+	}
+	g_log_capped = 0;
+	return fd;
 }
 
 static void Lv(const char *f, va_list ap)
@@ -144,19 +178,9 @@ static void Lv(const char *f, va_list ap)
 	if (n > (int)sizeof b - 2) n = sizeof b - 2;
 	b[n++] = '\n';
 	pthread_mutex_lock(&g_log_mu);
-	int fd = open(LOG_FILE, O_WRONLY | O_APPEND | O_CLOEXEC);
+	int fd = open_log_locked();
 	if (fd >= 0) {
-		off_t sz = lseek(fd, 0, SEEK_END);
-		if (sz >= (off_t)LOG_MAX_BYTES) {
-			if (!g_log_capped) {
-				static const char cap_msg[] = "[cpaac] log size cap reached (4 MB) - further logging paused\n";
-				(void)!write(fd, cap_msg, sizeof cap_msg - 1);
-				g_log_capped = 1;
-			}
-		} else {
-			g_log_capped = 0;
-			(void)!write(fd, b, (size_t)n);
-		}
+		(void)!write(fd, b, (size_t)n);
 		close(fd);
 	}
 	pthread_mutex_unlock(&g_log_mu);
@@ -211,7 +235,16 @@ static int conf_get(const char *path, const char *key, long *out)
 		e = k + strlen(k);
 		while (e > k && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) *--e = 0;
 		if (strcmp(k, key)) continue;
-		*out = strtol(eq + 1, NULL, 0);
+		char *v = eq + 1;
+		while (*v == ' ' || *v == '\t') v++;
+		if (*v == '\0' || *v == '\r' || *v == '\n') continue;
+		char *endp = NULL;
+		errno = 0;
+		long val = strtol(v, &endp, 0);
+		if (endp == v || errno == ERANGE) continue;
+		while (*endp == ' ' || *endp == '\t' || *endp == '\r' || *endp == '\n') endp++;
+		if (*endp != '\0') continue;
+		*out = val;
 		found = 1;
 		break;
 	}
@@ -219,39 +252,58 @@ static int conf_get(const char *path, const char *key, long *out)
 	return found;
 }
 
-/* Cached view of hot-path flags/configs (refreshed at most once per second) so audio callbacks
- * never do per-frame fopen/access syscalls. */
+/* Cached view of hot-path flags/configs (refreshed at 1 Hz in cp_ctrl_thread with lazy 1 s
+ * monotonic fallback so unit tests without cp_ctrl_thread also see fresh flags). */
 typedef struct {
 	pthread_mutex_t mu;
 	double last_ms;
 	int init;
 	int off;
+	int diag;
+	int noupmix;
 	long frames;
 	long smooth_ms;
 	long delay_ema_ms;
 } HotCfg;
 
-static HotCfg g_cfg = {PTHREAD_MUTEX_INITIALIZER, 0, 0, 0, FRAMES_DEFAULT, 0, DELAY_DEFAULT_MS};
+static HotCfg g_cfg = {PTHREAD_MUTEX_INITIALIZER, 0, 0, 0, 0, 0, FRAMES_DEFAULT, 0, DELAY_DEFAULT_MS};
 
-static void hot_cfg_get(int *off, long *frames, long *smooth_ms, long *delay_ema_ms)
+static void hot_cfg_refresh_locked(double now)
+{
+	g_cfg.off = (access(OFF_FLAG, F_OK) == 0) || is_aa_only_mode();
+	g_cfg.diag = (access(DIAG_FLAG, F_OK) == 0);
+	g_cfg.noupmix = (access(NOUPMIX_FLAG, F_OK) == 0);
+	long fm = FRAMES_DEFAULT;
+	if (!conf_get(SMOOTH_CONF, "frames", &fm)) fm = FRAMES_DEFAULT;
+	g_cfg.frames = fm ? 1 : 0;
+	long sm = 0;
+	if (conf_get(SMOOTH_CONF, "max_ms", &sm) && sm < 0) sm = 0;
+	g_cfg.smooth_ms = sm;
+	long ema = DELAY_DEFAULT_MS;
+	if (conf_get(DELAY_CONF, "ema_ms", &ema) && ema < 0) ema = 0;
+	g_cfg.delay_ema_ms = ema;
+	g_cfg.last_ms = now;
+	g_cfg.init = 1;
+}
+
+static void hot_cfg_refresh(void)
+{
+	double now = mono_ms();
+	pthread_mutex_lock(&g_cfg.mu);
+	hot_cfg_refresh_locked(now);
+	pthread_mutex_unlock(&g_cfg.mu);
+}
+
+static void hot_cfg_get(int *off, int *diag, int *noupmix, long *frames, long *smooth_ms, long *delay_ema_ms)
 {
 	double now = mono_ms();
 	pthread_mutex_lock(&g_cfg.mu);
 	if (!g_cfg.init || (now - g_cfg.last_ms) >= 1000.0) {
-		g_cfg.off = (access(OFF_FLAG, F_OK) == 0) || is_aa_only_mode();
-		long fm = FRAMES_DEFAULT;
-		if (conf_get(SMOOTH_CONF, "frames", &fm) && fm == 0) fm = 0;
-		g_cfg.frames = fm;
-		long sm = 0;
-		if (conf_get(SMOOTH_CONF, "max_ms", &sm) && sm < 0) sm = 0;
-		g_cfg.smooth_ms = sm;
-		long ema = DELAY_DEFAULT_MS;
-		if (conf_get(DELAY_CONF, "ema_ms", &ema) && ema < 0) ema = 0;
-		g_cfg.delay_ema_ms = ema;
-		g_cfg.last_ms = now;
-		g_cfg.init = 1;
+		hot_cfg_refresh_locked(now);
 	}
 	if (off) *off = g_cfg.off;
+	if (diag) *diag = g_cfg.diag;
+	if (noupmix) *noupmix = g_cfg.noupmix;
 	if (frames) *frames = g_cfg.frames;
 	if (smooth_ms) *smooth_ms = g_cfg.smooth_ms;
 	if (delay_ema_ms) *delay_ema_ms = g_cfg.delay_ema_ms;
@@ -445,6 +497,8 @@ static void *corners_view_areas(uint32_t w, uint32_t h)
 	return arr;
 }
 
+static int ultra_effective(void);
+
 /* `displays` is the array AirPlayInfoArrayAddScreenDisplay has just appended a w x h entry to */
 static void corners_apply(const void *displays, uint32_t w, uint32_t h)
 {
@@ -485,7 +539,7 @@ static void corners_apply(const void *displays, uint32_t w, uint32_t h)
 	if (!k) return;
 	set((void *)entry, k, yes);
 	rel(k);
-	int va = 0, has_dock = dock_edge() >= 0;
+	int va = 0, has_dock = dock_edge() >= 0 || ultra_effective();
 	if (viewarea && !has_dock && mnum) {
 		int64_t zero = 0;
 		void *areas = corners_view_areas(w, h), *ka = str(NULL, "viewAreas", 0x08000100),
@@ -573,7 +627,7 @@ typedef void *(*PlistDataFn)(void *alloc, const void *plist, long format, unsign
 static void log_raw(const char *p, long n)
 {
 	pthread_mutex_lock(&g_log_mu);
-	int fd = open(LOG_FILE, O_WRONLY | O_APPEND | O_CLOEXEC);
+	int fd = open_log_locked();
 	if (fd >= 0) {
 		while (n > 0) {
 			ssize_t w = write(fd, p, (size_t)n);
@@ -737,7 +791,9 @@ static void fix_ids(void *info)
  * "pk=<hex>\npi=<id>" to PK_FILE for the bridge, then fixes the TXT values as they are set. */
 #define PK_FILE CPAAC_RUNDIR "/cpaac.pk"
 typedef int32_t (*CopyIdentFn)(char **out_id, uint8_t *out_pk);
+static pthread_mutex_t g_pk_mu = PTHREAD_MUTEX_INITIALIZER;
 static char g_pk_hex[65];
+static int g_pk_ready;
 
 EXPORT int32_t AirPlayCopyHomeKitPairingIdentity(char **out_id, uint8_t *out_pk)
 {
@@ -745,7 +801,7 @@ EXPORT int32_t AirPlayCopyHomeKitPairingIdentity(char **out_id, uint8_t *out_pk)
 	if (!real) real = (CopyIdentFn)next("AirPlayCopyHomeKitPairingIdentity");
 	if (!real) return ERR_PARAM;
 	int32_t st = real(out_id, out_pk);
-	if (st == 0 && !g_pk_hex[0]) {
+	if (st == 0 && !__atomic_load_n(&g_pk_ready, __ATOMIC_ACQUIRE)) {
 		uint8_t pk_local[32];
 		uint8_t *pk_src = out_pk;
 		char *id_local = NULL;
@@ -759,16 +815,28 @@ EXPORT int32_t AirPlayCopyHomeKitPairingIdentity(char **out_id, uint8_t *out_pk)
 			}
 		}
 		if (ok) {
-			for (int i = 0; i < 32; i++) snprintf(g_pk_hex + 2 * i, 3, "%02x", pk_src[i]);
-			char buf[256];
-			int n = snprintf(buf, sizeof buf, "pk=%s\npi=%s\n", g_pk_hex, id_src ? id_src : "");
-			int fd = open(PK_FILE ".tmp", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-			if (fd >= 0) {
-				(void)!write(fd, buf, (size_t)n);
-				close(fd);
-				rename(PK_FILE ".tmp", PK_FILE);
+			char pk_tmp[65];
+			for (int i = 0; i < 32; i++) snprintf(pk_tmp + 2 * i, 3, "%02x", pk_src[i]);
+			pk_tmp[64] = '\0';
+			int published = 0;
+			pthread_mutex_lock(&g_pk_mu);
+			if (!__atomic_load_n(&g_pk_ready, __ATOMIC_RELAXED)) {
+				memcpy(g_pk_hex, pk_tmp, sizeof g_pk_hex);
+				__atomic_store_n(&g_pk_ready, 1, __ATOMIC_RELEASE);
+				published = 1;
 			}
-			L("identity: receiver pi %s, public key %.16s... -> %s", id_src ? id_src : "?", g_pk_hex, fd >= 0 ? PK_FILE : "(not written)");
+			pthread_mutex_unlock(&g_pk_mu);
+			if (published) {
+				char buf[256];
+				int n = snprintf(buf, sizeof buf, "pk=%s\npi=%s\n", pk_tmp, id_src ? id_src : "");
+				int fd = open(PK_FILE ".tmp", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
+				if (fd >= 0) {
+					(void)!write(fd, buf, (size_t)n);
+					close(fd);
+					rename(PK_FILE ".tmp", PK_FILE);
+				}
+				L("identity: receiver pi %s, public key %.16s... -> %s", id_src ? id_src : "?", pk_tmp, fd >= 0 ? PK_FILE : "(not written)");
+			}
 		}
 		free(id_local);
 	}
@@ -797,7 +865,7 @@ EXPORT int32_t TXTRecordSetValue(void *txt, const char *key, uint8_t len, const 
 		return real(txt, key, (uint8_t)strlen(g_srcvers), g_srcvers);
 	}
 	int32_t st = real(txt, key, len, value);
-	if (st == 0 && strcmp(key, "pi") == 0 && g_pk_hex[0]) {
+	if (st == 0 && strcmp(key, "pi") == 0 && __atomic_load_n(&g_pk_ready, __ATOMIC_ACQUIRE)) {
 		int32_t s2 = real(txt, "pk", 64, g_pk_hex);
 		L("Bonjour TXT: pk %.16s... added (%d)", g_pk_hex, s2);
 	}
@@ -942,10 +1010,15 @@ static void vs_info(void *info, int ultra, int rhd)
 	int fd = open(VS_INFO, O_RDONLY | O_CLOEXEC);
 	if (fd < 0) return;
 	off_t n = lseek(fd, 0, SEEK_END);
-	unsigned char *buf = (n > 8 && n <= VS_INFO_MAX) ? malloc((size_t)n) : NULL;
+	if (n <= 8 || n > VS_INFO_MAX) {
+		close(fd);
+		if (!said++) L("vehicle state: %s invalid size (%ld bytes) - /info left as is", VS_INFO, (long)n);
+		return;
+	}
+	unsigned char *buf = malloc((size_t)n);
 	ssize_t got = (buf && lseek(fd, 0, SEEK_SET) == 0) ? read(fd, buf, (size_t)n) : -1;
 	close(fd);
-	void *data = (got == n && memcmp(buf, "bplist00", 8) == 0) ? mkdata(NULL, buf, (long)n) : NULL;
+	void *data = (buf && got == n && memcmp(buf, "bplist00", 8) == 0) ? mkdata(NULL, buf, (long)n) : NULL;
 	free(buf);
 	/* opts=1 (kCFPropertyListMutableContainers) so we can drop themeInfo and patch RHD layout keys */
 	void *plist = data ? parse(NULL, data, 1, NULL, NULL) : NULL;
@@ -1330,6 +1403,7 @@ EXPORT void *AirPlayCopyServerInfo(void *a, void *b, void *c, void *d, void *e, 
 	int ultra = vs && ultra_effective();
 	if (info && !disabled()) fix_ids(info);
 	int edge = info && !disabled() ? dock_edge() : -1;
+	if (edge < 0 && ultra) edge = 2; /* Side dock default so Center_Display has viewAreas when SETUP enables viewAreas (#62) */
 	if (edge >= 0) dock_info(info, edge);
 	if (ultra) ultra_info(info);
 	if (vs) vs_info(info, ultra, info_rhd), vs_panels(info, ultra);
@@ -1374,7 +1448,11 @@ static pthread_mutex_t g_sess_mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 static pthread_once_t g_tun_once = PTHREAD_ONCE_INIT;
 static int g_tun_up = -1;
 static void *g_session;
+static int g_session_wireless;
+static void *g_torn_session;
+static int g_playout_reset;
 static unsigned long g_tun_in, g_tun_out, g_tun_fail;
+static void release_pairing_session(void);
 
 static const void *cfkey(const char *s)
 {
@@ -1518,20 +1596,37 @@ static void init_sess_tt(void)
 }
 
 /* AirPlay NetTransportType (libAirPlay AirPlayReceiverSessionSendiAPMessage): WiFi=0x02, BTLE=0x20,
- * WiFiDirect=0x40 are wireless; USB=0x08, Ethernet=0x01, Direct=0x10 are wired. If unavailable
- * (e.g. NULL test session or unit-test stubs without CopyProperty), treat as wireless. */
+ * WiFiDirect=0x40 are wireless; USB=0x08, Ethernet=0x01, Direct=0x10 are wired.
+ * Fail-closed (return 0) whenever transportType cannot be verified so wired sessions are never hijacked. */
 static int session_is_wireless(void *session)
 {
-	if (!session) return 1;
+	static int logged_fail;
+	if (!session) {
+		if (!__atomic_exchange_n(&logged_fail, 1, __ATOMIC_ACQ_REL))
+			L("session_is_wireless: fail-closed (NULL session)");
+		return 0;
+	}
 	pthread_once(&g_tt_once, init_sess_tt);
-	if (!g_sess_copy_prop || !g_cf_num_val || !g_cf_rel || !g_k_tt) return 1;
+	if (!g_sess_copy_prop || !g_cf_num_val || !g_cf_rel || !g_k_tt) {
+		if (!__atomic_exchange_n(&logged_fail, 1, __ATOMIC_ACQ_REL))
+			L("session_is_wireless: fail-closed (CopyProperty/CF symbols missing)");
+		return 0;
+	}
 	int32_t err = 0;
 	const void *v = g_sess_copy_prop(session, 0, g_k_tt, NULL, &err);
-	if (!v) return 1;
+	if (!v) {
+		if (!__atomic_exchange_n(&logged_fail, 1, __ATOMIC_ACQ_REL))
+			L("session_is_wireless: fail-closed (transportType unavailable, err=%d)", (int)err);
+		return 0;
+	}
 	int32_t tt = 0;
 	int ok = (err == 0) && g_cf_num_val(v, 3 /* kCFNumberSInt32Type */, &tt) != 0;
 	g_cf_rel(v);
-	if (!ok) return 1;
+	if (!ok) {
+		if (!__atomic_exchange_n(&logged_fail, 1, __ATOMIC_ACQ_REL))
+			L("session_is_wireless: fail-closed (transportType non-integer, err=%d)", (int)err);
+		return 0;
+	}
 	return tt == 0x02 || tt == 0x20 || tt == 0x40;
 }
 
@@ -1540,17 +1635,22 @@ static void cpaac_reset_screen_take_state(void);
 /* returns 1 if the command was ours (iAPSendMessage carried to the bridge) */
 static int session_command(void *session, const void *cmd, const void *params, const char *via)
 {
+	static pthread_mutex_t seen_mu = PTHREAD_MUTEX_INITIALIZER;
 	static char seen[24][32];
 	static int nseen;
 	char nbuf[64];
 	const char *name = cfstr_read(cmd, nbuf, sizeof nbuf);
 	if (!name) return 0;
+	int log_cmd = 0;
+	pthread_mutex_lock(&seen_mu);
 	int known = 0;
 	for (int i = 0; i < nseen; i++) known |= strcmp(seen[i], name) == 0;
 	if (!known && nseen < 24) {
 		snprintf(seen[nseen++], sizeof seen[0], "%s", name);
-		L("session command \"%s\" (via %s)", name, via);
+		log_cmd = 1;
 	}
+	pthread_mutex_unlock(&seen_mu);
+	if (log_cmd) L("session command \"%s\" (via %s)", name, via);
 	if (disabled()) return 0;
 	if (strcmp(name, "startSession") == 0) {
 		if (!session_is_wireless(session)) {
@@ -1562,6 +1662,8 @@ static int session_command(void *session, const void *cmd, const void *params, c
 		corners_cfg(&cm_now, NULL, NULL);
 		pthread_mutex_lock(&g_sess_mu);
 		g_session = session;
+		g_session_wireless = 1;
+		g_torn_session = NULL;
 		if (g_setup_session != session || g_setup_start_ms <= 0.0) {
 			g_setup_session = session;
 			g_setup_start_ms = mono_ms();
@@ -1582,9 +1684,16 @@ static int session_command(void *session, const void *cmd, const void *params, c
 		L("tunnel: iAPSendMessage without a data blob - passed on");
 		return 0;
 	}
+	int torn = 0;
 	pthread_mutex_lock(&g_sess_mu);
-	if (!g_session) g_session = session;
+	if (session && session == g_torn_session) {
+		torn = 1;
+	} else if (!g_session) {
+		g_session = session;
+		g_session_wireless = 1;
+	}
 	pthread_mutex_unlock(&g_sess_mu);
+	if (torn) return 0;
 	if (tun_send(2, p, (uint32_t)n) != 0) return 0;
 	if (++g_tun_in <= 3 || g_tun_in % 500 == 0) L("tunnel: <- phone %ld bytes (%lu in)", n, g_tun_in);
 	return 1;
@@ -1620,13 +1729,19 @@ static int teardown_has_streams(const void *request)
 
 static void end_tracked_session(void *session, const char *why)
 {
-	int ended = 0, had_setup = 0;
+	int ended = 0, had_setup = 0, rel_pairing = 0;
+	int is_finalize = (why && strcmp(why, "Finalize") == 0);
 	double sstart = 0.0;
 	int was_ultra = 0, was_corners = 0, was_vs_dock = 0;
 	pthread_mutex_lock(&g_sess_mu);
 	if (session && session == g_session) {
 		g_session = NULL;
+		g_session_wireless = 0;
+		if (!is_finalize) g_torn_session = session;
 		ended = 1;
+	}
+	if (is_finalize && (!session || g_torn_session == session)) {
+		g_torn_session = NULL;
 	}
 	if (session && session == g_setup_session) {
 		g_setup_session = NULL;
@@ -1637,7 +1752,16 @@ static void end_tracked_session(void *session, const char *why)
 		was_vs_dock = g_setup_was_vs_dock;
 		had_setup = 1;
 	}
+	if ((ended || had_setup || is_finalize) && g_session == NULL) {
+		rel_pairing = 1;
+	}
 	pthread_mutex_unlock(&g_sess_mu);
+	if (ended || is_finalize) {
+		__atomic_store_n(&g_playout_reset, 1, __ATOMIC_RELEASE);
+	}
+	if (rel_pairing) {
+		release_pairing_session();
+	}
 	(void)ds_shutdown_session(session);
 	if (had_setup && sstart > 0.0) {
 		double dur = mono_ms() - sstart;
@@ -1815,7 +1939,7 @@ EXPORT int32_t _Z28CarPlayAppFrameworkRequestUIP26CarPlayAppFrameworkPrivatePKc(
 		void *sess = *(void * const *)((const unsigned char *)priv + 0x240);
 		int32_t scr_borrow_cnt = *(const int32_t *)((const unsigned char *)priv + 0x1e8);
 		int32_t cur_screen = *(const int32_t *)((const unsigned char *)priv + 0x1f0);
-		if (sess != NULL && cur_screen != 1 && scr_borrow_cnt <= 0) {
+		if (sess != NULL && session_is_wireless(sess) && cur_screen != 1 && scr_borrow_cnt <= 0) {
 			double now = mono_ms();
 			int need_untake = 0;
 			pthread_mutex_lock(&g_mode_mu);
@@ -1994,6 +2118,17 @@ typedef int32_t (*DeriveFn)(void *ps, const void *salt, size_t salt_len, const v
 static pthread_mutex_t g_pairing_mu = PTHREAD_MUTEX_INITIALIZER;
 static void *g_pairing;		/* retained pair-verify session of the connection that derived control keys */
 
+static void release_pairing_session(void)
+{
+	static void (*cf_release)(const void *);
+	if (!cf_release) cf_release = (void (*)(const void *))dlsym(RTLD_DEFAULT, "CFRelease");
+	pthread_mutex_lock(&g_pairing_mu);
+	void *old = g_pairing;
+	g_pairing = NULL;
+	pthread_mutex_unlock(&g_pairing_mu);
+	if (old && cf_release) cf_release(old);
+}
+
 EXPORT int32_t PairingSessionDeriveKey(void *ps, const void *salt, size_t salt_len, const void *info, size_t info_len,
 				       size_t key_len, void *out)
 {
@@ -2002,7 +2137,7 @@ EXPORT int32_t PairingSessionDeriveKey(void *ps, const void *salt, size_t salt_l
 	static void (*cf_release)(const void *);
 	if (!real) real = (DeriveFn)next("PairingSessionDeriveKey");
 	if (!real) return ERR_PARAM;
-	if (ps && salt && salt_len == 12 && memcmp(salt, "Control-Salt", 12) == 0) {
+	if (!disabled() && ps && salt && salt_len == 12 && memcmp(salt, "Control-Salt", 12) == 0) {
 		if (!cf_retain) cf_retain = (const void *(*)(const void *))dlsym(RTLD_DEFAULT, "CFRetain");
 		if (!cf_release) cf_release = (void (*)(const void *))dlsym(RTLD_DEFAULT, "CFRelease");
 		pthread_mutex_lock(&g_pairing_mu);
@@ -2059,7 +2194,7 @@ static uint32_t vs_tag(void) { return ((uint32_t)getpid() << 12) + __atomic_load
 
 static int ds_shutdown_session(void *session)
 {
-	int any_owned = 0, alt_owned = 0;
+	int any_owned = 0, alt_owned = 0, ds_cfd = -1;
 	pthread_mutex_lock(&g_ds_owner_mu);
 	for (int k = 0; k < DS_KINDS; k++) {
 		if (!session || g_ds_owner[k] == session) {
@@ -2073,18 +2208,22 @@ static int ds_shutdown_session(void *session)
 		__atomic_add_fetch(&g_alt_gen, 1u, __ATOMIC_ACQ_REL);
 		alt_owned = 1;
 	}
+	if (!session || any_owned) {
+		ds_cfd = g_ds_cfd;
+		if (ds_cfd >= 0) {
+			(void)shutdown(ds_cfd, SHUT_RDWR);
+			g_ds_cfd = -1;
+		}
+	}
+	if (!session || alt_owned) {
+		if (g_alt_cfd >= 0) {
+			(void)shutdown(g_alt_cfd, SHUT_RDWR);
+			g_alt_cfd = -1;
+		}
+	}
 	pthread_mutex_unlock(&g_ds_owner_mu);
 	if (any_owned) {
 		__atomic_add_fetch(&g_vs_session, 1u, __ATOMIC_ACQ_REL);
-	}
-	int ds_cfd = -1;
-	if (!session || any_owned) {
-		ds_cfd = __atomic_exchange_n(&g_ds_cfd, -1, __ATOMIC_ACQ_REL);
-		if (ds_cfd >= 0) (void)shutdown(ds_cfd, SHUT_RDWR);
-	}
-	if (!session || alt_owned) {
-		int acfd = __atomic_exchange_n(&g_alt_cfd, -1, __ATOMIC_ACQ_REL);
-		if (acfd >= 0) (void)shutdown(acfd, SHUT_RDWR);
 	}
 	for (int lane = 0; lane < 3; lane++) {
 		struct vs_tx *vt = &g_vs_tx[lane];
@@ -2251,9 +2390,12 @@ static void vs_package(int lane, const unsigned char *h, uint32_t size)
 		L("vehicle state %d: <- #%lu kind '%s' type '%s' token %016llx, %u B: %s%s", lane, n, kind, type,
 		  (unsigned long long)token, body, hex, show < body ? "..." : "");
 	}
+	int diag = 0;
+	hot_cfg_get(NULL, &diag, NULL, NULL, NULL, NULL);
+	if (!diag) return;
 	char path[64];
 	snprintf(path, sizeof path, VS_DUMP, lane);
-	int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+	int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0644);
 	if (fd < 0) return;
 	off_t at = lseek(fd, 0, SEEK_END);
 	if (at >= 0 && (uint64_t)at + size <= VS_DUMP_MAX) (void)!write(fd, h, size);
@@ -2313,7 +2455,15 @@ static void *ds_thread(void *arg)
 		}
 		if (d->gen != g_ds_gen[d->kind]) { close(cfd); break; }
 		if (d->kind == DS_IAP) {
-			__atomic_store_n(&g_ds_cfd, cfd, __ATOMIC_RELEASE);
+			pthread_mutex_lock(&g_ds_owner_mu);
+			if (d->gen != __atomic_load_n(&g_ds_gen[d->kind], __ATOMIC_ACQUIRE)) {
+				pthread_mutex_unlock(&g_ds_owner_mu);
+				close(cfd);
+				break;
+			}
+			if (g_ds_cfd >= 0 && g_ds_cfd != cfd) (void)shutdown(g_ds_cfd, SHUT_RDWR);
+			g_ds_cfd = cfd;
+			pthread_mutex_unlock(&g_ds_owner_mu);
 		} else {
 			struct vs_tx *t = &g_vs_tx[d->kind - DS_VS0];
 			struct timeval tv = {2, 0};
@@ -2329,20 +2479,15 @@ static void *ds_thread(void *arg)
 		size_t have = 0, phave = 0;
 		uint64_t ctr = 0;
 		for (;;) {
-			ssize_t r;
-			if (d->kind == DS_IAP) {
-				r = read(cfd, sealed + have, 0x4000 + 18 + 65536 - have);
-			} else {
-				/* nothing shuts a vehicle-state lane at teardown: wake up to see the generation change */
-				struct pollfd cp = {cfd, POLLIN, 0};
-				int q = poll(&cp, 1, 1000);
-				if (q < 0 && errno == EINTR) continue;
-				if (q == 0) {
-					if (d->gen != g_ds_gen[d->kind]) break;
-					continue;
-				}
-				r = q < 0 ? -1 : read(cfd, sealed + have, 0x4000 + 18 + 65536 - have);
+			/* wake up every 1 s on all lanes (including DS_IAP) to notice generation changes */
+			struct pollfd cp = {cfd, POLLIN, 0};
+			int q = poll(&cp, 1, 1000);
+			if (q < 0 && errno == EINTR) continue;
+			if (q == 0) {
+				if (d->gen != __atomic_load_n(&g_ds_gen[d->kind], __ATOMIC_ACQUIRE)) break;
+				continue;
 			}
+			ssize_t r = q < 0 ? -1 : read(cfd, sealed + have, 0x4000 + 18 + 65536 - have);
 			if (r <= 0) break;
 			have += (size_t)r;
 			size_t off = 0;
@@ -2368,9 +2513,10 @@ static void *ds_thread(void *arg)
 			ds_packages(d->kind, plain, &phave);
 		}
 		if (d->kind == DS_IAP) {
-			int expected = cfd;
-			__atomic_compare_exchange_n(&g_ds_cfd, &expected, -1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+			pthread_mutex_lock(&g_ds_owner_mu);
+			if (g_ds_cfd == cfd) g_ds_cfd = -1;
 			close(cfd);
+			pthread_mutex_unlock(&g_ds_owner_mu);
 		} else {
 			struct vs_tx *t = &g_vs_tx[d->kind - DS_VS0];
 			pthread_mutex_lock(&t->mu);
@@ -2400,14 +2546,20 @@ static int ds_wanted(const void *request, struct ds_want *out, int max)
 	long (*count)(const void *) = (long (*)(const void *))dlsym(RTLD_DEFAULT, "CFArrayGetCount");
 	const void *(*at)(const void *, long) = (const void *(*)(const void *, long))dlsym(RTLD_DEFAULT, "CFArrayGetValueAtIndex");
 	int (*num)(const void *, long, void *) = (int (*)(const void *, long, void *))dlsym(RTLD_DEFAULT, "CFNumberGetValue");
+	unsigned long (*tid)(const void *) = (unsigned long (*)(const void *))dlsym(RTLD_DEFAULT, "CFGetTypeID");
+	unsigned long (*atid)(void) = (unsigned long (*)(void))dlsym(RTLD_DEFAULT, "CFArrayGetTypeID");
+	unsigned long (*dtid)(void) = (unsigned long (*)(void))dlsym(RTLD_DEFAULT, "CFDictionaryGetTypeID");
 	void (*rel)(const void *) = (void (*)(const void *))dlsym(RTLD_DEFAULT, "CFRelease");
-	if (!str || !get || !count || !at || !num || !rel) return 0;
+	if (!str || !get || !count || !at || !num || !tid || !atid || !dtid || !rel) return 0;
 	void *ks = str(NULL, "streams", 0x08000100), *kt = str(NULL, "type", 0x08000100),
 	     *ku = str(NULL, "clientTypeUUID", 0x08000100), *kd = str(NULL, "seed", 0x08000100);
 	int found = 0, vs = vs_effective(), ultra = ultra_effective();
 	const void *streams = ks ? get(request, ks) : NULL;
+	if (streams && tid(streams) != atid()) streams = NULL;
 	for (long i = 0; streams && kt && ku && kd && i < count(streams) && found < max; i++) {
-		const void *e = at(streams, i), *t = get(e, kt), *u = get(e, ku), *sd = get(e, kd);
+		const void *e = at(streams, i);
+		if (!e || tid(e) != dtid()) continue;
+		const void *t = get(e, kt), *u = get(e, ku), *sd = get(e, kd);
 		int64_t type = 0, v = 0;
 		if (!t || !num(t, 4 /* kCFNumberSInt64Type */, &type) || type != 130 || !u || !sd || !num(sd, 4, &v)) continue;
 		for (int k = 0; k < DS_KINDS; k++) {
@@ -2597,9 +2749,15 @@ static void *alt_screen_thread(void *arg)
 			if (errno == EINTR || errno == EAGAIN) continue;
 			break;
 		}
-		if (a->gen != g_alt_gen) { close(cfd); break; }
-		int old = __atomic_exchange_n(&g_alt_cfd, cfd, __ATOMIC_ACQ_REL);
-		if (old >= 0 && old != cfd) (void)shutdown(old, SHUT_RDWR);
+		pthread_mutex_lock(&g_ds_owner_mu);
+		if (a->gen != __atomic_load_n(&g_alt_gen, __ATOMIC_ACQUIRE)) {
+			pthread_mutex_unlock(&g_ds_owner_mu);
+			close(cfd);
+			break;
+		}
+		if (g_alt_cfd >= 0 && g_alt_cfd != cfd) (void)shutdown(g_alt_cfd, SHUT_RDWR);
+		g_alt_cfd = cfd;
+		pthread_mutex_unlock(&g_ds_owner_mu);
 		L("ultra cluster (type 111): phone connected");
 		unsigned long long bytes = 0;
 		for (;;) {
@@ -2607,16 +2765,17 @@ static void *alt_screen_thread(void *arg)
 			int q = poll(&cp, 1, 1000);
 			if (q < 0 && errno == EINTR) continue;
 			if (q == 0) {
-				if (a->gen != g_alt_gen) break;
+				if (a->gen != __atomic_load_n(&g_alt_gen, __ATOMIC_ACQUIRE)) break;
 				continue;
 			}
 			ssize_t r = q < 0 ? -1 : recv(cfd, buf, 65536, 0);
 			if (r <= 0) break;
 			bytes += (unsigned long long)r;
 		}
-		int exp = cfd;
-		__atomic_compare_exchange_n(&g_alt_cfd, &exp, -1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+		pthread_mutex_lock(&g_ds_owner_mu);
+		if (g_alt_cfd == cfd) g_alt_cfd = -1;
 		close(cfd);
+		pthread_mutex_unlock(&g_ds_owner_mu);
 		L("ultra cluster (type 111): connection closed (%llu bytes drained)", bytes);
 	}
 	close(a->lfd);
@@ -2754,7 +2913,12 @@ EXPORT int32_t AirPlayReceiverSessionSetup(void *session, const void *request, v
 			 * retire the stale g_session now so tun_down_thread never writes to the dead session. */
 			pthread_mutex_lock(&g_sess_mu);
 			if (g_session && session && g_session != session) {
+				g_torn_session = g_session;
 				g_session = NULL;
+				g_session_wireless = 0;
+			}
+			if (session && g_torn_session == session) {
+				g_torn_session = NULL;
 			}
 			pthread_mutex_unlock(&g_sess_mu);
 			if (*response) enable_features(session, request, response);
@@ -2779,10 +2943,22 @@ EXPORT int32_t AirPlayReceiverSessionSetup(void *session, const void *request, v
  * variadic, through the PLT). Our entry point is a tail-jump trampoline: it saves the argument
  * registers (and xmm0-7), asks srv_arg() whether this is that header, swaps the 4th argument (the version) if so,
  * restores everything and jumps to the real function - every other call passes untouched. */
-__attribute__((visibility("hidden"))) void *g_addf_real;
+static int32_t addf_missing_stub(void)
+{
+	return ERR_PARAM;
+}
+__attribute__((visibility("hidden"))) void *g_addf_real = (void *)addf_missing_stub;
+static void resolve_addf_real(void)
+{
+	void *p = __atomic_load_n(&g_addf_real, __ATOMIC_ACQUIRE);
+	if (p == (void *)addf_missing_stub) {
+		void *r = dlsym(RTLD_NEXT, "HTTPHeader_AddFieldF");
+		if (r) __atomic_store_n(&g_addf_real, r, __ATOMIC_RELEASE);
+	}
+}
 __attribute__((visibility("hidden"), used)) const char *srv_arg(const char *name, const char *fmt, const char *arg)
 {
-	if (!g_addf_real) g_addf_real = dlsym(RTLD_NEXT, "HTTPHeader_AddFieldF");
+	resolve_addf_real();
 	if (g_srcvers[0] && name && fmt && strcmp(name, "Server") == 0 && strcmp(fmt, "AirTunes/%s") == 0 && !disabled()) {
 		static int said;
 		if (!said++) L("RTSP Server header: AirTunes/%s -> AirTunes/%s", arg ? arg : "?", g_srcvers);
@@ -2885,6 +3061,7 @@ typedef struct {
 	size_t asc_len;
 	void *pipe, *srcpad, *sink;
 	int broken;		/* pipeline could not be built: output silence */
+	pthread_mutex_t pipe_mu;/* strict lock order: pipe_mu -> mu */
 	pthread_mutex_t mu;
 	uint8_t *pcm;		/* decoded, not yet handed out */
 	size_t pcm_len, pcm_cap;
@@ -2936,6 +3113,8 @@ static int freq_index(uint32_t rate)
 	return -1;
 }
 
+#define CONV_PCM_CAP_MAX (4u * 1024u * 1024u)
+
 static int on_sample(void *sink, void *user)
 {
 	Conv *c = user;
@@ -2944,12 +3123,16 @@ static int on_sample(void *sink, void *user)
 	void *buf = G.sample_get_buffer(s);
 	size_t n = buf ? G.buffer_get_sizes_range(buf, 0, -1, NULL, NULL) : 0;
 	pthread_mutex_lock(&c->mu);
-	if (n && c->pcm_len + n > c->pcm_cap) {
-		size_t cap = (c->pcm_len + n) * 2;
-		uint8_t *p = realloc(c->pcm, cap);
-		if (p) { c->pcm = p; c->pcm_cap = cap; }
+	if (n && n <= CONV_PCM_CAP_MAX && c->pcm_len <= CONV_PCM_CAP_MAX - n) {
+		if (c->pcm_len + n > c->pcm_cap) {
+			size_t cap = (c->pcm_len + n) * 2;
+			if (cap > CONV_PCM_CAP_MAX) cap = CONV_PCM_CAP_MAX;
+			uint8_t *p = realloc(c->pcm, cap);
+			if (p) { c->pcm = p; c->pcm_cap = cap; }
+		}
+		if (c->pcm_len + n <= c->pcm_cap)
+			c->pcm_len += G.buffer_extract(buf, 0, c->pcm + c->pcm_len, n);
 	}
-	if (n && c->pcm_len + n <= c->pcm_cap) c->pcm_len += G.buffer_extract(buf, 0, c->pcm + c->pcm_len, n);
 	pthread_mutex_unlock(&c->mu);
 	G.mini_object_unref(s);
 	return 0; /* GST_FLOW_OK */
@@ -3201,6 +3384,8 @@ static int32_t enc_fill(Conv *c, void *conv, InProc proc, void *user, uint32_t *
 		APD *pd = NULL;
 		st = proc(conv, &n, &in, &pd, user);
 		if (st != 0 || n == 0) break;
+		uint32_t max_take = c->pkt_frames - c->pending;
+		if (n > max_take) n = max_take;
 		if (c->opus && in.b[0].data) {
 			size_t len = (size_t)n * bpf;
 			if (len > in.b[0].size) len = in.b[0].size;
@@ -3271,6 +3456,7 @@ EXPORT int32_t AudioConverterNew(const ASBD *src, const ASBD *dst, void **out)
 				opus_encoder_destroy(c->opus);
 				c->opus = NULL;
 			}
+			pthread_mutex_init(&c->pipe_mu, NULL);
 			pthread_mutex_init(&c->mu, NULL);
 			if (reg(c, 1)) {
 				*out = c;
@@ -3287,8 +3473,12 @@ EXPORT int32_t AudioConverterNew(const ASBD *src, const ASBD *dst, void **out)
 			}
 			if (c->opus) opus_encoder_destroy(c->opus);
 			free(c->pcm);
+			pthread_mutex_destroy(&c->mu);
+			pthread_mutex_destroy(&c->pipe_mu);
 			free(c);
 		}
+		L("AudioConverterNew: lpcm -> Opus failed (table full or OOM) - refusing OEM stub fallback");
+		return ERR_PARAM;
 	}
 	int opus = src && src->fmt == FMT_OPUS && (src->rate == 16000 || src->rate == 24000 || src->rate == 48000);
 	if (src && dst && out && (src->fmt == FMT_AAC || opus) && dst->fmt == FMT_LPCM && dst->bits == 16 &&
@@ -3308,6 +3498,7 @@ EXPORT int32_t AudioConverterNew(const ASBD *src, const ASBD *dst, void **out)
 			c->asc[1] = (uint8_t)(((fi & 1) << 7) | (src->channels << 3));
 			c->asc_len = 2;
 			check_init(c);
+			pthread_mutex_init(&c->pipe_mu, NULL);
 			pthread_mutex_init(&c->mu, NULL);
 			if (reg(c, 1)) {
 				*out = c;
@@ -3315,9 +3506,13 @@ EXPORT int32_t AudioConverterNew(const ASBD *src, const ASBD *dst, void **out)
 				  opus ? "Opus" : "AAC-LC", src->rate, src->channels, fpp, dst->rate, dst->channels,
 				  opus ? "avdec_opus" : "avdec_aac");
 				if (opus && src->rate == 48000 && diag_enabled() && access(OPUS48_FLAG, F_OK) != 0) wav_open(c);
+				pthread_mutex_lock(&c->pipe_mu);
 				pipe_up(c); /* now, on the setup thread: the first build loads plugins (~0.1 s) */
+				pthread_mutex_unlock(&c->pipe_mu);
 				return 0;
 			}
+			pthread_mutex_destroy(&c->mu);
+			pthread_mutex_destroy(&c->pipe_mu);
 			free(c);
 		}
 	}
@@ -3349,10 +3544,13 @@ EXPORT int32_t AudioConverterDispose(void *conv)
 		if (diag_enabled()) check_done(c);
 		wav_close(c);
 	}
+	pthread_mutex_lock(&c->pipe_mu);
 	if (c->opus) opus_encoder_destroy(c->opus);
 	pipe_down(c);
 	free(c->pcm);
+	pthread_mutex_unlock(&c->pipe_mu);
 	pthread_mutex_destroy(&c->mu);
+	pthread_mutex_destroy(&c->pipe_mu);
 	free(c);
 	return 0;
 }
@@ -3365,12 +3563,14 @@ EXPORT int32_t AudioConverterReset(void *conv)
 		if (!real) real = (ConvFn)next("AudioConverterReset");
 		return real ? real(conv) : 0;
 	}
+	pthread_mutex_lock(&c->pipe_mu);
 	pipe_down(c); /* rebuilt on the next packet: drops decoder state after a flush/seek */
 	pthread_mutex_lock(&c->mu);
 	c->pcm_len = 0;
 	c->pending = 0;
 	if (c->opus) opus_encoder_ctl(c->opus, OPUS_RESET_STATE);
 	pthread_mutex_unlock(&c->mu);
+	pthread_mutex_unlock(&c->pipe_mu);
 	return 0;
 }
 
@@ -3383,9 +3583,11 @@ EXPORT int32_t AudioConverterSetProperty(void *conv, uint32_t prop, uint32_t siz
 		return real ? real(conv, prop, size, data) : 0;
 	}
 	if (prop == PROP_MAGIC_COOKIE && data && size >= 2 && size <= sizeof c->asc) {
+		pthread_mutex_lock(&c->pipe_mu);
 		memcpy(c->asc, data, size);
 		c->asc_len = size;
 		pipe_down(c);
+		pthread_mutex_unlock(&c->pipe_mu);
 		L("AudioConverterSetProperty: magic cookie %u bytes", size);
 	}
 	return 0;
@@ -3400,7 +3602,12 @@ EXPORT int32_t AudioConverterFillComplexBuffer(void *conv, InProc proc, void *us
 		if (!real) real = (FillFn)next("AudioConverterFillComplexBuffer");
 		return real ? real(conv, proc, user, io_frames, out, out_desc) : ERR_FORMAT;
 	}
-	if (c->enc) return enc_fill(c, conv, proc, user, io_frames, out, out_desc);
+	if (c->enc) {
+		pthread_mutex_lock(&c->pipe_mu);
+		int32_t rc = enc_fill(c, conv, proc, user, io_frames, out, out_desc);
+		pthread_mutex_unlock(&c->pipe_mu);
+		return rc;
+	}
 	if (!io_frames || !out || out->n < 1 || !out->b[0].data || *io_frames < c->pkt_frames) return ERR_PARAM;
 	uint32_t bpf = c->dst.bytes_per_frame;
 	uint32_t cap = *io_frames;
@@ -3416,6 +3623,9 @@ EXPORT int32_t AudioConverterFillComplexBuffer(void *conv, InProc proc, void *us
 		out->b[0].size = 0;
 		return st;
 	}
+	int diag = 0;
+	hot_cfg_get(NULL, &diag, NULL, NULL, NULL, NULL);
+	pthread_mutex_lock(&c->pipe_mu);
 	c->packets++;
 	size_t have_before;
 	pthread_mutex_lock(&c->mu);
@@ -3436,6 +3646,7 @@ EXPORT int32_t AudioConverterFillComplexBuffer(void *conv, InProc proc, void *us
 	if (c->pcm_len == have_before && c->pcm_len < (size_t)c->pkt_frames * bpf) {
 		/* nothing decoded for this packet: keep the timeline with one packet of silence */
 		frames = c->pkt_frames;
+		if (frames > cap) frames = cap;
 		memset(out->b[0].data, 0, (size_t)frames * bpf);
 		wav_write(c, out->b[0].data, frames);
 		c->silent++;
@@ -3443,18 +3654,20 @@ EXPORT int32_t AudioConverterFillComplexBuffer(void *conv, InProc proc, void *us
 		frames = (uint32_t)(c->pcm_len / bpf);
 		if (frames > cap) frames = cap;
 		memcpy(out->b[0].data, c->pcm, (size_t)frames * bpf);
-		if (diag_enabled()) check_audio(c, (const int16_t *)c->pcm, frames);
+		if (diag) check_audio(c, (const int16_t *)c->pcm, frames);
 		wav_write(c, c->pcm, frames);
 		memmove(c->pcm, c->pcm + (size_t)frames * bpf, c->pcm_len - (size_t)frames * bpf);
 		c->pcm_len -= (size_t)frames * bpf;
 	}
 	pthread_mutex_unlock(&c->mu);
 	c->frames_out += frames;
+	unsigned long pkts = c->packets, fout = c->frames_out, sil = c->silent;
+	pthread_mutex_unlock(&c->pipe_mu);
 	*io_frames = frames;
 	out->b[0].size = frames * bpf;
 	if (out_desc) { out_desc->start = 0; out_desc->var_frames = 0; out_desc->size = out->b[0].size; }
-	if (c->packets == 1 || c->packets % 2000 == 0)
-		L("stream: %lu packets, %lu frames out, %lu silent", c->packets, c->frames_out, c->silent);
+	if (pkts == 1 || pkts % 2000 == 0)
+		L("stream: %lu packets, %lu frames out, %lu silent", pkts, fout, sil);
 	return 0;
 }
 
@@ -3521,6 +3734,17 @@ static DlySlot *dly_slot_for(void *pcm, double now)
 	return &DLY.slots[idx];
 }
 
+static void dly_slot_forget(void *pcm)
+{
+	if (!pcm) return;
+	pthread_mutex_lock(&DLY.mu);
+	for (int i = 0; i < MAX_DLY_SLOTS; i++) {
+		if (DLY.slots[i].pcm == pcm)
+			memset(&DLY.slots[i], 0, sizeof DLY.slots[i]);
+	}
+	pthread_mutex_unlock(&DLY.mu);
+}
+
 static int pcm_rate_scale_for(void *pcm, unsigned int *s_rate_out, unsigned int *a_rate_out);
 
 EXPORT long snd_pcm_delay(void *pcm, long *delayp)
@@ -3533,8 +3757,8 @@ EXPORT long snd_pcm_delay(void *pcm, long *delayp)
 		long v = *delayp;
 		int off = 0;
 		long ema_ms = DELAY_DEFAULT_MS;
-		hot_cfg_get(&off, NULL, NULL, &ema_ms);
-		if (!off && ema_ms > 0) {
+		hot_cfg_get(&off, NULL, NULL, NULL, NULL, &ema_ms);
+		if (!off && ema_ms > 0 && cpaac_carplay_session_active()) {
 			double now = mono_ms(), alpha;
 			pthread_mutex_lock(&DLY.mu);
 			DlySlot *s = dly_slot_for(pcm, now);
@@ -3671,21 +3895,28 @@ EXPORT int32_t AirPlayReceiverSessionReadAudio(void *session, uint32_t type, uin
 	static int known = -1;
 	if (!real) real = (ReadFn)next("AirPlayReceiverSessionReadAudio");
 	if (!real) return ERR_PARAM;
+	if (__atomic_exchange_n(&g_playout_reset, 0, __ATOMIC_ACQ_REL)) {
+		memset(&P, 0, sizeof P);
+	}
 	uint32_t used = sample_time;
 	int off = 0;
 	long fm = FRAMES_DEFAULT, sm_ms = SMOOTH_DEFAULT_MS;
-	hot_cfg_get(&off, &fm, &sm_ms, NULL);
+	hot_cfg_get(&off, NULL, NULL, &fm, &sm_ms, NULL);
 	int fm_active = 0;
 	if (type == 102 && session && P.rate && P.bpf && !off && fm != 0) {
 		uint32_t nframes = (uint32_t)(len / P.bpf);
 		int32_t dev = (int32_t)(P.exact - sample_time);
-		if (!P.exact_valid || dev > 4800 || dev < -4800) {
+		int32_t anchor_lim = (int32_t)(P.rate / 10);
+		int32_t slew_lim = (int32_t)(P.rate / 40);
+		if (anchor_lim < 1) anchor_lim = 1;
+		if (slew_lim < 1) slew_lim = 1;
+		if (!P.exact_valid || dev > anchor_lim || dev < -anchor_lim) {
 			P.fm_resets++;
 			if (P.fm_resets <= 6) L("frames: anchor at %u (dev %+d)", sample_time, dev);
 		} else {
 			used = P.exact;
-			if (dev > 1200) { used -= 2; P.fm_slew++; }
-			else if (dev < -1200) { used += 2; P.fm_slew++; }
+			if (dev > slew_lim) { used -= 2; P.fm_slew++; }
+			else if (dev < -slew_lim) { used += 2; P.fm_slew++; }
 			P.fm_n++, P.fm_sum += (double)dev * 1000.0 / P.rate;
 		}
 		fm_active = 1;
@@ -3983,6 +4214,7 @@ static void *np_proxy_thread(void *arg)
 	int have_handle = 0, dropped_early = 0;
 	unsigned long injected = 0;
 	double next_probe_ms = p->real_fd < 0 ? mono_ms() + NP_UPSTREAM_PROBE_MS : 0.0;
+	double next_np_reopen_ms = p->np_fd < 0 ? mono_ms() + 2000.0 : 0.0;
 
 	while (rbuf && p->gen == __atomic_load_n(&g_np_gen, __ATOMIC_ACQUIRE)) {
 		struct pollfd pf[3] = {0};
@@ -4032,6 +4264,22 @@ static void *np_proxy_thread(void *arg)
 		if (pr > 0 && p->np_fd >= 0 && (pf[2].revents & (POLLIN | POLLERR | POLLNVAL))) {
 			if (np_handle_down(p, pf[2].revents, have_handle, app_handle, &dropped_early, &injected) < 0)
 				break;
+			if (p->np_fd < 0) next_np_reopen_ms = mono_ms() + 2000.0;
+		}
+
+		if (p->np_fd < 0) {
+			double now = mono_ms();
+			if (next_np_reopen_ms == 0.0) {
+				next_np_reopen_ms = now + 2000.0;
+			} else if (now >= next_np_reopen_ms) {
+				next_np_reopen_ms = now + 2000.0;
+				int nfd = open(NP_DOWN, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+				if (nfd >= 0) {
+					p->np_fd = nfd;
+					next_np_reopen_ms = 0.0;
+					L("iap2sock: reopened %s FIFO", NP_DOWN);
+				}
+			}
 		}
 
 		if (p->real_fd < 0 && p->real_connect && p->srv_len > 0 && !np_wireless_active()) {
@@ -4064,8 +4312,9 @@ static void *np_proxy_thread(void *arg)
 static void hexlog(const char *tag, const void *p, size_t n)
 {
 	static const char x[] = "0123456789abcdef";
-	char h[2 * 256 + 1];
-	size_t k = n > 256 ? 256 : n;
+	/* Keep formatted line well under Lv()'s 512-byte buffer to avoid mid-byte truncation */
+	char h[2 * 192 + 1];
+	size_t k = n > 192 ? 192 : n;
 	for (size_t i = 0; i < k; i++) {
 		unsigned char b = ((const unsigned char *)p)[i];
 		h[2 * i] = x[b >> 4], h[2 * i + 1] = x[b & 15];
@@ -4156,6 +4405,9 @@ EXPORT int connect(int fd, const struct sockaddr *addr, socklen_t len)
 						p->cli_fd = sv[1];
 						p->real_fd = real_fd;
 						p->np_fd = np_fd;
+						struct timeval snd_tv = {2, 0};
+						(void)setsockopt(p->cli_fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof snd_tv);
+						if (p->real_fd >= 0) (void)setsockopt(p->real_fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof snd_tv);
 						p->gen = __atomic_add_fetch(&g_np_gen, 1u, __ATOMIC_ACQ_REL);
 						socklen_t cp_len = len <= (socklen_t)sizeof p->srv_addr
 							? len : (socklen_t)sizeof p->srv_addr;
@@ -4212,7 +4464,10 @@ EXPORT ssize_t send(int fd, const void *buf, size_t n, int flags)
 			int expected = fd;
 			__atomic_compare_exchange_n(&g_iap2_fd, &expected, -1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
 		} else if (r > 0 && buf) {
-			if (__atomic_load_n(&g_iap2_msgs, __ATOMIC_RELAXED) < (unsigned long)CPAAC_IAP2_LOG_MAX &&
+			int off = 0, diag = 0;
+			hot_cfg_get(&off, &diag, NULL, NULL, NULL, NULL);
+			if (diag && !off &&
+			    __atomic_load_n(&g_iap2_msgs, __ATOMIC_RELAXED) < (unsigned long)CPAAC_IAP2_LOG_MAX &&
 			    __atomic_add_fetch(&g_iap2_msgs, 1ul, __ATOMIC_RELAXED) <= (unsigned long)CPAAC_IAP2_LOG_MAX)
 				hexlog("iap2sock tx", buf, (size_t)r);
 		}
@@ -4232,8 +4487,11 @@ EXPORT ssize_t recv(int fd, void *buf, size_t n, int flags)
 		if (r == 0 || (r < 0 && (errno == EBADF || errno == ENOTSOCK || errno == ECONNRESET))) {
 			int expected = fd;
 			__atomic_compare_exchange_n(&g_iap2_fd, &expected, -1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
-		} else if (r > 0) {
-			if (__atomic_load_n(&g_iap2_msgs, __ATOMIC_RELAXED) < (unsigned long)CPAAC_IAP2_LOG_MAX &&
+		} else if (r > 0 && buf) {
+			int off = 0, diag = 0;
+			hot_cfg_get(&off, &diag, NULL, NULL, NULL, NULL);
+			if (diag && !off &&
+			    __atomic_load_n(&g_iap2_msgs, __ATOMIC_RELAXED) < (unsigned long)CPAAC_IAP2_LOG_MAX &&
 			    __atomic_add_fetch(&g_iap2_msgs, 1ul, __ATOMIC_RELAXED) <= (unsigned long)CPAAC_IAP2_LOG_MAX)
 				hexlog("iap2sock rx", buf, (size_t)r);
 		}
@@ -4280,7 +4538,7 @@ static struct {
 
 static int pcm_rate_scale_for(void *pcm, unsigned int *s_rate_out, unsigned int *a_rate_out)
 {
-	if (!pcm || access(NOUPMIX_FLAG, F_OK) == 0) return 0;
+	if (!pcm) return 0;
 	int ok = 0;
 	pthread_mutex_lock(&g_pcm_ch_mu);
 	for (int i = 0; i < MAX_PCM_CH_SLOTS; i++) {
@@ -4310,6 +4568,9 @@ static PcmConvSlot *pcm_slot_get_or_alloc_locked(snd_pcm_t *pcm)
 		g_pcm_ch[free_i].pcm = pcm;
 		return &g_pcm_ch[free_i];
 	}
+	static int full_logged;
+	if (!__atomic_exchange_n(&full_logged, 1, __ATOMIC_ACQ_REL))
+		L("alsa: g_pcm_ch[%d] table full - new PCM handle untracked", MAX_PCM_CH_SLOTS);
 	return NULL;
 }
 
@@ -4352,9 +4613,11 @@ static void pcm_ch_forget(snd_pcm_t *pcm)
 	pthread_mutex_unlock(&g_pcm_ch_mu);
 }
 
+/* Upmix/resample state is latched per stream in AudioStreamPrepare (!disabled() && !noupmix);
+ * never toggle it mid-stream so a live flag change cannot cause a 2x ALSA buffer over-read. */
 static int pcm_conv_begin(snd_pcm_t *pcm, PcmConvSlot *snap)
 {
-	if (!pcm || !snap || disabled() || access(NOUPMIX_FLAG, F_OK) == 0) return 0;
+	if (!pcm || !snap) return 0;
 	int active = 0;
 	pthread_mutex_lock(&g_pcm_ch_mu);
 	for (int i = 0; i < MAX_PCM_CH_SLOTS; i++) {
@@ -4425,7 +4688,8 @@ EXPORT int snd_pcm_close(snd_pcm_t *pcm)
 	static CloseFn real;
 	if (!real) real = (CloseFn)next("snd_pcm_close");
 	pcm_ch_forget(pcm);
-	return real ? real(pcm) : 0;
+	dly_slot_forget(pcm);
+	return real ? real(pcm) : -38;
 }
 
 EXPORT void AudioStreamSetFormat(void *stream, const ASBD *fmt)
@@ -4449,6 +4713,40 @@ EXPORT void AudioStreamSetFormat(void *stream, const ASBD *fmt)
 	pthread_mutex_unlock(&g_pcm_ch_mu);
 }
 
+static pthread_once_t g_media_alsa_probe_once = PTHREAD_ONCE_INIT;
+static void **g_vtv_device_alsa;
+static int g_media_alsa_abi_ok;
+
+static void probe_media_alsa_abi_once(void)
+{
+	void **vtv = (void **)dlsym(RTLD_DEFAULT, "_ZTV10DeviceALSA");
+	const uint8_t *open_fn = (const uint8_t *)dlsym(RTLD_DEFAULT, "_ZN10DeviceALSA4openEv");
+	if (!vtv || !open_fn) {
+		L("alsa upmix: DeviceALSA symbols missing (vtv=%p open=%p) - ABI probe disabled", (void *)vtv, (const void *)open_fn);
+		return;
+	}
+	int found = 0;
+	for (size_t i = 0; i + 4 <= 384; i++) {
+		if (open_fn[i] == 0x48 && open_fn[i + 1] == 0x8d &&
+		    open_fn[i + 2] == 0x7a && open_fn[i + 3] == 0x08) {
+			found = 1;
+			break;
+		}
+	}
+	if (!found) {
+		L("alsa upmix: DeviceALSA::open() signature 48 8d 7a 08 not found - ABI probe disabled");
+		return;
+	}
+	g_vtv_device_alsa = vtv;
+	g_media_alsa_abi_ok = 1;
+}
+
+static int probe_media_alsa_abi(void)
+{
+	pthread_once(&g_media_alsa_probe_once, probe_media_alsa_abi_once);
+	return g_media_alsa_abi_ok;
+}
+
 EXPORT int32_t AudioStreamPrepare(void *stream)
 {
 	typedef int32_t (*PrepFn)(void *);
@@ -4459,15 +4757,19 @@ EXPORT int32_t AudioStreamPrepare(void *stream)
 	if (!real) return ERR_PARAM;
 	int32_t st = real(stream);
 	if (st != 0 || !stream || disabled()) return st;
+	if (!probe_media_alsa_abi()) return st;
 	if (!get_ctx) get_ctx = (GetCtxFn)dlsym(RTLD_DEFAULT, "AudioStreamGetContext");
 	void *ctx = get_ctx ? get_ctx(stream) : NULL;
-	if (!ctx) return st;
+	if (!ctx || ((uintptr_t)ctx & 7u) != 0 || (uintptr_t)ctx < 0x10000u) return st;
 	/* AudioStreamContext layout (verified in libCarPlayMediaFramework.so 260128/260820 @ 0xaeee..0xb1c4, 0xca9d):
 	 * +0x78 = DeviceALSA *inputAlsa (capture, only when +0x28 hasInput == 1)
-	 * +0x80 = DeviceALSA *outputAlsa (playback); DeviceALSA +0x08 = snd_pcm_t *mPcmHandle (validated in g_pcm_ch). */
+	 * +0x80 = DeviceALSA *outputAlsa (playback); DeviceALSA +0x08 = snd_pcm_t *mPcmHandle (validated via vtable + g_pcm_ch). */
 	void *out_alsa = *(void **)((char *)ctx + 0x80);
-	snd_pcm_t *pcm = out_alsa ? *(snd_pcm_t **)((char *)out_alsa + 0x08) : NULL;
+	if (!out_alsa || ((uintptr_t)out_alsa & 7u) != 0 || (uintptr_t)out_alsa < 0x10000u) return st;
+	if (*(void * const *)out_alsa != (void *)(g_vtv_device_alsa + 2)) return st;
+	snd_pcm_t *pcm = *(snd_pcm_t **)((char *)out_alsa + 0x08);
 	if (!pcm) return st;
+	int noupmix = (access(NOUPMIX_FLAG, F_OK) == 0);
 	uint32_t s_rate = 0, s_ch = 0, s_bits = 0;
 	unsigned int a_rate = 0, a_ch = 0;
 	int matched_alsa = 0, active = 0;
@@ -4487,7 +4789,7 @@ EXPORT int32_t AudioStreamPrepare(void *stream)
 			a_rate = g_pcm_ch[i].alsa_rate;
 			int need_ch = (s_ch == 1 && a_ch == 2);
 			int need_rate = (s_rate > 0 && a_rate > 0 && s_rate != a_rate);
-			active = (s_bits == 16 && (s_ch == 1 || s_ch == 2) &&
+			active = (!noupmix && s_bits == 16 && (s_ch == 1 || s_ch == 2) &&
 			          (a_ch == 1 || a_ch == 2) && (need_ch || need_rate)) ? 1 : 0;
 			g_pcm_ch[i].stream_ch = s_ch;
 			g_pcm_ch[i].stream_rate = s_rate;
@@ -4518,6 +4820,13 @@ static alsa_sframes_t write_all_alsa_frames(WriteiFn fn, snd_pcm_t *pcm, const i
 		wr += (alsa_uframes_t)r;
 	}
 	return (alsa_sframes_t)wr;
+}
+
+static int16_t clamp_i16(int64_t v)
+{
+	if (v > 32767) return 32767;
+	if (v < -32768) return -32768;
+	return (int16_t)v;
 }
 
 static alsa_sframes_t write_converted_pcm(WriteiFn fn, snd_pcm_t *pcm, const void *buf,
@@ -4572,9 +4881,11 @@ static alsa_sframes_t write_converted_pcm(WriteiFn fn, snd_pcm_t *pcm, const voi
 			phase_fp = 0;
 		}
 		while (phase_fp < 0x10000u) {
-			int32_t frac = (int32_t)(phase_fp & 0xFFFFu);
-			int16_t ol = (int16_t)(prev_l + (((int32_t)cur_l - (int32_t)prev_l) * frac >> 16));
-			int16_t or_s = (int16_t)(prev_r + (((int32_t)cur_r - (int32_t)prev_r) * frac >> 16));
+			uint32_t frac = phase_fp & 0xFFFFu;
+			int64_t il = ((int64_t)prev_l * (int64_t)(65536u - frac) + (int64_t)cur_l * (int64_t)frac) >> 16;
+			int64_t ir = ((int64_t)prev_r * (int64_t)(65536u - frac) + (int64_t)cur_r * (int64_t)frac) >> 16;
+			int16_t ol = clamp_i16(il);
+			int16_t or_s = clamp_i16(ir);
 			if (a_ch == 2) {
 				out_buf[2 * out_fill] = ol;
 				out_buf[2 * out_fill + 1] = or_s;
@@ -4771,7 +5082,7 @@ static void *cp_ctrl_thread(void *arg)
 		close(sfd);
 		return NULL;
 	}
-	(void)chmod(CPAAC_CTRL_SOCK, 0666);
+	(void)chmod(CPAAC_CTRL_SOCK, 0660);
 	(void)setxattr(CPAAC_CTRL_SOCK, "security.SMACK64", "*", 1, 0);
 	(void)fsetxattr(sfd, "security.SMACK64IPIN", "*", 1, 0);
 	(void)fsetxattr(sfd, "security.SMACK64IPOUT", "@", 1, 0);
@@ -4779,6 +5090,7 @@ static void *cp_ctrl_thread(void *arg)
 	for (;;) {
 		struct pollfd lpf = { sfd, POLLIN, 0 };
 		int pr = poll(&lpf, 1, 1000);
+		hot_cfg_refresh();
 		poll_vehicle_gui_theme();
 		if (pr <= 0 || !(lpf.revents & POLLIN)) continue;
 		int cfd = accept4(sfd, NULL, NULL, SOCK_CLOEXEC);
@@ -4793,10 +5105,13 @@ static void *cp_ctrl_thread(void *arg)
 			ssize_t r = read(cfd, cmd, sizeof cmd - 1);
 			if (r > 0) cmd[r] = '\0';
 		}
-		if (strstr(cmd, "DISCONNECT") != NULL || cmd[0] == '\0') {
+		if (strncmp(cmd, "DISCONNECT", 10) == 0 &&
+		    (cmd[10] == '\0' || cmd[10] == '\n' || cmd[10] == '\r')) {
 			(void)cpaac_teardown_wireless_session();
+			(void)send(cfd, "OK\n", 3, MSG_NOSIGNAL);
+		} else {
+			(void)send(cfd, "ERR\n", 4, MSG_NOSIGNAL);
 		}
-		(void)!write(cfd, "OK\n", 3);
 		close(cfd);
 	}
 	return NULL;
@@ -4805,7 +5120,7 @@ static void *cp_ctrl_thread(void *arg)
 static void snapshot_prev_log_on_restart(void)
 {
 	/* Never call fstat() on Gen5W_L glibc 2.25; use lseek(fd, 0, SEEK_END). */
-	int sfd = open(LOG_FILE, O_RDONLY | O_CLOEXEC);
+	int sfd = open(LOG_FILE, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
 	if (sfd < 0) return;
 	off_t sz = lseek(sfd, 0, SEEK_END);
 	if (sz <= 0) {
@@ -4818,7 +5133,7 @@ static void snapshot_prev_log_on_restart(void)
 		close(sfd);
 		return;
 	}
-	int dfd = open(PREV_LOG_FILE, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	int dfd = open(PREV_LOG_FILE, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
 	if (dfd >= 0) {
 		char buf[4096];
 		for (;;) {
@@ -4848,7 +5163,7 @@ __attribute__((constructor)) static void hello(void)
 	  access(OFF_FLAG, F_OK) == 0 ? " - DISABLED by " OFF_FLAG
 	                              : (is_aa_only_mode() ? " - CarPlay hooks off (mode=aa)" : ""));
 	if (!disabled()) {
-		verbose_airplay_logs();
+		if (diag_enabled()) verbose_airplay_logs();
 		/* If AppProjection crashed and was relaunched mid-session while iap2bt is still running,
 		 * notify the bridge non-blockingly so it clears any zombie tunnel state and reconnects.
 		 * At cold boot (no reader on TUN_UP yet) O_WRONLY|O_NONBLOCK returns ENXIO immediately. */
@@ -4869,6 +5184,7 @@ __attribute__((constructor)) static void hello(void)
 			pthread_attr_destroy(&attr);
 		}
 	}
+	resolve_addf_real();
 	load_srcvers();
 	if (g_srcvers[0]) L("receiver version for the phone: %s (/info, RTSP Server header)", g_srcvers);
 	aaw_init(exe);
@@ -4877,27 +5193,28 @@ __attribute__((constructor)) static void hello(void)
 int cpaac_carplay_session_active(void)
 {
 	pthread_mutex_lock(&g_sess_mu);
-	int active = g_session != NULL;
+	int active = (g_session != NULL && g_session_wireless);
 	pthread_mutex_unlock(&g_sess_mu);
 	return active;
 }
 
 int cpaac_teardown_wireless_session(void)
 {
+	int cleared_wl = 0;
 	pthread_mutex_lock(&g_sess_mu);
 	void *sess = g_session;
+	int sess_is_wl = (sess != NULL) ? g_session_wireless : 0;
+	if (sess != NULL && sess_is_wl) {
+		g_torn_session = sess;
+		g_session = NULL;
+		g_session_wireless = 0;
+		cleared_wl = 1;
+	}
 	pthread_mutex_unlock(&g_sess_mu);
 
-	int sess_is_wl = (sess != NULL) ? session_is_wireless(sess) : 0;
 	if (sess != NULL && !sess_is_wl) {
 		L("teardown: wired CarPlay session %p active - leaving untouched", sess);
 		return 0;
-	}
-
-	if (sess != NULL && sess_is_wl) {
-		pthread_mutex_lock(&g_sess_mu);
-		if (g_session == sess) g_session = NULL;
-		pthread_mutex_unlock(&g_sess_mu);
 	}
 
 	int ds_cfd = ds_shutdown_session(NULL);
@@ -4968,16 +5285,21 @@ int cpaac_teardown_wireless_session(void)
 
 	int forced_clear = 0;
 	pthread_mutex_lock(&g_sess_mu);
-	if (g_session != NULL) {
+	if (g_session != NULL && g_session_wireless) {
+		g_torn_session = g_session;
 		g_session = NULL;
+		g_session_wireless = 0;
 		forced_clear = 1;
 	}
 	pthread_mutex_unlock(&g_sess_mu);
-	if (forced_clear) {
+	if (cleared_wl || forced_clear) {
+		cpaac_reset_screen_take_state();
+		__atomic_store_n(&g_playout_reset, 1, __ATOMIC_RELEASE);
+		release_pairing_session();
 		tun_send(3, NULL, 0);
 	}
 
 	L("teardown: shut down %d :7000 socket(s) (ds_cfd=%d), session %s",
-	  shut_count, ds_cfd, forced_clear ? "force-cleared" : "cleared cleanly");
+	  shut_count, ds_cfd, (cleared_wl || forced_clear) ? "cleared" : "inactive");
 	return 1;
 }

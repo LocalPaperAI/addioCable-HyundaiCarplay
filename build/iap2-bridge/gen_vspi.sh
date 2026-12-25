@@ -61,9 +61,12 @@ strip = true
 panic = "abort"
 EOF
 sed -i.bak "s|@LIVI_BASE@|$SRC/../../livi-base|" "$W/Cargo.toml" && rm -f "$W/Cargo.toml.bak"
+if [ -f "$D/vspi-Cargo.lock" ]; then
+  cp "$D/vspi-Cargo.lock" "$W/Cargo.lock"
+fi
 cp "$D/iap2vs.rs" "$W/src/main.rs"
 cp "$D/climate_can.rs" "$D/climate_cmd.rs" "$D/volume.rs" "$W/src/"
-( cd "$W" && "${CARGO[@]}" run -q --release -- describe 2>"$W/stderr.txt" ) > "$OUT.tmp" || { cat "$W/stderr.txt" >&2; rm -f "$OUT.tmp"; exit 1; }
+( cd "$W" && "${CARGO[@]}" run -q --locked --release -- describe 2>"$W/stderr.txt" ) > "$OUT.tmp" || { cat "$W/stderr.txt" >&2; rm -f "$OUT.tmp"; exit 1; }
 grep -q '^key vehicleStateProtocolInfo$' "$W/stderr.txt" || { echo "gen_vspi: unexpected key" >&2; cat "$W/stderr.txt" >&2; exit 1; }
 head -c 8 "$OUT.tmp" | grep -q '^bplist00' || { echo "gen_vspi: output is not a binary plist" >&2; exit 1; }
 mv -f "$OUT.tmp" "$OUT"
@@ -73,7 +76,7 @@ echo "vspi.bplist: $(wc -c < "$OUT" | tr -d ' ') bytes (LIVI $REV)"
 # static, non-PIE, like build_iap2bt.sh
 T=x86_64-unknown-linux-musl
 CARGO_ENCODED_RUSTFLAGS="-Clinker=$D/zig-ld.sh"$'\x1f'-Clink-self-contained=yes$'\x1f'-Crelocation-model=static$'\x1f'-Ctarget-feature=+crt-static$'\x1f'-Clink-arg=-static \
-  "${CARGO[@]}" build -q --release --manifest-path "$W/Cargo.toml" --target $T
+  "${CARGO[@]}" build -q --locked --release --manifest-path "$W/Cargo.toml" --target $T
 file "$W/target/$T/release/iap2vs" | grep -q "ELF 64-bit LSB executable" || { echo "gen_vspi: iap2vs is not a static ET_EXEC" >&2; exit 1; }
 cp "$W/target/$T/release/iap2vs" "$BIN" && chmod 755 "$BIN"
 echo "iap2vs: $(wc -c < "$BIN" | tr -d ' ') bytes"
