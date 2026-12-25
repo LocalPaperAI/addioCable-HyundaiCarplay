@@ -169,6 +169,8 @@ Verified against `AppClimateModel::mmusSetUSMCANMicomRecv2D` (`AppHomeScreen` `2
 | SYNC off/on | `036` d3 = `DF` / `EF` | `cmd-all` |
 | seat off, heating 1..3, ventilation 1..3 | `03D` `[00, FF, FF, FF, FF, d5, FF, FF]` (`d5` low nibble = driver, high nibble = passenger), then `[00, C0, 30, 03, FF, FF, 00, 00]` 120 ms later | `cmd-all` |
 
+- **2D Full-Control state sync (`v1.2.37`):** On `2D` (`CN7_PE`, Inster), `0x132` `d[1]` bits `2:0` encode `DATC_AutoDisp` intensity (`0 = Off`, `1..=5 = Low / Med / High / LO-Max`), `0x132` `d[4]` bit 4 (`0x10`) and `mode == 0x0A` (`10`) report manual Front Defrost, live temperature slider drags debounce for `350 ms` before stepping `0x034` `d0` directly to the settled target, `auto -> true` / `maxDefrost -> true` are capped to single-shot per tap so delayed CAN replies never cycle Auto Intensity or toggle Front Defrost off, `MAX A/C` aligns `2D` `LO` (`16.0 °C`) + `recirculation = true` + `ac = true` + `fanLevel = 8` with LIVI, and `VehicleState::set_climate` uses `switch_by_level` without running phone-UI `follow_auto` / `keep_zones_synced` / `run_max_ac` heuristics on car CAN updates.
+
 (*) First version aimed at LO and gave up at 17 °C, so the button went out again (car log of 2026-12-22); the 17 °C
 version is confirmed on CAN: 17 °C, A/C and blower 8 within 0.6 s, then back to 22 °C and AUTO. Rear window (both ways, state on `0x414`) and Siri with AUTO: confirmed in that log. On, off and front defrost were confirmed on CAN on 2026-12-22 (within 0.3 s).
 On, off, both windows: read in the voice control's code (AppVH, `VH_ThirdHighVehicleManager`, 260128), not on the

@@ -25,7 +25,7 @@
 //     EV BMS: 0x55D SoC, 0x56A range/DC, 0x5AE chg.
 //     Climate & body (Elantra CN7_PE, Inster, 2D Gen5W_L):
 //       0x131 (DATC_PE_02)   0.0 8 driver C  4.0 8 passenger C  (2 and 6: Fahrenheit)
-//       0x132 (DATC_PE_03)   0.0 4 vent mode  1.0 2 AUTO  2.0 2 A/C  3.4 3 OpSts  7.0 4 blower
+//       0x132 (DATC_PE_03)   0.0 4 vent mode  1.0 3 AUTO (0=off, 1..5=Low/Med/High)  2.0 2 A/C  3.4 3 OpSts  4.4 1 FrDef  7.0 4 blower
 //       0x134 (DATC_PE_05)   3.0 4 SYNC (1 = on, 2 = off)
 //       0x135 (DATC_PE_06)   0.4 2 TempDisp_Sts (0 = TypeA, 1 = TypeB)  0.6 2 intake (1 = recirc, 2 = fresh)
 //       0x15E (GW_HU_PE_01)  7.0 2 rear defogger relay  7.2 2 steering wheel heater
@@ -409,7 +409,7 @@ impl Frames {
                 d = [d[0], 0, 0, 0, d[4], 0, 0, 0];
             }
             20 => {
-                d = [d[0] & 0x0F, d[1] & 0x03, d[2] & 0x03, d[3] & 0x70, 0, 0, 0, d[7] & 0x0F];
+                d = [d[0] & 0x0F, d[1] & 0x07, d[2] & 0x03, d[3] & 0x70, d[4] & 0x10, 0, 0, d[7] & 0x0F];
             }
             21 => {
                 d = [0, 0, 0, d[3] & 0x0F, 0, 0, 0, 0];
@@ -778,7 +778,7 @@ impl Frames {
                     self.field(20, 2, 0, 2),
                     self.field(20, 7, 0, 4),
                     self.field(21, 3, 0, 4),
-                    self.field(20, 1, 0, 2),
+                    self.field(20, 1, 0, 3),
                     self.field(22, 0, 6, 2),
                     self.field(20, 0, 0, 4),
                 )
@@ -794,9 +794,10 @@ impl Frames {
                     self.field(1, 3, 0, 4),
                 )
             };
-        // the car has no MAX A/C of its own: it is the panel's lowest
-        // temperature (17 C on the IONIQ 6, no LO), A/C and the last blower step together
-        let max = driver_c.is_some_and(|t| t <= 17.0)
+        // the car has no MAX A/C of its own: on 2D it is LO (16 C), A/C, and max blower;
+        // on 3DHigh (e.g. IONIQ 6, whose panel stops at 17 C with no LO) it is <= 17 C, A/C, and max blower
+        let max_temp = if use_2d { LO } else { 17.0 };
+        let max = driver_c.is_some_and(|t| t <= max_temp)
             && ac_raw == Some(1)
             && blower_raw == Some(BLOWER_MAX);
         put("maxAc", Some(json!(max && on == Some(true))));
@@ -810,7 +811,12 @@ impl Frames {
                 b => json!((b - 1).max(1)),
             }),
         );
-        let auto = auto_raw.map(|v| v == 1);
+        // On 2D (`DATC_AutoDisp` in AppVH), 0 = Off and 1..=5 = Auto Intensity (Low / Med / High / LO-Max)
+        let auto = if use_2d {
+            auto_raw.map(|v| (1..=5).contains(&v))
+        } else {
+            auto_raw.map(|v| v == 1)
+        };
         put("auto", auto.map(|v| json!(v)));
         put("fanAuto", auto.map(|v| json!(v)));
         put("ac", ac_raw.map(|v| json!(v == 1)));
@@ -823,11 +829,24 @@ impl Frames {
             },
         );
         if let Some(mode) = mode_raw {
-            // two buttons in CarPlay, one function in the car (mode 5 = manual front defrost;
-            // modes 6..10 in QHMI_WindDirection_Btn_Display.qml are Auto Defog / multi-arrow combos)
-            put("maxDefrost", Some(json!(mode == 5)));
-            put("frontWindowHeating", Some(json!(i32::from(mode == 5))));
-            put("ventsAuto", Some(json!(matches!(mode, 0 | 8))));
+            // two buttons in CarPlay, one function in the car:
+            //   - 3DHigh: mode 5 = manual front defrost (modes 6..10 are Auto Defog / multi-arrow combos)
+            //   - 2D (CN7_PE / Inster): d[4] bit 4 (0x10) or mode 0x0A (10) / 5 = manual front defrost
+            //     (while mode 6 with d[4]=0 is Auto Defog)
+            let defrost = if use_2d {
+                self.raw[20].is_some_and(|d| (d[4] & 0x10) != 0) || matches!(mode, 5 | 0x0A)
+            } else {
+                mode == 5
+            };
+            put("maxDefrost", Some(json!(defrost)));
+            put("frontWindowHeating", Some(json!(i32::from(defrost))));
+            // On 2D, 0x132 continues reporting the active air outlet (1..4) while AUTO is active
+            let vents_auto = if use_2d {
+                (auto == Some(true) && !defrost) || matches!(mode, 0 | 8)
+            } else {
+                matches!(mode, 0 | 8)
+            };
+            put("ventsAuto", Some(json!(vents_auto)));
             let vents = match mode {
                 1 => Some((false, true, false)),
                 2 => Some((false, true, true)),
@@ -1290,10 +1309,30 @@ mod tests {
         assert_eq!(c["zonesSynced"], json!(false));
         assert_eq!(c["recirculation"], json!(false));
         assert_eq!(c["fanLevel"], json!(3)); // MainBlowerDisp 4 -> step 3
-        assert_eq!(c["maxDefrost"], json!(false)); // ModeDisp 6 = Auto Defog, not manual mode 5
+        assert_eq!(c["maxDefrost"], json!(false)); // ModeDisp 6 = Auto Defog, not manual mode 5 / 0x0A
+        assert_eq!(c["ventsAuto"], json!(true));   // 2D keeps active outlet in d[0] while AUTO is ON
         assert_eq!(c["ventUpper"], json!(true));
         assert_eq!(c["rearWindowHeating"], json!(0));
         assert!(!c.contains_key("driverSeatHeating"));
+
+        // 2D Auto Intensity levels (1..=5 and top-bit 0xC1 -> auto=true; 0x00 and 0xC0 -> auto=false)
+        for raw_auto in [1u8, 2, 3, 4, 5, 0xC1] {
+            let _ = f.take(0x132, &[0x12, raw_auto, 0x01, 0x14, 0x00, 0x04, 0x00, 0x06]);
+            assert_eq!(f.climate()["auto"], json!(true), "2D auto raw={raw_auto:#x}");
+            assert_eq!(f.climate()["ventsAuto"], json!(true), "2D ventsAuto raw={raw_auto:#x}");
+        }
+        for raw_off in [0u8, 0xC0] {
+            let _ = f.take(0x132, &[0x12, raw_off, 0x01, 0x14, 0x00, 0x04, 0x00, 0x04]);
+            assert_eq!(f.climate()["auto"], json!(false), "2D auto off raw={raw_off:#x}");
+            assert_eq!(f.climate()["ventsAuto"], json!(false), "2D ventsAuto off raw={raw_off:#x}");
+        }
+
+        // 2D Front Defrost frames from live CN7_PE capture (0x1A..10 and 0x1A..00)
+        assert!(f.take(0x132, &[0x1A, 0x00, 0x01, 0x14, 0x10, 0x04, 0x00, 0x05]));
+        assert_eq!(f.climate()["maxDefrost"], json!(true));
+        assert_eq!(f.climate()["frontWindowHeating"], json!(1));
+        assert!(f.take(0x132, &[0x16, 0x01, 0x00, 0x14, 0x00, 0x04, 0x00, 0x04]));
+        assert_eq!(f.climate()["maxDefrost"], json!(false));
 
         // Dual-zone split (driver 20.5 C = 0x0D / 69 F = 0x0D, passenger 24.0 C = 0x14 / 75 F = 0x13),
         // heated+ventilated seats (opt 6: drv heat 2 = 0x76, pas vent 1 = 0x36), defogger + wheel heat ON

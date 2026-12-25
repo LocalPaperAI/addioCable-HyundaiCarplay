@@ -40,6 +40,8 @@
 #define AAW_SOCK_PATH   CPAAC_RUNDIR "/aa_spp.sock"
 #define AAW_READY_FILE  CPAAC_RUNDIR "/aa.ready"
 #define AAW_ACTIVE_FILE CPAAC_RUNDIR "/aa.active"
+#define AAW_HANDOVER_FILE    CPAAC_RUNDIR "/aa.handover"
+#define AAW_NO_AUTOFG_FLAG   CPAAC_RUNDIR "/aa.no_autofg"
 #define AAW_NO_EV_FLAG       CPAAC_RUNDIR "/aa.no_ev"
 #define AAW_PDK15_FLAG       CPAAC_RUNDIR "/aa.pdk15"
 #define AAW_EV_DISABLED_FILE CPAAC_RUNDIR "/aa.ev_disabled"
@@ -76,6 +78,9 @@ static int g_aa_tcp_fd = -1;
 static uint64_t g_aa_tcp_accept_gen = 0;
 static uint64_t g_aa_tcp_accept_ms = 0;
 static void *g_caap_ctrl = NULL;
+static void *g_engine_main = NULL;
+static uint64_t g_caap_captured_ms = 0;
+static double g_aaw_proc_start_ms = 0.0;
 static pthread_t g_aaw_tid;
 static int g_aaw_tid_valid = 0;
 
@@ -887,6 +892,7 @@ static void teardown_pty(const AawSyms *syms, void *aa_main,
 	pty_to_bt->off = pty_to_bt->len = 0;
 	bt_to_pty->off = bt_to_pty->len = 0;
 	unlink(AAW_ACTIVE_FILE);
+	unlink(AAW_HANDOVER_FILE);
 }
 
 static int force_teardown_aa(const AawSyms *syms, void *aa_main,
@@ -902,6 +908,7 @@ static int force_teardown_aa(const AawSyms *syms, void *aa_main,
 	int have_dlm_id = (cid && cid->ptr && cid->len > 0);
 	if (!est && !*was_established && *pty_m < 0 && *rfcomm_fd < 0 && tracked_fd < 0 && !have_dlm_id) {
 		unlink(AAW_ACTIVE_FILE);
+		unlink(AAW_HANDOVER_FILE);
 		return 0;
 	}
 
@@ -2305,7 +2312,8 @@ void _ZN6QTimerC1EP7QObject(void *timer_this, void *parent)
 
 	if (__atomic_load_n(&g_aaw_want_capture, __ATOMIC_RELAXED) &&
 	    parent != NULL &&
-	    __atomic_load_n(&g_caap_ctrl, __ATOMIC_ACQUIRE) == NULL) {
+	    (__atomic_load_n(&g_caap_ctrl, __ATOMIC_ACQUIRE) == NULL ||
+	     __atomic_load_n(&g_engine_main, __ATOMIC_ACQUIRE) == NULL)) {
 		typedef const char *(*QMetaClassNameFn)(const void *);
 		static QMetaClassNameFn qmeta_class_name = NULL;
 		QMetaClassNameFn cls_fn = __atomic_load_n(&qmeta_class_name, __ATOMIC_ACQUIRE);
@@ -2318,12 +2326,80 @@ void _ZN6QTimerC1EP7QObject(void *timer_this, void *parent)
 			const void *(*meta_fn)(const void *) = (const void *(*)(const void *))vtable[0];
 			const void *mo = meta_fn(parent);
 			const char *cls = mo ? cls_fn(mo) : NULL;
-			if (cls && strcmp(cls, "CAAPCtrl") == 0) {
-				__atomic_store_n(&g_caap_ctrl, parent, __ATOMIC_RELEASE);
-				cpaac_log_ext("aaw: captured CAAPCtrl=%p via QTimer ctor", parent);
+			if (cls) {
+				if (strcmp(cls, "CAAPCtrl") == 0 &&
+				    __atomic_load_n(&g_caap_ctrl, __ATOMIC_ACQUIRE) == NULL) {
+					__atomic_store_n(&g_caap_captured_ms, (uint64_t)aaw_mono_ms(), __ATOMIC_RELEASE);
+					__atomic_store_n(&g_caap_ctrl, parent, __ATOMIC_RELEASE);
+					cpaac_log_ext("aaw: captured CAAPCtrl=%p via QTimer ctor", parent);
+				} else if (strcmp(cls, "CEngineMain") == 0 &&
+					   __atomic_load_n(&g_engine_main, __ATOMIC_ACQUIRE) == NULL) {
+					__atomic_store_n(&g_engine_main, parent, __ATOMIC_RELEASE);
+					cpaac_log_ext("aaw: captured CEngineMain=%p via QTimer ctor", parent);
+				}
 			}
 		}
 	}
+}
+
+static double aaw_uptime_sec(void)
+{
+	char buf[64] = "";
+	if (read_small_file("/proc/uptime", buf, sizeof(buf)) != 0) return 999.0;
+	return strtod(buf, NULL);
+}
+
+static void *resolve_engine_main(void *caap)
+{
+	void *eng = __atomic_load_n(&g_engine_main, __ATOMIC_ACQUIRE);
+	if (eng) return eng;
+	if (!caap) return NULL;
+
+	typedef void *(*QObjParentFn)(const void *);
+	typedef const char *(*QMetaClassNameFn)(const void *);
+	QObjParentFn parent_fn = (QObjParentFn)dlsym(RTLD_DEFAULT, "_ZNK7QObject6parentEv");
+	QMetaClassNameFn cls_fn = (QMetaClassNameFn)dlsym(RTLD_DEFAULT, "_ZNK11QMetaObject9classNameEv");
+	if (!parent_fn || !cls_fn) return NULL;
+
+	void *cur = caap;
+	for (int hop = 0; hop < 4 && cur != NULL; hop++) {
+		cur = parent_fn(cur);
+		if (!cur) break;
+		void *const *vt = *(void *const **)cur;
+		if (!vt || !vt[0]) break;
+		const void *(*meta_fn)(const void *) = (const void *(*)(const void *))vt[0];
+		const void *mo = meta_fn(cur);
+		const char *cls = mo ? cls_fn(mo) : NULL;
+		if (cls && strcmp(cls, "CEngineMain") == 0) {
+			__atomic_store_n(&g_engine_main, cur, __ATOMIC_RELEASE);
+			cpaac_log_ext("aaw: resolved CEngineMain=%p via CAAPCtrl QObject::parent", cur);
+			return cur;
+		}
+	}
+	return NULL;
+}
+
+/* Request foreground transition via CEngineMain::goToPPScreen() once Wireless AA is ESTABLISHED
+ * past the 45 s cold-boot disclaimer/splash window. Recovers automatically when AppProjection
+ * respawns after the one-shot boot agreement signal (leaving CAAPCtrl's IsAgreed byte 0 on
+ * onCBVideoChange(true)), while respecting CEngineMain's built-in reverse-camera / call / OSD guards. */
+static void request_aa_foreground_if_ready(const AawSyms *syms, const char *tag)
+{
+	if (!syms || !syms->invoke_method) return;
+	if (access(AAW_NO_AUTOFG_FLAG, F_OK) == 0) return;
+	double up_s = aaw_uptime_sec();
+	if (up_s < 45.0) return;
+
+	void *caap = __atomic_load_n(&g_caap_ctrl, __ATOMIC_ACQUIRE);
+	void *eng = resolve_engine_main(caap);
+	if (!eng) return;
+
+	QGenArg z = { NULL, NULL };
+	unsigned char ok = syms->invoke_method(
+		eng, "goToPPScreen", 2 /* Qt::QueuedConnection */,
+		z, z, z, z, z, z, z, z, z, z, z);
+	cpaac_log_ext("aaw: foreground sync (%s, up=%.1fs) QMetaObject::invokeMethod(CEngineMain=%p, goToPPScreen) -> %u",
+		      tag, up_s, eng, (unsigned)ok);
 }
 
 static void *aaw_thread(void *arg)
@@ -2363,7 +2439,11 @@ static void *aaw_thread(void *arg)
 		install_media_vtable_hooks();
 	}
 
-	/* Wait up to 30 s for CAndroidAutoMain* to be initialized. */
+	/* Wait up to 30 s for CAndroidAutoMain* to be initialized.
+	 * On cold boot (uptime < 75 s), give CEngineMain::CEngineMain() ~1.8 s after CAAPCtrl's
+	 * QTimer ctor (and >= 3.5 s process age) to finish its blocking D-Bus queries and call
+	 * CEngineMain::sendLaunched() before queuing onStartAAPInterface(), preventing GAL startup
+	 * from pushing AppProjection past AppLauncher's 10.0 s appLoadTimeoutSlot SIGTERM deadline. */
 	void *aa_main = NULL;
 	int invoke_count = 0;
 	double first_invoke_ms = 0.0;
@@ -2373,17 +2453,22 @@ static void *aaw_thread(void *arg)
 
 		void *caap = __atomic_load_n(&g_caap_ctrl, __ATOMIC_ACQUIRE);
 		if (caap && syms.invoke_method) {
+			(void)resolve_engine_main(caap);
 			double now = aaw_mono_ms();
-			if (invoke_count == 0 || (invoke_count == 1 && (now - first_invoke_ms) >= 3000.0)) {
-				if (invoke_count == 0) {
-					usleep(40000); /* let CAAPCtrl::CAAPCtrl() finish & QCoreApplication::exec() start */
-				}
+			uint64_t cap_ms = __atomic_load_n(&g_caap_captured_ms, __ATOMIC_ACQUIRE);
+			double since_cap = cap_ms > 0 ? (now - (double)cap_ms) : 0.0;
+			double proc_age = g_aaw_proc_start_ms > 0.0 ? (now - g_aaw_proc_start_ms) : 9999.0;
+			int cold_boot = (aaw_uptime_sec() < 75.0);
+			double min_cap_wait = cold_boot ? 1800.0 : 300.0;
+			double min_proc_age = cold_boot ? 3500.0 : 300.0;
+			if ((invoke_count == 0 && since_cap >= min_cap_wait && proc_age >= min_proc_age) ||
+			    (invoke_count == 1 && (now - first_invoke_ms) >= 3000.0)) {
 				QGenArg z = { NULL, NULL };
 				unsigned char ok = syms.invoke_method(
 					caap, "onStartAAPInterface", 2 /* Qt::QueuedConnection */,
 					z, z, z, z, z, z, z, z, z, z, z);
-				cpaac_log_ext("aaw: QMetaObject::invokeMethod(CAAPCtrl=%p, onStartAAPInterface, Queued) -> %u",
-					      caap, (unsigned)ok);
+				cpaac_log_ext("aaw: QMetaObject::invokeMethod(CAAPCtrl=%p, onStartAAPInterface, Queued, age=%.0fms) -> %u",
+					      caap, proc_age, (unsigned)ok);
 				if (invoke_count == 0) first_invoke_ms = aaw_mono_ms();
 				invoke_count++;
 			}
@@ -2394,6 +2479,12 @@ static void *aaw_thread(void *arg)
 	if (!aa_main) {
 		cpaac_log_ext("aaw: timed out waiting for CAndroidAutoMain (30 s) - exiting");
 		return NULL;
+	}
+
+	if (aaw_uptime_sec() < 65.0 && g_aaw_proc_start_ms > 0.0) {
+		while ((aaw_mono_ms() - g_aaw_proc_start_ms) < 4500.0) {
+			usleep(50000);
+		}
 	}
 
 	if (syms.set_aa_setting) syms.set_aa_setting(aa_main, 1);
@@ -2456,6 +2547,8 @@ static void *aaw_thread(void *arg)
 	int pty_m = -1;
 	char pty_path[128] = "";
 	int was_established = 0;
+	int fg_retry_done = 0;
+	double established_at_ms = 0.0;
 	double handover_deadline_ms = 0.0;
 	double session_start_ms = 0.0;
 	uint64_t session_accept_gen = 0;
@@ -2549,9 +2642,12 @@ static void *aaw_thread(void *arg)
 					pty_m = new_pty;
 					snprintf(pty_path, sizeof(pty_path), "%s", new_path);
 					was_established = 0;
+					fg_retry_done = 0;
+					established_at_ms = 0.0;
 					handover_deadline_ms = 0.0;
 					pty_to_bt.off = pty_to_bt.len = 0;
 					bt_to_pty.off = bt_to_pty.len = 0;
+					write_status_file(AAW_HANDOVER_FILE, "1\n");
 
 					AaEnv env;
 					read_aa_env(&env);
@@ -2569,6 +2665,7 @@ static void *aaw_thread(void *arg)
 						rfcomm_fd = -1;
 						pty_m = -1;
 						pty_path[0] = '\0';
+						unlink(AAW_HANDOVER_FILE);
 						continue;
 					}
 
@@ -2725,9 +2822,17 @@ static void *aaw_thread(void *arg)
 			if (est && !was_established &&
 			    (cur_accept_gen != session_accept_gen || (now_ms - session_start_ms) >= 1200.0)) {
 				was_established = 1;
+				fg_retry_done = 0;
+				established_at_ms = now_ms;
 				handover_deadline_ms = 0.0;
+				unlink(AAW_HANDOVER_FILE);
 				write_status_file(AAW_ACTIVE_FILE, "1\n");
 				cpaac_log_ext("aaw: wireless Android Auto session ESTABLISHED (:5288)");
+				request_aa_foreground_if_ready(&syms, "established");
+			} else if (est && was_established && !fg_retry_done &&
+				   established_at_ms > 0.0 && (now_ms - established_at_ms) >= 1800.0) {
+				fg_retry_done = 1;
+				request_aa_foreground_if_ready(&syms, "video-settle");
 			} else if (!est && was_established) {
 				cpaac_log_ext("aaw: wireless Android Auto session ENDED - resetting PTY");
 				teardown_pty(&syms, aa_main, &rfcomm_fd, &pty_m, pty_path, sizeof(pty_path),
@@ -2797,6 +2902,7 @@ void aaw_init(const char *exe)
 	if (read_small_file(AAW_MODE_FILE, mode, sizeof(mode)) != 0) return;
 	if (strcmp(mode, "aa") != 0 && strcmp(mode, "both") != 0) return;
 
+	g_aaw_proc_start_ms = aaw_mono_ms();
 	__atomic_store_n(&g_aaw_hooks_active, 1, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_aaw_want_capture, 1, __ATOMIC_RELEASE);
 	cpaac_log_ext("aaw: mode=%s - armed CAAPCtrl capture, TCP/VideoSink hooks, and starting controller thread", mode);

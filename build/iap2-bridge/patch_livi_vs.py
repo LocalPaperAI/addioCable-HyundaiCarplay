@@ -91,6 +91,11 @@ def main() -> None:
     climate_rs = src / "vehicle_state" / "climate.rs"
     replace_once(
         climate_rs,
+        'shared(525, 0x3100_0012, "fanLevel", Uint8, Value::Int(3)).up_to(7),',
+        'shared(525, 0x3100_0012, "fanLevel", Uint8, Value::Int(3)).up_to(8),',
+    )
+    replace_once(
+        climate_rs,
         """            zone(
                 518,
                 [
@@ -132,6 +137,11 @@ def main() -> None:
         src / "vehicle_state" / "rules.rs",
         "Value::Bool(*level > 0)",
         "Value::Bool(*level != 0)",
+    )
+    replace_once(
+        src / "vehicle_state" / "rules.rs",
+        "(fan_level, Value::Int(7)),",
+        "(fan_level, Value::Int(8)),",
     )
 
     # 4. vehicle_state/volume.rs: "Car" & "Music" labels + pub MUTE
@@ -341,6 +351,34 @@ pub(super) fn page(rows: &[SettingRow]) -> (Accessory, Vec<(i64, SettingRow)>) {
             }
         }"""
     replace_once(vs_rs, orig_write_tail, new_write_tail)
+
+    # 7. vehicle_state.rs: authoritative CAN climate updates (set_climate) must NOT run phone-side
+    # synthetic UI rules (follow_auto / keep_zones_synced / run_max_ac), which otherwise clobber
+    # autoClimateOn / fanAutoMode / zonesSynced / maxACOn when the car steps fanLevel under AUTO
+    # or when partial maps (with goals.pending keys filtered out) are reconciled.
+    replace_once(
+        vs_rs,
+        """        let written: Vec<_> = new
+            .iter()
+            .map(|(iid, v)| (Value::Int(*iid), v.clone()))
+            .collect();
+        self.settle(&written, &mut Vec::new());
+        for (iid, v) in given {
+            self.values.insert(iid, v);
+        }""",
+        """        let written: Vec<_> = new
+            .iter()
+            .map(|(iid, v)| (Value::Int(*iid), v.clone()))
+            .collect();
+        self.switch_by_level(&written, &mut Vec::new());
+        let clear_max = given.iter().any(|(iid, v)| *iid == MAX_AC && *v == Value::Bool(false));
+        for (iid, v) in given {
+            self.values.insert(iid, v);
+        }
+        if clear_max {
+            self.before_max_ac = None;
+        }""",
+    )
 
 
 if __name__ == "__main__":

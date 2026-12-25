@@ -4,6 +4,37 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.37 — 2026-12-25 — Smooth `2D` CarPlay Climate Full Control (`#2`), Cold-Boot Wireless Android Auto Screen Opening (`#42`), HV Battery Heater Power While Parked (`#59`), and Bundle [`IONIQ Tools v2.8.11`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.11)
+
+- **Fixes `2D` CarPlay Climate Full Control (`cmd-all`) temperature slider runaway and toggle fighting on Hyundai Elantra `CN7_PE` & Inster (`#2`)** *(diagnosed from a live `v1.2.36` Full Control CAN & `iap2vs` trace on a 2024 EU Hyundai Elantra `CN7_PE` `260820` by `@Adrixop95`)*:
+  - **Settled temperature slider drags (no chasing intermediate numbers):** On `2D` cars, temperature changes step `0.5 °C` at a time (`0x034`). Dragging CarPlay's temperature slider now waits **350 ms** for your finger to settle on your final target temperature before stepping smoothly straight to that value — eliminating overshoot and runaway stepping.
+  - **`AUTO`, `A/C`, `Front Defrost`, `SYNC`, and `MAX A/C` stay completely in sync with the car:**
+    - When **`AUTO`** is active and the car automatically adjusts its own fan speed or vents (or uses Auto Intensity levels `1–5`), CarPlay no longer drops the **AUTO** highlight or flips **`SYNC`** off.
+    - Tapping **`Front Defrost`** or **`AUTO`** sends a single clean command (never double-pressing or cycling Auto Intensity), and **`Front Defrost`** now recognizes `CN7_PE`'s `0x132` defrost status immediately instead of snapping back off.
+    - Tapping **`A/C`** in CarPlay Ultra never accidentally triggers **`AUTO`**, and **`MAX A/C`** on `2D` cars now matches CarPlay's exact **`LO` (`16.0 °C`) + Recirculation ON + A/C ON + Fan 8** state without fighting **Recirculation**.
+- **Fixes cold-boot Wireless Android Auto sometimes staying hidden behind the Home screen or closing `"Starting"` mid-connection (`#42`)** *(diagnosed from a 2021 Hyundai IONIQ 5 `260128` cold-boot log by `@blfarkas`)*:
+  - **Why `"Starting"` sometimes closed back to Home (cutting Spotify):** Right after starting the car, the head unit's app launcher gives `AppProjection` a strict 10-second startup deadline. Starting the Android Auto engine 40 milliseconds into `AppProjection`'s constructor while cold-boot storage was busy (especially alongside **Fast Boot** releasing built-in Navigation) could delay startup registration past 10 seconds, causing the head unit to restart `AppProjection` mid-connection.
+  - **Why Android Auto sometimes connected in the background without opening on screen:** Whenever `AppProjection` respawned after the head unit's initial boot disclaimer signal had already fired, its internal `IsAgreed` flag stayed `0`, causing stock `AppProjection` to hold Android Auto's video screen transition *"pending"* behind the Home screen until you tapped the Android Auto icon manually.
+  - **Two-part fix:** Gives `AppProjection` clean startup breathing room on cold boot so it finishes registering with the head unit before starting Wireless Android Auto (paired with [`IONIQ Tools v2.8.11`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.11) deferring Navigation launch during `AppProjection`'s startup/handover window), and automatically calls `AppProjection`'s built-in **`goToPPScreen()`** transition once Wireless Android Auto connects after boot (respecting reverse-camera, phone-call, and popup guards).
+- **Shares HV Battery Heater power with IONIQ Tools while parked (`#59`)** *(contributed by `@Kobe-Wulteputte` in PR #59, paired with [`IONIQ Tools v2.8.11`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.11) PR #22)*:
+  - Publishes live HV battery heater draw (`can1` `0x0EC3_B001` → `/run/iap2bt/ev-heater-w`) so the Split-Screen EV Dashboard's **Power now** view displays battery heater kW while parked or pre-conditioning as well as while driving.
+- **Bundles [`IONIQ Tools v2.8.11`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.11)** in all `IONIQ-AIO-USB-*.zip` All-in-One packages:
+  - Fixes **Auto-Heat on Ignition** on 11-bit CAN cars (IONIQ 5, EV6), adds **`Driver Only` (`Off` | `Solo`)** automatic solo-driver cabin climate mode, shows HV battery heater power while parked, protects `AppProjection`'s startup window in **Fast Boot**, and makes CAN Logger **`MARK`** buttons instant.
+
+<details>
+<summary>Technical details</summary>
+
+- `build/iap2-bridge/climate_can.rs`, `build/iap2-bridge/patch_livi_vs.py`, `build/iap2-bridge/climate_cmd.rs`, `build/iap2-bridge/iap2vs.rs`, `docs/VEHICLE-STATE.md` (`#2`):
+  - `climate_can.rs`: Preserves `d[1] & 0x07` (`DATC_AutoDisp` intensity `0=Off`, `1..=5=Low/Med/High/LO-Max`) and `d[4] & 0x10` (Front Defrost indicator) in `0x132` slot 20; decodes `2D` `auto` as `(1..=5).contains(&v)`, `maxDefrost` as `(d[4] & 0x10) != 0 || matches!(mode, 5 | 0x0A)`, `ventsAuto` as `(auto == Some(true) && !defrost) || matches!(mode, 0 | 8)`, and `2D` `maxAc` against `LO` (`16.0 °C`).
+  - `patch_livi_vs.py`: Widens LIVI `fanLevel` characteristic range and `run_max_ac` target from `7` to `8`, and replaces `self.settle(&written, &mut Vec::new())` in `VehicleState::set_climate` with `self.switch_by_level(&written, &mut Vec::new())` so authoritative car CAN updates never trigger phone-side `follow_auto` / `keep_zones_synced` / `run_max_ac` side-effects that clobbered `autoClimateOn`, `fanAutoMode`, `zonesSynced`, and `maxACOn`.
+  - `climate_cmd.rs`, `iap2vs.rs`: Disables the 3DHigh Classic-dock `ac -> true => AUTO (Siri)` heuristic when CarPlay Ultra (`Commands::set_ultra(true)`), `2D`, or `MAX A/C` is active; aligns `2D` `maxAc` to `16.0 °C` (`LO`) + `recirculation = true` + `ac = true` + `fanLevel = 8` (and restores `recirculation` on `maxAc -> false`); adds `SLIDER_SETTLE_2D = 350 ms` debounce (`Goal.asked`) on `2D` `0x034` temperature slider drags before stepping at `240 ms`; and caps `2D` `auto -> true` / `maxDefrost -> true` to single-shot (`max_tries = 1`, `1600 ms` confirm window).
+- `vendor/aawireless.c` (`#42`):
+  - Captures `CEngineMain*` alongside `CAAPCtrl*` via `_ZN6QTimerC1EP7QObject` + `QObject::parent()` fallback (`_ZNK7QObject6parentEv`), waits `1.8 s` after `CAAPCtrl` capture (`>= 3.5 s` process age, `>= 4.5 s` before WPP socket ready) on cold boots (`uptime < 75 s`) so `CEngineMain::sendLaunched()` clears `AppLauncher`'s 10.0 s `appLoadTimeoutSlot` timer before GAL starts, publishes `/run/iap2bt/aa.handover` during active WPP->TCP handovers, and invokes `QMetaObject::invokeMethod(CEngineMain, "goToPPScreen", Qt::QueuedConnection)` upon `ESTABLISHED (:5288)` (and `+1.8 s` settle) whenever `uptime >= 45 s` (opt-out `/run/iap2bt/aa.no_autofg`).
+- `third_party/ioniq5-mods/iap2-bridge/src/ev.rs` (PR #59 by `@Kobe-Wulteputte`): Publishes live `battery_heater_w` from `can1` `0x0EC3_B001` to `/run/iap2bt/ev-heater-w`.
+</details>
+
+---
+
 ## v1.2.36 — 2026-12-25 — CarPlay Climate Write-Control for `2D` Vehicles (Elantra `CN7_PE` & Inster, `#2`) & Bundle [`IONIQ Tools v2.8.10`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.10)
 
 - **Full CarPlay Climate write-control (`cmd-temp` / `cmd-all`) on `2D` Gen5W_L vehicles — Hyundai Elantra `CN7_PE` & Hyundai Inster (`#2`)** *(captured & verified on a 2024 EU Hyundai Elantra `CN7_PE` `260820` by `@Adrixop95`)*:

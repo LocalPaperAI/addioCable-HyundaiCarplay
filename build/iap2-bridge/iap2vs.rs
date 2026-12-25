@@ -1067,6 +1067,7 @@ fn run(
 
     let mut advertised_profile = Profile::detect(allow_path);
     climate_can::set_is_2d(advertised_profile.is_2d);
+    goals.set_ultra(advertised_profile.ultra);
 
     let mut frames = climate_can::Frames::default();
     let mut last_kept_written = String::new();
@@ -1312,6 +1313,7 @@ fn run(
                             let _ = ui_sync.set_dark(dark);
                         }
                         goals.clear();
+                        goals.set_ultra(active_profile.ultra);
                         if !frames.has_climate_frames() {
                             spawn_initial_can_query(sender_prog.clone(), "new phone session without climate frames");
                         }
@@ -2199,5 +2201,56 @@ mod tests {
         // IONIQ 5 (-vv:38 -dt:4 -et:8 -pvv:0x26)
         let ioniq5 = ["/app/bin/AppHomeScreen", "-vv:38", "-dt:4", "-et:8", "-pvv:0x26"];
         assert_eq!(scan(&[&ioniq5]), (Some(false), Some(false)));
+    }
+
+    #[test]
+    fn set_climate_preserves_auto_sync_and_fan_level_8_on_cn7_pe_updates() {
+        climate_can::with_2d_for_test(true, || {
+            let p = Profile {
+                vehicle_name: "Hyundai Elantra".into(),
+                is_ev: false,
+                is_2d: true,
+                rhd: false,
+                ultra: true,
+                lang: Lang::En,
+                seats: [0, 0],
+                cmd_all: true,
+                precond_script: None,
+                sli_script: None,
+                tools_script: None,
+            };
+            let mut state = build_car(&p);
+            let mut f = climate_can::Frames::default();
+            // Replay @Adrixop95's iap2vs.log (247.94 -> 250.26 -> 251.35): AUTO=true, SYNC=true,
+            // fan stepping 7 -> 6 -> 5 and partial map (auto filtered by pending()) must NEVER drop auto or sync
+            f.load("131#0600000006000000 132#0401001000000008 134#0000000100000000 135#9000000000000000");
+            let _ = state.set_climate(&f.climate());
+            assert_eq!(state.climate().unwrap()["auto"], json!(true));
+            assert_eq!(state.climate().unwrap()["fanAuto"], json!(true));
+            assert_eq!(state.climate().unwrap()["zonesSynced"], json!(true));
+
+            // Car steps fanLevel 7 -> 6 while AUTO goal is pending (so "auto"/"fanAuto" are withheld)
+            let _ = f.take(0x132, &[0x04, 0x01, 0x00, 0x10, 0x00, 0x00, 0x00, 0x07]);
+            let mut partial = f.climate();
+            partial.remove("auto");
+            partial.remove("fanAuto");
+            let _ = state.set_climate(&partial);
+            let cur = state.climate().unwrap();
+            assert_eq!(cur["fanLevel"], json!(6));
+            assert_eq!(cur["auto"], json!(true), "set_climate must not clobber autoClimateOn");
+            assert_eq!(cur["fanAuto"], json!(true), "set_climate must not clobber fanAutoMode");
+
+            // Car steps synced temperatures 17.0 -> 21.5 -> 22.0: zonesSynced stays true
+            let _ = f.take(0x131, &[0x10, 0, 0, 0, 0x10, 0, 0, 0]);
+            let _ = state.set_climate(&f.climate());
+            assert_eq!(state.climate().unwrap()["zonesSynced"], json!(true));
+
+            // MAX A/C fanLevel 8 is preserved without clamping to 7
+            let _ = f.take(0x131, &[0x01, 0, 0, 0, 0x01, 0, 0, 0]);
+            let _ = f.take(0x132, &[0x04, 0x00, 0x01, 0x10, 0x00, 0x00, 0x00, 0x09]);
+            let _ = state.set_climate(&f.climate());
+            assert_eq!(state.climate().unwrap()["fanLevel"], json!(8));
+            assert_eq!(state.climate().unwrap()["maxAc"], json!(true));
+        });
     }
 }

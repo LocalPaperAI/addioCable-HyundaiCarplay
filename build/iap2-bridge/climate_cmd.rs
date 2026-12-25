@@ -36,12 +36,18 @@ use std::time::{Duration, Instant};
 
 pub type Frame = [u8; 11];
 const RETRY: Duration = Duration::from_millis(1200);
+const RETRY_2D_TOGGLE: Duration = Duration::from_millis(1600);
 const GAP: Duration = Duration::from_millis(300);
+const GAP_2D_TEMP: Duration = Duration::from_millis(240);
+/// Wait for a live CarPlay temperature slider drag on 2D step-only buses (0x034 d0) to settle
+/// before firing 0.5 C step pulses, preventing intermediate slider chase/overshoot.
+const SLIDER_SETTLE_2D: Duration = Duration::from_millis(350);
 /// two values the phone writes within this time come from one request
 const TOGETHER: Duration = Duration::from_millis(300);
 const TRIES: u32 = 3;
 const STEPS: u32 = 30;
-/// raw setpoints with a number on the panel: 17..27 C; LO and HI are one step beyond
+/// raw setpoints with a number on the panel: 17..27 C; LO (16.0 C on 2D) and HI are one step beyond
+const LO_2D: f64 = 16.0;
 const LOWEST: f64 = 17.0;
 const HIGHEST: f64 = 27.0;
 
@@ -230,6 +236,7 @@ struct Goal {
     key: &'static str,
     target: Value,
     seen: Value,
+    asked: Instant,
     sent: Option<Instant>,
     /// sends since the car last moved, and in all
     tries: u32,
@@ -246,6 +253,8 @@ pub struct Commands {
     /// the vent mode before the defrost, None with AUTO
     before_defrost: Option<Value>,
     temperature_at: Option<Instant>,
+    /// true when Full CarPlay Ultra (Climate app with dedicated AUTO button) is active
+    ultra: bool,
 }
 
 /// what the car shows, with the vent mode as the one value it is
@@ -258,10 +267,15 @@ fn shown(frames: &Frames) -> Map<String, Value> {
 }
 
 impl Commands {
+    pub fn set_ultra(&mut self, ultra: bool) {
+        self.ultra = ultra;
+    }
+
     /// what the phone wrote (`written`: the keys, `phone`: the values it now shows). Returns log lines.
     pub fn ask(&mut self, allowed: Allowed, written: &[&'static str], phone: &Map<String, Value>, frames: &Frames, at: Instant) -> Vec<String> {
         let mut log = Vec::new();
         let car = shown(frames);
+        let is_2d = frames.has_2d_climate_frames();
         let is = |k: &str, v: Value| car.get(k) == Some(&v);
         let mut wanted: Vec<(&'static str, Value)> = Vec::new();
         let mut vents_done = false;
@@ -288,19 +302,29 @@ impl Commands {
                         self.before_max = Some(car.clone());
                     }
                     self.max_under_way = true;
-                    wanted.push(("driverTargetC", json!(LOWEST)));
+                    let lo_target = if is_2d { LO_2D } else { LOWEST };
+                    wanted.push(("driverTargetC", json!(lo_target)));
                     // with SYNC on the passenger side follows by itself
                     if !is("zonesSynced", json!(true)) {
-                        wanted.push(("passengerTargetC", json!(LOWEST)));
+                        wanted.push(("passengerTargetC", json!(lo_target)));
                     }
                     wanted.extend([("ac", json!(true)), ("fanLevel", json!(8))]);
+                    if is_2d {
+                        wanted.push(("recirculation", json!(true)));
+                    }
                 }
                 "maxAc" if allowed.takes(key) && !yes && is("maxAc", json!(true)) => {
                     self.max_under_way = true;
                     let before = self.before_max.take().unwrap_or_default();
                     let was_auto = before.get("auto") != Some(&json!(false));
                     let keys: &[&'static str] = if was_auto {
-                        &["driverTargetC", "passengerTargetC"]
+                        if is_2d {
+                            &["driverTargetC", "passengerTargetC", "recirculation"]
+                        } else {
+                            &["driverTargetC", "passengerTargetC"]
+                        }
+                    } else if is_2d {
+                        &["driverTargetC", "passengerTargetC", "ac", "fanLevel", "recirculation"]
                     } else {
                         &["driverTargetC", "passengerTargetC", "ac", "fanLevel"]
                     };
@@ -310,7 +334,10 @@ impl Commands {
                         }
                         // nothing remembered (a restart in between): AUTO at 22 C
                         let default = if k.ends_with("TargetC") { json!(22.0) } else { Value::Null };
-                        wanted.push((k, before.get(k).cloned().unwrap_or(default)));
+                        let val = before.get(k).cloned().unwrap_or(default);
+                        if !val.is_null() {
+                            wanted.push((k, val));
+                        }
                     }
                     if was_auto {
                         wanted.push(("auto", json!(true)));
@@ -327,12 +354,21 @@ impl Commands {
                     }
                 }
                 // Siri's "set the climate to 20" is the temperature and, at once, "A/C on" - which makes
-                // the car leave AUTO; "climate on AUTO" is only "A/C on". A finger can do neither: not both
-                // at once, and never "on" when it is on already (car test of 2026-12-22)
+                // the car leave AUTO; "climate on AUTO" is only "A/C on". A finger can do neither on 3DHigh
+                // Classic dock (car test of 2026-12-22). Never hijack ac -> true into AUTO in CarPlay Ultra
+                // (which has a dedicated AUTO toggle), on 2D buses, or while MAX A/C is active.
                 "ac" if yes && self.temperature_at.is_some_and(|t| at - t < TOGETHER) && is("auto", json!(true)) => {
                     log.push("command ac -> true: nothing sent, it came with a temperature and AUTO decides".into());
                 }
-                "ac" if yes && self.temperature_at.is_none_or(|t| at - t >= TOGETHER) && is("ac", json!(true)) && is("auto", json!(false)) => {
+                "ac" if yes
+                    && !self.ultra
+                    && !is_2d
+                    && !self.max_under_way
+                    && !is("maxAc", json!(true))
+                    && self.temperature_at.is_none_or(|t| at - t >= TOGETHER)
+                    && is("ac", json!(true))
+                    && is("auto", json!(false)) =>
+                {
                     log.push("command ac -> true: already so, taken as AUTO (Siri)".into());
                     wanted.push(("auto", json!(true)));
                 }
@@ -356,7 +392,6 @@ impl Commands {
                 .and_then(|g| g.sent);
             self.goals.retain(|g| g.key != key);
             let apart = key.ends_with("SeatHeating") || key == "rearWindowHeating";
-            let is_2d = frames.has_2d_climate_frames();
             let same_car = (frames.has_3dhigh_climate_frames() || is_2d)
                 && car.contains_key("zonesSynced")
                 && car.contains_key("ventMode");
@@ -381,7 +416,7 @@ impl Commands {
                 log.push(format!("command {key} -> {target}: already so"));
             } else {
                 log.push(format!("command {key}: {now} -> {target}"));
-                self.goals.push(Goal { key, target, seen: now, sent: prev_sent, tries: 0, total: 0, step: false });
+                self.goals.push(Goal { key, target, seen: now, asked: at, sent: prev_sent, tries: 0, total: 0, step: false });
             }
         }
         log
@@ -434,6 +469,7 @@ impl Commands {
     /// what to send now (one goal at a time per call), and log lines
     pub fn next(&mut self, frames: &Frames, now: Instant) -> (Vec<Frame>, Vec<String>) {
         let car = shown(frames);
+        let is_2d = frames.has_2d_climate_frames();
         let mut log = Vec::new();
         self.goals.retain_mut(|g| {
             let value = car.get(g.key).cloned().unwrap_or(Value::Null);
@@ -450,19 +486,44 @@ impl Commands {
                 g.seen = value;
                 g.tries = 0;
             }
-            let waited = g.sent.is_none_or(|t| now - t >= RETRY);
-            if waited && (g.tries >= TRIES || g.total >= STEPS) {
+            // On 2D, repeating AUTO ON (0x034 d4=0xFD) cycles Auto Intensity (Low->Med->High) and
+            // repeating Front Defrost (0x034 d5=0xDF) toggles defrost off: cap both to single-shot.
+            let single_shot_2d = is_2d
+                && matches!(g.key, "auto" | "maxDefrost")
+                && g.target == json!(true);
+            let retry_wait = if single_shot_2d { RETRY_2D_TOGGLE } else { RETRY };
+            let max_tries = if single_shot_2d { 1 } else { TRIES };
+            let waited = g.sent.is_none_or(|t| now.saturating_duration_since(t) >= retry_wait);
+            if waited && (g.tries >= max_tries || g.total >= STEPS) {
                 log.push(format!("command {} -> {}: given up at {} ({} sent)", g.key, g.target, g.seen, g.total));
                 return false;
             }
             true
         });
         self.max_under_way &= !self.goals.is_empty();
-        let is_2d = frames.has_2d_climate_frames();
         for g in &mut self.goals {
-            // the car answered with another value: the next notch may follow at once
-            let wait = if g.tries == 0 { GAP } else { RETRY };
-            if g.sent.is_some_and(|t| now - t < wait) {
+            // On 2D step-only temperature sliders (0x034 d0), wait for the live slider drag to settle
+            // unless part of a one-tap MAX A/C transition.
+            if is_2d
+                && !self.max_under_way
+                && TEMPERATURES.contains(&g.key)
+                && now.saturating_duration_since(g.asked) < SLIDER_SETTLE_2D
+            {
+                continue;
+            }
+            // the car answered with another value: the next notch may follow after the step gap
+            let step_gap = if is_2d && TEMPERATURES.contains(&g.key) { GAP_2D_TEMP } else { GAP };
+            let single_shot_2d = is_2d
+                && matches!(g.key, "auto" | "maxDefrost")
+                && g.target == json!(true);
+            let wait = if g.tries == 0 {
+                step_gap
+            } else if single_shot_2d {
+                RETRY_2D_TOGGLE
+            } else {
+                RETRY
+            };
+            if g.sent.is_some_and(|t| now.saturating_duration_since(t) < wait) {
                 continue;
             }
             // the direct setpoint did not work: the arrows of the stock screen
@@ -1010,10 +1071,10 @@ mod tests {
     fn cn7_pe_2d_climate_commands_match_firmware_and_live_capture() {
         climate_can::with_2d_for_test(true, || {
         // Live CN7_PE 260820 baseline from @Adrixop95's capture: Drv 25.0 C (0x16), Pas 22.0 C (0x10),
-        // mode 3 (floor), AUTO off (2), A/C off (2), OpSts 1 (on), blower 4 (fan 3), SYNC off (2), Type B + fresh (0x90)
+        // mode 3 (floor), AUTO off (0), A/C off (0), OpSts 1 (on), blower 4 (fan 3), SYNC off (2), Type B + fresh (0x90)
         let car_2d = |more: &str| {
             let mut f = Frames::default();
-            f.load("131#163B4B0010384800 132#1302021000010004 134#0000000200000000 135#9000000000000000 15E#0000000000000000 19E#2626000000000000");
+            f.load("131#163B4B0010384800 132#1300001000040004 134#0000000200000000 135#9000000000000000 15E#0000000000000000 19E#2626000000000000");
             f.load(more);
             f
         };
@@ -1067,18 +1128,58 @@ mod tests {
             assert!(!known(&bad), "must reject {:?}", hex(&bad));
         }
 
-        // Replay multi-step driver temperature walk 25.0 -> 26.5 C (3 steps: 0x16 -> 0x17 -> 0x18 -> 0x19)
+        // Replay live temperature slider drag (25.0 -> 25.5 -> 26.0 -> 27.0 -> settle at 26.5 C):
+        // zero steps leave while dragging within SLIDER_SETTLE_2D (350 ms), then walks cleanly 3 steps to 26.5 C
         let mut t = Instant::now();
         let mut c = Commands::default();
         let base = car_2d("");
-        c.ask(Allowed::Temperature, &["driverTargetC"], json!({"driverTargetC": 26.5}).as_object().unwrap(), &base, t);
+        for (dt_ms, drag_c) in [(0u64, 25.5), (90, 26.0), (180, 27.0), (260, 26.5)] {
+            let now = t + Duration::from_millis(dt_ms);
+            c.ask(Allowed::Temperature, &["driverTargetC"], json!({"driverTargetC": drag_c}).as_object().unwrap(), &base, now);
+            assert!(c.next(&base, now).0.is_empty(), "must wait for 2D slider settle at {dt_ms}ms");
+        }
+        t += Duration::from_millis(260) + SLIDER_SETTLE_2D;
         for raw in [0x17u8, 0x18, 0x19] {
             let out = c.next(&car_2d(&format!("131#{:02X}3B4B0010384800", raw - 1)), t).0;
             assert_eq!(h(&out), ["00 34 08 FD FF FF FF FF FF FF FF"]);
-            t += GAP;
+            t += GAP_2D_TEMP;
         }
         assert!(c.next(&car_2d("131#193F4F0010384800"), t).0.is_empty());
         assert!(c.is_empty());
+
+        // Replay @Adrixop95's v1.2.36 Full Control findings:
+        //  1) ac -> true when A/C is already ON (0x132 d2=1, d1=0) must NOT hijack into AUTO ON on 2D
+        let ac_on_2d = car_2d("132#1300011000040004");
+        let mut c_ac = Commands::default();
+        c_ac.set_ultra(true);
+        c_ac.ask(Allowed::All, &["ac"], json!({"ac": true}).as_object().unwrap(), &ac_on_2d, t);
+        assert!(c_ac.is_empty(), "ac->true when already ON must be a no-op, never AUTO");
+
+        //  2) Front Defrost (0x034 d5=0xDF) sends at most ONCE on 2D (single-shot) and confirms on 0x132 1A..10
+        let mut c_def = Commands::default();
+        c_def.ask(Allowed::All, &["frontWindowHeating"], json!({"frontWindowHeating": 1}).as_object().unwrap(), &base, t);
+        assert_eq!(
+            h(&c_def.next(&base, t).0),
+            ["00 34 08 FF FF FF FF FF DF FF FF", "00 34 08 FF FF FF FF FF FF FF FF"]
+        );
+        // Even if CAN has not replied yet after 1.3 s, never send a second 0xDF toggle pulse
+        assert!(c_def.next(&base, t + Duration::from_millis(1300)).0.is_empty());
+        let def_2d = car_2d("132#1A00011410040005");
+        assert!(c_def.next(&def_2d, t + Duration::from_millis(1400)).0.is_empty() && c_def.is_empty());
+
+        //  3) 2D MAX A/C targets LO (16.0 C), recirculation=true, ac=true, fanLevel=8 matching LIVI
+        let sync_2d = car_2d("134#0000000100000000");
+        let mut c_max = Commands::default();
+        c_max.ask(Allowed::All, &["maxAc"], json!({"maxAc": true}).as_object().unwrap(), &sync_2d, t);
+        assert_eq!(
+            goals(&c_max),
+            [
+                ("driverTargetC", json!(16.0)),
+                ("ac", json!(true)),
+                ("fanLevel", json!(8)),
+                ("recirculation", json!(true)),
+            ]
+        );
 
         // Replay climate OFF (OpSts=2, 0x131 blanked) -> climate ON recovery from @Adrixop95's capture
         let mut c_off = Commands::default();
@@ -1087,7 +1188,7 @@ mod tests {
             h(&c_off.next(&base, t).0),
             ["00 34 08 FF F0 FF FF FF FF FF FF", "00 34 08 FF FF FF FF F7 FF FF FF"]
         );
-        let dark_2d = car_2d("131#0000000000000000 132#0002022000010000");
+        let dark_2d = car_2d("131#0000000000000000 132#0000002000040000");
         assert!(c_off.next(&dark_2d, t + GAP).0.is_empty() && c_off.is_empty());
         let mut c_on = Commands::default();
         c_on.ask(Allowed::All, &["on"], json!({"on": true}).as_object().unwrap(), &dark_2d, t);
