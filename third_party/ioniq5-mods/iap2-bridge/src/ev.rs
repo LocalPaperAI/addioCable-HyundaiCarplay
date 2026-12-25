@@ -60,6 +60,9 @@ const TMP_12V_FILE: &str = "/run/iap2bt/ev-12v";
 /// Warmest part of the battery for the same panel.
 #[cfg(target_os = "linux")]
 const TMP_TEMP_MAX_FILE: &str = "/run/iap2bt/ev-temp-max";
+/// Battery heater power in W for the same panel, only there once the heater has run.
+#[cfg(target_os = "linux")]
+const TMP_HEATER_FILE: &str = "/run/iap2bt/ev-heater";
 pub const AA_EV_BIN_PATH: &str = "/run/iap2bt/aa_ev.bin";
 pub const AA_EV_DISABLED_PATH: &str = "/run/iap2bt/aa.ev_disabled";
 pub const AA_EV_FORCE_PATH: &str = "/run/iap2bt/aa.ev_force";
@@ -1747,6 +1750,7 @@ pub async fn follow_live(
     };
     let mut last_soh = tel.soh_pct;
     let mut aux = AuxPower::default();
+    let mut heater_seen = false;
     // Outlives a reopened socket, so a dead interface counts as quiet too.
     let mut last_frame: Option<Instant> = None;
     let mut last_file_soc = read_soc(TMP_SOC_FILE).or_else(|| read_soc(&soc_file));
@@ -1916,9 +1920,11 @@ pub async fn follow_live(
                                             had_soc = true;
                                             disk_fallback_deadline = None;
                                         }
+                                        heater_seen |= tel.battery_heater_w > 0;
                                         for (file, value) in [
                                             (TMP_12V_FILE, tel.aux_battery_v),
                                             (TMP_TEMP_MAX_FILE, tel.battery_temp_max_c.map(f64::from)),
+                                            (TMP_HEATER_FILE, heater_seen.then(|| f64::from(tel.battery_heater_w))),
                                         ] {
                                             match value {
                                                 Some(v) => write_soc_atomic(file, v),
@@ -1990,6 +1996,8 @@ pub async fn follow_live(
                 models.set_aux_power_w(carplay_aux_power_w(&tel));
                 let _ = std::fs::remove_file(TMP_12V_FILE);
                 let _ = std::fs::remove_file(TMP_TEMP_MAX_FILE);
+                let _ = std::fs::remove_file(TMP_HEATER_FILE);
+                heater_seen = false;
                 if fixed_soc.or(tel.soc_pct).is_some() {
                     write_aa_ev_snapshot(AA_EV_BIN_PATH, &profile, &tel, fixed_soc, fixed_range);
                 }
