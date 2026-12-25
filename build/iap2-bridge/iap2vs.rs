@@ -212,7 +212,8 @@ fn detect_ultra() -> bool {
         return false;
     }
     if Path::new("/run/iap2bt").is_dir() && Path::new("/run/iap2bt/cpaac.ids").exists() {
-        return Path::new("/run/iap2bt/cpaac.ultra").exists();
+        return Path::new("/run/iap2bt/cpaac.ultra").exists()
+            && !Path::new("/run/iap2bt/cpaac.ultra.backoff").exists();
     }
     Path::new("/rw_data/om/iap2/vs_ultra").exists()
 }

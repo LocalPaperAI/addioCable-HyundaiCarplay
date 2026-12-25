@@ -547,12 +547,12 @@ fi
 if { [ -f "$usb_root/vs-classic" ] || [ -f "$usb_root/vs-apps" ] || [ -f "$usb_root/vs-ultra" ]; } && ! has_marker deploy && ! has_marker deploy-all; then
 	mkdir -p /rw_data/om/iap2
 	if [ -f "$usb_root/vs-classic" ]; then
-		rm -f /rw_data/om/iap2/vs_ultra /rw_data/om/iap2/vs_apps /run/iap2bt/cpaac.ultra /run/iap2bt/cpaac.apps
+		rm -f /rw_data/om/iap2/vs_ultra /rw_data/om/iap2/vs_apps /run/iap2bt/cpaac.ultra /run/iap2bt/cpaac.ultra.backoff /run/iap2bt/cpaac.apps
 		: > /rw_data/om/iap2/vs_classic; open_smack /rw_data/om/iap2/vs_classic
 		[ -f /run/iap2bt/cpaac.ids ] && sed -i -e 's/,altScreen//g' -e 's/,uiSync//g' /run/iap2bt/cpaac.ids
 		log "vs-classic: Classic CarPlay Climate & Car Page mode set (Ultra theme off)"
 	elif [ -f "$usb_root/vs-apps" ]; then
-		rm -f /rw_data/om/iap2/vs_classic /rw_data/om/iap2/vs_ultra /run/iap2bt/cpaac.ultra
+		rm -f /rw_data/om/iap2/vs_classic /rw_data/om/iap2/vs_ultra /run/iap2bt/cpaac.ultra /run/iap2bt/cpaac.ultra.backoff
 		: > /rw_data/om/iap2/vs_apps; open_smack /rw_data/om/iap2/vs_apps
 		[ -f /run/iap2bt/cpaac.ids ] && sed -i -e 's/,altScreen//g' -e 's/,uiSync//g' /run/iap2bt/cpaac.ids
 		if [ -f /rw_data/om/iap2/vs_listen ] && [ -d /run/iap2bt ]; then
@@ -560,7 +560,7 @@ if { [ -f "$usb_root/vs-classic" ] || [ -f "$usb_root/vs-apps" ] || [ -f "$usb_r
 		fi
 		log "vs-apps: CarPlay Apps ('Ultra Light') mode enabled (Climate & Vehicle apps + wallpapers, no sidebar)"
 	else
-		rm -f /rw_data/om/iap2/vs_classic /rw_data/om/iap2/vs_apps /run/iap2bt/cpaac.apps
+		rm -f /rw_data/om/iap2/vs_classic /rw_data/om/iap2/vs_apps /run/iap2bt/cpaac.apps /run/iap2bt/cpaac.ultra.backoff
 		: > /rw_data/om/iap2/vs_ultra; open_smack /rw_data/om/iap2/vs_ultra
 		if [ -f /rw_data/om/iap2/vs_listen ] && [ -d /run/iap2bt ]; then
 			: > /run/iap2bt/cpaac.ultra && open_smack /run/iap2bt/cpaac.ultra
@@ -574,7 +574,7 @@ fi
 if { [ -f "$usb_root/vs-on" ] || [ -f "$usb_root/vs-off" ]; } && ! has_marker deploy && ! has_marker deploy-all; then
 	mkdir -p /rw_data/om/iap2
 	if [ -f "$usb_root/vs-off" ]; then
-		rm -f /rw_data/om/iap2/vs_listen /run/iap2bt/cpaac.vspi /run/iap2bt/cpaac.ultra /run/iap2bt/cpaac.apps
+		rm -f /rw_data/om/iap2/vs_listen /run/iap2bt/cpaac.vspi /run/iap2bt/cpaac.ultra /run/iap2bt/cpaac.ultra.backoff /run/iap2bt/cpaac.apps
 		[ ! -f /rw_data/om/iap2/dock.conf ] && rm -f /run/iap2bt/cpaac.dock
 		[ -f /run/iap2bt/cpaac.ids ] && sed -i -e 's/,vehicleStateProtocol//g' -e 's/,altScreen//g' -e 's/,uiSync//g' /run/iap2bt/cpaac.ids
 		[ -f "$VSB" ] && sh "$VSB" vs-stop
@@ -584,6 +584,7 @@ if { [ -f "$usb_root/vs-on" ] || [ -f "$usb_root/vs-off" ]; } && ! has_marker de
 	else
 		: > /rw_data/om/iap2/vs_listen; open_smack /rw_data/om/iap2/vs_listen
 		if [ -d /run/iap2bt ]; then
+			rm -f /run/iap2bt/cpaac.ultra.backoff
 			if [ -f /rw_data/om/iap2/vs_ultra ] && [ ! -f /rw_data/om/iap2/vs_classic ] && [ ! -f /rw_data/om/iap2/vs_apps ]; then
 				rm -f /run/iap2bt/cpaac.apps
 				: > /run/iap2bt/cpaac.ultra && open_smack /run/iap2bt/cpaac.ultra
@@ -595,7 +596,7 @@ if { [ -f "$usb_root/vs-on" ] || [ -f "$usb_root/vs-off" ]; } && ! has_marker de
 			fi
 			[ ! -s /run/iap2bt/cpaac.vspi ] && [ -s /rw_data/om/iap2/vspi.bplist ] && cp /rw_data/om/iap2/vspi.bplist /run/iap2bt/cpaac.vspi && open_smack /run/iap2bt/cpaac.vspi
 			if [ ! -s /rw_data/om/iap2/dock.conf ]; then
-				echo 1 > /run/iap2bt/cpaac.dock && open_smack /run/iap2bt/cpaac.dock
+				echo 0 > /run/iap2bt/cpaac.dock && open_smack /run/iap2bt/cpaac.dock
 			fi
 			if [ -f /run/iap2bt/cpaac.ids ] && grep -q '^enabledFeatures=..*' /run/iap2bt/cpaac.ids && \
 			   ! grep -q 'vehicleStateProtocol' /run/iap2bt/cpaac.ids; then
@@ -656,13 +657,14 @@ fi
 # CarPlay's rounded display corners (docs/CORNERS.md). Live and persistent: the shim reads
 # /run/iap2bt/cpaac.corners at every /info and session SETUP, so it applies at the next CarPlay
 # connection. corners-off wins over the others; corners-mask over corners-viewarea over corners-on.
-if has_marker corners-on || has_marker corners-viewarea || has_marker corners-mask || has_marker corners-off; then
+if has_marker corners-on || has_marker corners-maskonly || has_marker corners-viewarea || has_marker corners-mask || has_marker corners-off; then
 	mkdir -p /rw_data/om/iap2 /run/iap2bt
 	if has_marker corners-off; then
 		rm -f /rw_data/om/iap2/corners.conf /run/iap2bt/cpaac.corners
 		log "corners-off: removed (run + persistent) - the phone draws its own rounded corners again; reconnect CarPlay"
 	else
-		CV="masks=1"
+		CV="masks=1 viewarea=1 feature=1"
+		has_marker corners-maskonly && CV="masks=1"
 		has_marker corners-viewarea && CV="masks=1 viewarea=1"
 		has_marker corners-mask && CV="masks=1 viewarea=1 feature=1"
 		# shellcheck disable=SC2086
@@ -672,7 +674,7 @@ if has_marker corners-on || has_marker corners-viewarea || has_marker corners-ma
 		open_smack /run/iap2bt/cpaac.corners
 		log "corners: $CV written live (run + persistent) - reconnect CarPlay to apply"
 	fi
-	for m in corners-on corners-viewarea corners-mask corners-off; do consume_marker "$m"; done
+	for m in corners-on corners-maskonly corners-viewarea corners-mask corners-off; do consume_marker "$m"; done
 	# with a deploy on the same stick the setting is in place for the first boot; carry on to it
 	if has_marker deploy || has_marker deploy-all; then log "corners: a deploy is pending - continuing"; else exit 0; fi
 fi
@@ -902,7 +904,7 @@ if ( has_marker deploy || has_marker deploy-all ) && [ -d "$usb_root/iap2" ]; th
 	if [ ! -f "$usb_root/iap2/alertpcm" ] && ! has_marker alertpcm-on; then
 		rm -f /rw_data/om/iap2/alertpcm /run/iap2bt/cpaac.alertpcm
 	fi
-	for f in mode.conf display.conf display_stock margin.conf alsa.conf extra.conf sniff nosniff diag chanim_on lane_default smooth.conf delay.conf corners.conf theme.conf nohudshim ht40 vht80 no_vht band_24 apsd_on p2p_on alertpcm altopus48 altopusall no_aa_ev vspi.bplist; do
+	for f in mode.conf display.conf display_stock margin.conf alsa.conf extra.conf sniff nosniff diag chanim_on lane_default smooth.conf delay.conf corners.conf theme.conf nohudshim ht40 vht80 no_vht band_24 apsd_on p2p_on alertpcm altopus48 altopusall no_aa_ev aa_audio.conf aa_ping_log_ms model_ssid vspi.bplist; do
 		[ -f "$usb_root/iap2/$f" ] || continue
 		if [ "$f" = display.conf ] && [ ! -s "$usb_root/iap2/$f" ]; then
 			log "deploy: iap2/display.conf is empty - keeping the unit's override (clear-display removes it)"

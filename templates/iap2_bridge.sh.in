@@ -46,13 +46,23 @@ FW=/app/lib/libCarPlayAppFramework.so; CPAACLOG=$R/cpaac.log   # A=$(dirname $CP
 DLT=/usr/lib/libdlt.so.2.17.0; HUDSHIMLOG=$R/hud-shim.log
 SSID=Hyundai-CarPlay; PSK=change-me-carplay
 DEFAULT_SSID=Hyundai-CarPlay
-# Auto-name the AP SSID per vehicle model (VBTConfig.json Default Device Name). LG firmware
-# writes "Soul" there as an early-boot placeholder: trim it, treat empty/"Soul" as unknown,
-# fall back to the generic name, and re-read once the head unit has finished booting.
+# Auto-name the AP SSID from the car's custom Bluetooth "Device Name" when set in Hyundai Bluetooth
+# Settings (ioniqApp#25; opt-out: $OM/iap2/model_ssid or USB iap2_model_ssid), otherwise per vehicle
+# model (VBTConfig.json "Default Device Name"). LG firmware writes "Soul" as an early-boot placeholder:
+# trim it, treat empty/"Soul" as unknown, fall back to the generic name, and re-read once booted.
 vbt_name(){
   _vbt_raw=$(tr -d '\r\n' < /app/data/vbt/VBTConfig.json 2>/dev/null | sed -n 's/.*"Default Device Name"[^"]*"\([^"]*\)".*/\1/p' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
   case "$_vbt_raw" in ''|[Ss][Oo][Uu][Ll]) return 0 ;; esac
   printf '%s\n' "$_vbt_raw"
+}
+vbt_custom_name(){
+  [ -f "$OM/iap2/model_ssid" ] && return 0
+  for _m in $(awk '$2 ~ "^/media/usb"||$2 ~ "^/run/media"||$2 ~ "^/mnt/usb"{print $2}' /proc/mounts 2>/dev/null); do
+    [ -f "$_m/iap2_model_ssid" ] && return 0
+  done
+  _vbt_c=$(sed -n 's/.*"Device Name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' /app/data/vbt/VBTConfig.json 2>/dev/null | head -1 | tr -cd '\40-\176' | tr -d '"\\' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | cut -c1-32 | sed 's/[[:space:]]*$//')
+  case "$_vbt_c" in ''|[Ss][Oo][Uu][Ll]) return 0 ;; esac
+  printf '%s\n' "$_vbt_c"
 }
 vbt_model_ssid(){
   case "$1" in
@@ -67,7 +77,12 @@ vbt_model_ssid(){
 }
 refresh_vbt_name(){
   _vbt_name=$(vbt_name)
-  SSID=$(vbt_model_ssid "$_vbt_name")
+  _vbt_custom=$(vbt_custom_name)
+  if [ -n "$_vbt_custom" ]; then
+    SSID="$_vbt_custom"
+  else
+    SSID=$(vbt_model_ssid "$_vbt_name")
+  fi
 }
 refresh_vbt_name
 # Pre-built public releases ship PSK=__AUTO_PER_CAR_PSK__ so no two cars share a Wi-Fi password:
@@ -1471,7 +1486,17 @@ write_ids(){
   fi
   for m in $(usb_mounts); do [ -f "$m/iap2_noids" ] && { rm -f "$R/cpaac.ids"; L "receiver IDs for /info: skipped ($m/iap2_noids)"; return 0; }; done
   dev=$(tr a-f A-F < /sys/class/net/wlan0/address 2>/dev/null)
+  if [ -n "$dev" ]; then
+    if [ "$(cat "$OM/iap2/wlan0.mac" 2>/dev/null)" != "$dev" ]; then
+      mkdir -p "$OM/iap2" 2>/dev/null
+      printf '%s\n' "$dev" > "$OM/iap2/wlan0.mac.tmp" 2>/dev/null && chmod 644 "$OM/iap2/wlan0.mac.tmp" 2>/dev/null && mv -f "$OM/iap2/wlan0.mac.tmp" "$OM/iap2/wlan0.mac" 2>/dev/null
+    fi
+  elif [ -s "$OM/iap2/wlan0.mac" ]; then
+    dev=$(tr -d '\r\n ' < "$OM/iap2/wlan0.mac" 2>/dev/null | tr a-f A-F)
+  fi
   bt=$(tr -d '\r\n' < /app/data/vbt/VBTConfig.json 2>/dev/null | sed -n 's/.*"Device Address"[^"]*"\([0-9A-Fa-f:]*\)".*/\1/p' | tr a-f A-F)
+  refresh_vbt_name
+  _id_name=${_vbt_custom:-${_vbt_name:-}}
   # AirPlay receiver version the phone is told: LIVI's 950.7.1 instead of this SDK's 320.17.6 (in /info,
   # the RTSP Server header and the bridge's CarPlayStartSession); stick iap2_oldsrcvers keeps the car's
   SRCV=950.7.1
@@ -1498,15 +1523,15 @@ write_ids(){
       L "CarPlay dock edge: stock (dock.conf=stock)"
     fi
   elif [ -f "$OM/iap2/vs_listen" ] && [ -n "$ENF" ]; then
-    echo 1 > "$R/cpaac.dock"
+    echo 0 > "$R/cpaac.dock"
     chmod 644 "$R/cpaac.dock"; chsmack -a '*' "$R/cpaac.dock" 2>/dev/null
-    L "CarPlay dock edge: 1 (auto bottom dock for vehicle state)"
+    L "CarPlay dock edge: 0 (auto: bottom dock full-screen, side dock split-screen)"
   fi
   # Vehicle state (stick marker vs-on / vs-off): /info describes the car (LIVI's
   # vehicleStateProtocolInfo, vspi.bplist), the SETUP reply accepts vehicleStateProtocol and the shim
   # logs what the phone sends on its vehicle-state streams; iap2vs (start_vs) answers it with the
   # car's climate settings, heard on CAN. Nothing goes to the car.
-  rm -f "$R/cpaac.vspi" "$R/cpaac.ultra" "$R/cpaac.apps"
+  rm -f "$R/cpaac.vspi" "$R/cpaac.ultra" "$R/cpaac.ultra.backoff" "$R/cpaac.apps"
   if [ -f "$OM/iap2/vs_listen" ] && [ -n "$ENF" ]; then
     if [ -f "$OM/iap2/vs_ultra" ] && [ ! -f "$OM/iap2/vs_classic" ] && [ ! -f "$OM/iap2/vs_apps" ]; then
       : > "$R/cpaac.ultra"; chmod 644 "$R/cpaac.ultra" 2>/dev/null; chsmack -a '*' "$R/cpaac.ultra" 2>/dev/null
@@ -1528,10 +1553,13 @@ write_ids(){
   # /info extendedFeatures as LIVI's; stick iap2_noextfeat = none
   EXF=vocoderInfo,enhancedRequestCarUI
   for m in $(usb_mounts); do [ -f "$m/iap2_noextfeat" ] && { EXF=""; L "extendedFeatures: none ($m/iap2_noextfeat)"; }; done
-  printf 'deviceID=%s\nbluetoothID=%s\nsourceVersion=%s\nenabledFeatures=%s\nextendedFeatures=%s\n' "$dev" "$bt" "$SRCV" "$ENF" "$EXF" > "$R/cpaac.ids.tmp"
+  {
+    printf 'deviceID=%s\nbluetoothID=%s\nsourceVersion=%s\nenabledFeatures=%s\nextendedFeatures=%s\n' "$dev" "$bt" "$SRCV" "$ENF" "$EXF"
+    [ -n "${_id_name:-}" ] && printf 'name=%s\n' "$_id_name"
+  } > "$R/cpaac.ids.tmp"
   chmod 644 "$R/cpaac.ids.tmp" 2>/dev/null; chsmack -a '*' "$R/cpaac.ids.tmp" 2>/dev/null
   mv -f "$R/cpaac.ids.tmp" "$R/cpaac.ids"
-  L "receiver IDs for /info: deviceID=${dev:-?} bluetoothID=${bt:-?} sourceVersion=${SRCV:-stock} enabledFeatures=${ENF:-none} extendedFeatures=${EXF:-none}"
+  L "receiver IDs for /info: deviceID=${dev:-?} bluetoothID=${bt:-?} name='${_id_name:-stock}' sourceVersion=${SRCV:-stock} enabledFeatures=${ENF:-none} extendedFeatures=${EXF:-none}"
 }
 audio_down(){   # back to stock (only restarts AppProjection if the shim was bound)
   fw_bound || return 0
@@ -1573,7 +1601,15 @@ audio_bind(){
   # Without an explicit display.conf or display_stock opt-out, default 12.3" panels (IONIQ 6/5)
   # to the wired physical dimensions (292x110 mm) so UI scale and iOS Smart Display Zoom match
   # wired CarPlay; Hyundai Inster (10.25" panel) keeps the framework's 243x91 default.
-  rm -f "$R/cpaac.display" "$R/cpaac.margin" "$R/cpaac.alsa" "$R/cpaac.smooth" "$R/cpaac.delay" "$R/cpaac.corners" "$R/cpaac.theme" "$R/cpaac.alertpcm" "$R/cpaac.altopusall"
+  rm -f "$R/cpaac.display" "$R/cpaac.margin" "$R/cpaac.alsa" "$R/cpaac.smooth" "$R/cpaac.delay" "$R/cpaac.corners" "$R/cpaac.theme" "$R/cpaac.alertpcm" "$R/cpaac.altopusall" "$R/aa.audio" "$R/aa.ping_log_ms"
+  aasrc=""; [ -s "$OM/iap2/aa_audio.conf" ] && aasrc="$OM/iap2/aa_audio.conf"
+  [ -n "$aasrc" ] || for m in $(usb_mounts); do [ -s "$m/iap2_aa_audio.conf" ] && { aasrc="$m/iap2_aa_audio.conf"; break; }; done
+  if [ -n "$aasrc" ]; then cp "$aasrc" "$R/aa.audio"; chmod 666 "$R/aa.audio"; chsmack -a '*' "$R/aa.audio" 2>/dev/null
+    L "AA audio tuning from $aasrc: $(tr '\r\n' ' ' < "$R/aa.audio")"; fi
+  pmsrc=""; [ -s "$OM/iap2/aa_ping_log_ms" ] && pmsrc="$OM/iap2/aa_ping_log_ms"
+  [ -n "$pmsrc" ] || for m in $(usb_mounts); do [ -s "$m/iap2_aa_ping_log_ms" ] && { pmsrc="$m/iap2_aa_ping_log_ms"; break; }; done
+  if [ -n "$pmsrc" ]; then cp "$pmsrc" "$R/aa.ping_log_ms"; chmod 666 "$R/aa.ping_log_ms"; chsmack -a '*' "$R/aa.ping_log_ms" 2>/dev/null
+    L "AA diagnostic ping log threshold from $pmsrc: $(tr '\r\n' ' ' < "$R/aa.ping_log_ms") ms"; fi
   [ -f "$OM/iap2/alertpcm" ] && { : > "$R/cpaac.alertpcm"; chmod 644 "$R/cpaac.alertpcm"; chsmack -a '*' "$R/cpaac.alertpcm" 2>/dev/null; L "audioFormats override: cpaac.alertpcm (PCM-only on 100/alert + 101/default)"; }
   [ -f "$OM/iap2/altopusall" ] && { : > "$R/cpaac.altopusall"; chmod 644 "$R/cpaac.altopusall"; chsmack -a '*' "$R/cpaac.altopusall" 2>/dev/null; L "audioFormats override: cpaac.altopusall (16/24/48 kHz Opus on 100/alert + 101/default)"; }
   tsrc=""; [ -s "$OM/iap2/theme.conf" ] && tsrc="$OM/iap2/theme.conf"
@@ -1623,7 +1659,14 @@ audio_bind(){
   # then the stick. The shim reads the file at every connection: a change needs no reboot.
   csrc=""; [ -s "$OM/iap2/corners.conf" ] && csrc="$OM/iap2/corners.conf"
   [ -n "$csrc" ] || for m in $(usb_mounts); do [ -s "$m/iap2_corners.conf" ] && { csrc="$m/iap2_corners.conf"; break; }; done
-  if [ -n "$csrc" ]; then cp "$csrc" "$R/cpaac.corners"; chmod 666 "$R/cpaac.corners"; chsmack -a '*' "$R/cpaac.corners" 2>/dev/null
+  if [ -n "$csrc" ]; then
+    cp "$csrc" "$R/cpaac.corners"
+    if grep -q '^[[:space:]]*masks[[:space:]]*=[[:space:]]*1' "$R/cpaac.corners" 2>/dev/null && \
+       ! grep -q '^[[:space:]]*viewarea[[:space:]]*=' "$R/cpaac.corners" 2>/dev/null && \
+       ! grep -q '^[[:space:]]*feature[[:space:]]*=' "$R/cpaac.corners" 2>/dev/null; then
+      printf '\nviewarea=1\nfeature=1\n' >> "$R/cpaac.corners"
+    fi
+    chmod 666 "$R/cpaac.corners"; chsmack -a '*' "$R/cpaac.corners" 2>/dev/null
     L "display corners from $csrc: $(tr '\r\n' '  ' < "$R/cpaac.corners")"
   else
     L "display corners: stock (the phone's black rounded corners; corners.conf masks=1 asks for a square picture)"
@@ -2337,7 +2380,7 @@ connect_early=20"
   i=0; while [ $i -lt 240 ] && { [ -z "$(vbtd_pid)" ] || [ ! -s /tmp/session_appmgr.env ]; }; do sleep 0.25; i=$((i+1)); done
   L "vbtd pid $(vbtd_pid || true), session bus $([ -s /tmp/session_appmgr.env ] && echo ready || echo 'NOT ready')"
   refresh_vbt_name
-  L "vehicle model name: '${_vbt_name:-unknown/placeholder}' -> AP SSID $SSID"
+  L "vehicle model name: '${_vbt_name:-unknown/placeholder}' custom='${_vbt_custom:-none}' -> AP SSID $SSID"
   cp "$(dirname "$0")/iap2bt" "$B/iap2bt" && chmod 755 "$B/iap2bt"; chsmack -a '_' "$B/iap2bt" 2>/dev/null
   # vbtd must run the patched image BEFORE iap2bt listens - a restart later would drop the listen
   if vbtd_patched; then L "vbtd runs the patched image from its first start"
@@ -2345,11 +2388,24 @@ connect_early=20"
     patch_vbtd && restart_vbtd
   fi
   PORTS=7000; BR=""
-  case "$_vbt_name" in
-    *[Ii]nster*|*[Ii][Oo][Nn][Ii][Qq]*5*|*[Ii][Oo][Nn][Ii][Qq]*6*|*[Ee][Vv]6*|*[Ii]30*|*[Ee]lantra*|*[Aa]vante*)
-      for _cf in "$BOOTC" "$BOOTAP"; do
-        [ -s "$_cf" ] || continue
-        if AWK_SSID="$SSID" awk '
+  _ap_override=""
+  for _m in $(usb_mounts); do
+    [ -f "$_m/iap2_ap.txt" ] && grep -q '^ssid=' "$_m/iap2_ap.txt" 2>/dev/null && { _ap_override=1; break; }
+  done
+  if [ -z "$_ap_override" ] && { [ -n "${_vbt_custom:-}" ] || [ -n "${_vbt_name:-}" ]; }; then
+    for _cf in "$BOOTC" "$BOOTAP"; do
+      [ -s "$_cf" ] || continue
+      if [ -n "${_vbt_custom:-}" ]; then
+        AWK_SSID="$SSID" awk '
+          /^ssid=/ { print "ssid=" ENVIRON["AWK_SSID"]; next }
+          /^[[:space:]]*ssid="/ {
+            match($0, /^[[:space:]]*/)
+            print substr($0, 1, RLENGTH) "ssid=\"" ENVIRON["AWK_SSID"] "\""; next
+          }
+          { print }
+        ' "$_cf" > "$_cf.tmp" 2>/dev/null
+      else
+        AWK_SSID="$SSID" awk '
           /^ssid=(IONIQ[56]|Ioniq[56]|Inster|EV6|i30|Elantra|Hyundai)-CarPlay$/ {
             print "ssid=" ENVIRON["AWK_SSID"]; next
           }
@@ -2358,15 +2414,16 @@ connect_early=20"
             print substr($0, 1, RLENGTH) "ssid=\"" ENVIRON["AWK_SSID"] "\""; next
           }
           { print }
-        ' "$_cf" > "$_cf.tmp" 2>/dev/null && [ -s "$_cf.tmp" ]; then
-          chmod 600 "$_cf.tmp" 2>/dev/null || true
-          mv -f "$_cf.tmp" "$_cf" 2>/dev/null || rm -f "$_cf.tmp"
-        else
-          rm -f "$_cf.tmp"
-        fi
-      done
-      ;;
-  esac
+        ' "$_cf" > "$_cf.tmp" 2>/dev/null
+      fi
+      if [ -s "$_cf.tmp" ]; then
+        chmod 600 "$_cf.tmp" 2>/dev/null || true
+        mv -f "$_cf.tmp" "$_cf" 2>/dev/null || rm -f "$_cf.tmp"
+      else
+        rm -f "$_cf.tmp"
+      fi
+    done
+  fi
   if [ -s "$BOOTC" ]; then
     cp "$BOOTC" "$CONF"; chmod 600 "$CONF"
     sed -i '/^mode=/d; /^connect_after_bt=/d; /^connect_early=/d' "$CONF" 2>/dev/null

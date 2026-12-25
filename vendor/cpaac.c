@@ -714,7 +714,7 @@ static void load_srcvers(void)
 
 static void fix_ids(void *info)
 {
-	char buf[256] = {0}, dev[18], bt[18];
+	char buf[384] = {0}, dev[18], bt[18];
 	int fd = open(IDS_FILE, O_RDONLY | O_CLOEXEC);
 	if (fd < 0) return;
 	(void)!read(fd, buf, sizeof buf - 1);
@@ -758,6 +758,25 @@ static void fix_ids(void *info)
 		}
 		if (arr) rel(arr);
 		if (k) rel(k);
+	}
+	const char *nm = strstr(buf, "\nname=");
+	if (nm) nm += 6;
+	else if (strncmp(buf, "name=", 5) == 0) nm = buf + 5;
+	size_t nmn = nm ? strcspn(nm, "\r\n") : 0;
+	if (nmn > 0 && nmn < 64) {
+		char vname[64];
+		memcpy(vname, nm, nmn), vname[nmn] = 0;
+		void *k = str(NULL, "name", 0x08000100), *v = str(NULL, vname, 0x08000100);
+		if (k && v) {
+			set(info, k, v);
+			static char said_name[64];
+			if (strcmp(said_name, vname) != 0) {
+				snprintf(said_name, sizeof said_name, "%s", vname);
+				L("ids: name -> %s", vname);
+			}
+		}
+		if (k) rel(k);
+		if (v) rel(v);
 	}
 	/* extendedFeatures: LIVI's /info always has [vocoderInfo, enhancedRequestCarUI], this SDK none;
 	 * "extendedFeatures=a,b" in IDS_FILE (the script's default; stick iap2_noextfeat = empty) */
@@ -883,6 +902,7 @@ EXPORT int32_t TXTRecordSetValue(void *txt, const char *key, uint8_t len, const 
  * vehicleStateProtocol to enabledFeatures then. Removing VS_INFO turns it off live. */
 #define VS_INFO CPAAC_RUNDIR "/cpaac.vspi"
 #define ULTRA_FLAG CPAAC_RUNDIR "/cpaac.ultra"
+#define ULTRA_BACKOFF_FLAG CPAAC_RUNDIR "/cpaac.ultra.backoff"
 #define RHD_FLAG CPAAC_RUNDIR "/cpaac.rhd"
 #define VS_DUMP CPAAC_RUNDIR "/vs-%d.bin"
 #define VS_DUMP_MAX (1u << 20)
@@ -911,6 +931,7 @@ static int vs_on(void)
 			__atomic_store_n(&g_ultra_backoff, 0, __ATOMIC_RELEASE);
 			g_vs_rapid_fails = 0;
 			g_ultra_rapid_fails = 0;
+			(void)unlink(ULTRA_BACKOFF_FLAG);
 		}
 		return 0;
 	}
@@ -920,11 +941,23 @@ static int vs_effective(void)
 {
 	return !disabled() && vs_on() && !__atomic_load_n(&g_vs_backoff, __ATOMIC_ACQUIRE);
 }
-static int ultra_on(void) { return vs_effective() && access(ULTRA_FLAG, R_OK) == 0; }
+static int ultra_on(void)
+{
+	if (!vs_effective() || access(ULTRA_FLAG, R_OK) != 0) {
+		if (__atomic_load_n(&g_ultra_backoff, __ATOMIC_ACQUIRE)) {
+			__atomic_store_n(&g_ultra_backoff, 0, __ATOMIC_RELEASE);
+			g_ultra_rapid_fails = 0;
+			(void)unlink(ULTRA_BACKOFF_FLAG);
+		}
+		return 0;
+	}
+	return 1;
+}
 static int ultra_effective(void)
 {
 	return ultra_on() &&
 	       !__atomic_load_n(&g_ultra_backoff, __ATOMIC_ACQUIRE) &&
+	       access(ULTRA_BACKOFF_FLAG, F_OK) != 0 &&
 	       __atomic_load_n(&g_phone_uisync, __ATOMIC_ACQUIRE) != 0;
 }
 
@@ -1154,18 +1187,27 @@ static void vs_patch_rhd_plist(void *plist, int rhd)
 /* ---- the CarPlay dock's edge ----
  * DOCK_CONF (stick marker dock-bottom) holds LIVI's viewAreaStatusBarEdge: 0 automatic, 1 bottom, 2 side.
  * iOS shows the temperatures in the dock only when it is at the bottom, and this SDK sends no viewAreas at
- * all (side dock). The main display gets one view area, the whole screen (LIVI info.rs area(), as
- * CarPlay Ultra-Lite sends it). Works without the vehicle state; without the file /info is as before. */
-static void dock_info(void *info, int edge)
+ * all (side dock). However, in Hyundai Split-Screen mode (1280x720, w <= 1360), iOS's horizontal dual-zone
+ * climate bottom bar requires > 1380 px and collides inside 1280 px (#68): when edge == 0 (Auto), resolve
+ * Split-Screen (w <= 1360) with vehicleStateProtocol to edge = 2 (Side dock) and Full-Screen (w > 1360)
+ * with vehicleStateProtocol to edge = 1 (Bottom climate dock). */
+static void dock_info(void *info, int edge, int vs)
 {
-	static int said;
+	static int said = -1;
 	struct cfl c;
 	const void *ds = cfl_load(&c) ? cfl_displays(&c, info) : NULL;
 	const void *d = ds ? c.at(ds, 0) : NULL;
 	int64_t w = d ? cfl_num(&c, d, "widthPixels") : 0, h = d ? cfl_num(&c, d, "heightPixels") : 0;
 	if (w <= 0 || h <= 0 || cfl_get(&c, d, "viewAreas")) {
-		if (!said++) L("dock: /info display %s - left as is", d && w > 0 && h > 0 ? "already has viewAreas" : "not understood");
+		if (said == -1) {
+			said = -2;
+			L("dock: /info display %s - left as is", d && w > 0 && h > 0 ? "already has viewAreas" : "not understood");
+		}
 		return;
+	}
+	int eff_edge = edge;
+	if (eff_edge == 0 && vs) {
+		eff_edge = (w <= 1360) ? 2 : 1;
 	}
 	void *copy = c.mdcopy(NULL, 0, d), *area = cfl_dict(&c), *safe = cfl_dict(&c), *areas = cfl_arr(&c),
 	     *none = cfl_arr(&c), *out = cfl_arr(&c);
@@ -1175,9 +1217,10 @@ static void dock_info(void *info, int edge)
 			cfl_int(&c, boxes[i], "widthPixels", w), cfl_int(&c, boxes[i], "heightPixels", h);
 			cfl_int(&c, boxes[i], "originXPixels", 0), cfl_int(&c, boxes[i], "originYPixels", 0);
 		}
-		cfl_set(&c, safe, "drawUIOutsideSafeArea", *c.no);
+		int has_cm = (cfl_get(&c, copy, "cornerMasks") == *c.yes);
+		cfl_set(&c, safe, "drawUIOutsideSafeArea", has_cm ? *c.yes : *c.no);
 		cfl_set(&c, area, "safeArea", safe);
-		cfl_int(&c, area, "viewAreaStatusBarEdge", edge);
+		cfl_int(&c, area, "viewAreaStatusBarEdge", eff_edge);
 		cfl_set(&c, area, "viewAreaTransitionControl", *c.no);
 		cfl_set(&c, area, "viewAreaSupportsFocusTransfer", *c.no);
 		c.add(areas, area);
@@ -1188,7 +1231,12 @@ static void dock_info(void *info, int edge)
 		c.add(out, copy);
 		for (long i = 1; i < c.count(ds); i++) c.add(out, c.at(ds, i));
 		cfl_set(&c, info, "displays", out);
-		if (!said++) L("dock: view area %lldx%lld added to /info, edge %d (0 auto, 1 bottom, 2 side)", (long long)w, (long long)h, edge);
+		int state = ((int)(w & 0xfff) << 5) | ((eff_edge & 0x7) << 2) | (has_cm ? 2 : 0) | 1;
+		if (said != state) {
+			said = state;
+			L("dock: view area %lldx%lld added to /info, edge %d (cfg %d: 0 auto, 1 bottom, 2 side; cornerMasks=%d)",
+			  (long long)w, (long long)h, eff_edge, edge, has_cm);
+		}
 	}
 	void *const all[] = {copy, area, safe, areas, none, out};
 	for (unsigned i = 0; i < sizeof all / sizeof *all; i++)
@@ -1404,7 +1452,7 @@ EXPORT void *AirPlayCopyServerInfo(void *a, void *b, void *c, void *d, void *e, 
 	if (info && !disabled()) fix_ids(info);
 	int edge = info && !disabled() ? dock_edge() : -1;
 	if (edge < 0 && ultra) edge = 2; /* Side dock default so Center_Display has viewAreas when SETUP enables viewAreas (#62) */
-	if (edge >= 0) dock_info(info, edge);
+	if (edge >= 0) dock_info(info, edge, vs);
 	if (ultra) ultra_info(info);
 	if (vs) vs_info(info, ultra, info_rhd), vs_panels(info, ultra);
 	/* with the ~50 kB description in it, one dump is enough */
@@ -1769,6 +1817,12 @@ static void end_tracked_session(void *session, const char *why)
 			if (was_ultra && !__atomic_load_n(&g_ultra_backoff, __ATOMIC_ACQUIRE)) {
 				if (++g_ultra_rapid_fails >= 2) {
 					__atomic_store_n(&g_ultra_backoff, 1, __ATOMIC_RELEASE);
+					int bfd = open(ULTRA_BACKOFF_FLAG, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+					if (bfd >= 0) {
+						(void)fchmod(bfd, 0644);
+						(void)fsetxattr(bfd, "security.SMACK64", "*", 1, 0);
+						close(bfd);
+					}
 					L("ultra: %d rapid teardowns (<8 s, last %.0f ms) - auto-falling back to Classic vehicleStateProtocol",
 					  g_ultra_rapid_fails, dur);
 				}
@@ -1796,6 +1850,9 @@ static void end_tracked_session(void *session, const char *why)
 		cpaac_reset_screen_take_state();
 		tun_send(3, NULL, 0);
 		L("tunnel: session ended via %s (%lu in, %lu out, %lu failed)", why, g_tun_in, g_tun_out, g_tun_fail);
+	} else if (had_setup) {
+		tun_send(4, NULL, 0);
+		L("tunnel: session torn down during SETUP before startSession via %s", why);
 	}
 }
 
@@ -2027,7 +2084,9 @@ static void enable_features(void *session, const void *request, void **response)
 		/* Default to iAPChannel even if cpaac.ids is momentarily being refreshed at boot */
 		snprintf(want, sizeof want, "iAPChannel");
 	}
-	int ultra_cfg = ultra_on() && !__atomic_load_n(&g_ultra_backoff, __ATOMIC_ACQUIRE);
+	int ultra_cfg = ultra_on() &&
+			!__atomic_load_n(&g_ultra_backoff, __ATOMIC_ACQUIRE) &&
+			access(ULTRA_BACKOFF_FLAG, F_OK) != 0;
 	void *(*str)(void *, const char *, uint32_t) = (void *(*)(void *, const char *, uint32_t))dlsym(RTLD_DEFAULT, "CFStringCreateWithCString");
 	const void *(*get)(const void *, const void *) = (const void *(*)(const void *, const void *))dlsym(RTLD_DEFAULT, "CFDictionaryGetValue");
 	void (*set)(void *, const void *, const void *) = (void (*)(void *, const void *, const void *))dlsym(RTLD_DEFAULT, "CFDictionarySetValue");
@@ -4312,9 +4371,9 @@ static void *np_proxy_thread(void *arg)
 static void hexlog(const char *tag, const void *p, size_t n)
 {
 	static const char x[] = "0123456789abcdef";
-	/* Keep formatted line well under Lv()'s 512-byte buffer to avoid mid-byte truncation */
-	char h[2 * 192 + 1];
-	size_t k = n > 192 ? 192 : n;
+	/* Keep formatted line compact (64 B = full /tmp/iAp2Socket header) so artwork never floods cpaac.log */
+	char h[2 * 64 + 1];
+	size_t k = n > 64 ? 64 : n;
 	for (size_t i = 0; i < k; i++) {
 		unsigned char b = ((const unsigned char *)p)[i];
 		h[2 * i] = x[b >> 4], h[2 * i + 1] = x[b & 15];

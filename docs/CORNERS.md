@@ -38,9 +38,11 @@ the SDK has appended the display entry, the shim adds to that entry, depending o
 
 | Key | Effect |
 |---|---|
-| `masks=1` | `cornerMasks` = true on the display entry. This is the fix. |
-| `viewarea=1` | Also `viewAreas` = one area covering the whole display, no `safeArea`, and `initialViewArea` = 0 (unless `cpaac.dock` is active, in which case `dock_info` supplies the dock-aware view area while preserving `cornerMasks` = true); the session SETUP reply accepts the phone's `viewAreas` feature. Needs `masks=1`. |
-| `feature=1` | The session SETUP reply also accepts the phone's `cornerMasks` feature (the phone then sends its mask PNG; nothing here draws it). Needs `masks=1`. |
+| `masks=1` | `cornerMasks` = true on the display entry (and `drawUIOutsideSafeArea` = true when `dock_info` builds a dock-aware `safeArea`, `#68`). |
+| `viewarea=1` | Also `viewAreas` = one area covering the whole display, no `safeArea`, and `initialViewArea` = 0 (unless `cpaac.dock` is active, in which case `dock_info` supplies the dock-aware view area while preserving `cornerMasks` = true and `drawUIOutsideSafeArea` = true); the session SETUP reply accepts the phone's `viewAreas` feature. Needs `masks=1`. |
+| `feature=1` | The session SETUP reply also accepts the phone's `cornerMasks` feature (the phone then sends its mask PNG; nothing here draws it, leaving the unclipped rectangular video frame). Needs `masks=1`. |
+
+> **Default since `v1.2.44` (`#68`):** Both `corners-on` and the **Square Corners** toggle in **IONIQ Control (`v2.8.17+`)** automatically enable the full 3-key combination (`masks=1`, `viewarea=1`, `feature=1`) so iOS delivers an unclipped rectangular frame across both standard and Climate/Split-Screen view-area configurations. Use `corners-maskonly` if you specifically want to test `masks=1` alone.
 
 Nothing is written unless the file says `masks=1`, the kill switch `cpaac.off` is absent, and
 every object has the type the SDK source says it has. The file is read at every `/info` and

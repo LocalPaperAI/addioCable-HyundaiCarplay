@@ -69,10 +69,18 @@
 
 /* Stock GAL PeriodicPingChecker uses a 3000 ms wired-USB single-ping timeout with gettimeofday().
  * Over 5 GHz Wi-Fi (Android background scans + BCM4359 BT/Wi-Fi coexistence), widen to 15000 ms
- * on CLOCK_MONOTONIC unless /run/iap2bt/aa.stock_ping is present. */
+ * on CLOCK_MONOTONIC unless /run/iap2bt/aa.stock_ping is present.
+ * Independently of the disconnect timeout, log elevated ping RTTs >= 200 ms (or /run/iap2bt/aa.ping_log_ms)
+ * and >= 400 ms :5288 RX gaps with full kernel TCP_INFO stats for Wi-Fi scan diagnostics (#61). */
+#define AAW_PING_DIAG_LOG_MS      200L
 #define AAW_PING_WIRED_TIMEOUT_MS 3000L
 #define AAW_PING_WIFI_TIMEOUT_MS  15000L
 #define AAW_TCP_RCVTIMEO_SEC      300
+#define AAW_PING_LOG_MS_FILE      CPAAC_RUNDIR "/aa.ping_log_ms"
+#define AAW_AUDIO_RUN_CONF        CPAAC_RUNDIR "/aa.audio"
+#define AAW_AUDIO_PERSIST_CONF    "/rw_data/om/iap2/aa_audio.conf"
+#define AAW_PREBUF_DEFAULT_FRAMES 36
+#define AAW_ALSABUF_DEFAULT_MS    500
 
 /* ---- Global state for QTimer / TCP / VideoSink / EV Sensor interposers ---- */
 static int g_aaw_want_capture = 0;
@@ -211,7 +219,9 @@ enum {
 static pthread_mutex_t g_aaw_flags_mu = PTHREAD_MUTEX_INITIALIZER;
 static double g_aaw_flags_ms = 0.0;
 static uint32_t g_aaw_flags_mask = 0;
+static long g_aaw_ping_diag_ms = AAW_PING_DIAG_LOG_MS;
 static int g_aaw_flags_init = 0;
+static int read_small_file(const char *path, char *buf, size_t cap);
 
 static uint32_t aaw_flags_get(void)
 {
@@ -232,6 +242,14 @@ static uint32_t aaw_flags_get(void)
 		if (access(CPAAC_RUNDIR "/aa.stock_rcvtimeo", F_OK) == 0) m |= AAW_F_STOCK_RCVTIMEO;
 		if (access(CPAAC_RUNDIR "/aa.stock_rcvbuf", F_OK) == 0) m |= AAW_F_STOCK_RCVBUF;
 		if (access(AAW_PDK15_FLAG, F_OK) == 0) m |= AAW_F_PDK15;
+		long pms = AAW_PING_DIAG_LOG_MS;
+		char pbuf[32];
+		if (read_small_file(AAW_PING_LOG_MS_FILE, pbuf, sizeof(pbuf)) == 0 && pbuf[0]) {
+			char *endp = NULL;
+			long v = strtol(pbuf, &endp, 10);
+			if (endp != pbuf && v >= 20L && v <= 15000L) pms = v;
+		}
+		g_aaw_ping_diag_ms = pms;
 		g_aaw_flags_mask = m;
 		g_aaw_flags_ms = now;
 		g_aaw_flags_init = 1;
@@ -239,6 +257,15 @@ static uint32_t aaw_flags_get(void)
 	uint32_t out = g_aaw_flags_mask;
 	pthread_mutex_unlock(&g_aaw_flags_mu);
 	return out;
+}
+
+static long aaw_ping_diag_threshold_ms(void)
+{
+	(void)aaw_flags_get();
+	pthread_mutex_lock(&g_aaw_flags_mu);
+	long v = g_aaw_ping_diag_ms;
+	pthread_mutex_unlock(&g_aaw_flags_mu);
+	return v;
 }
 
 static int aaw_diag_enabled(void)
@@ -1108,10 +1135,37 @@ static void close_aa_rx_seq(int *rx_fd)
 typedef int (*SetsockoptFn)(int, int, int, const void *, socklen_t);
 static SetsockoptFn real_setsockopt_fn(void);
 
+static void format_aa_tcp_info(int tfd, char *out, size_t cap)
+{
+	if (!out || cap == 0) return;
+	out[0] = '\0';
+#ifdef TCP_INFO
+	if (tfd >= 0 && is_aa_5288_sock(tfd)) {
+		struct tcp_info ti;
+		memset(&ti, 0, sizeof(ti));
+		socklen_t tilen = sizeof(ti);
+		if (getsockopt(tfd, IPPROTO_TCP, TCP_INFO, &ti, &tilen) == 0 &&
+		    tilen >= offsetof(struct tcp_info, tcpi_total_retrans) + sizeof(uint32_t)) {
+			snprintf(out, cap,
+				 " [retrans=%u total_retrans=%u lost=%u sacked=%u unacked=%u backoff=%u rto_ms=%u srtt_ms=%u rttvar_ms=%u cwnd=%u last_data_rx_ms=%u last_ack_rx_ms=%u]",
+				 (unsigned)ti.tcpi_retransmits, (unsigned)ti.tcpi_total_retrans,
+				 (unsigned)ti.tcpi_lost, (unsigned)ti.tcpi_sacked,
+				 (unsigned)ti.tcpi_unacked, (unsigned)ti.tcpi_backoff,
+				 (unsigned)(ti.tcpi_rto / 1000u), (unsigned)(ti.tcpi_rtt / 1000u),
+				 (unsigned)(ti.tcpi_rttvar / 1000u), (unsigned)ti.tcpi_snd_cwnd,
+				 (unsigned)ti.tcpi_last_data_recv, (unsigned)ti.tcpi_last_ack_recv);
+		}
+	}
+#else
+	(void)tfd;
+#endif
+}
+
 /* Zero-ioctl kernel TCP_INFO heartbeat for iap2bt: advances /run/iap2bt/aa.rx_seq once per second
  * while :5288 is actively receiving Wi-Fi frames with 0 TCP retransmits, so iap2bt never needs to
  * spawn `wl -i wlan0 assoclist` (PCIe dongle ioctl) every second during active streaming (#61).
- * Also re-asserts Linux one-shot TCP_QUICKACK on :5288 at 1 Hz. */
+ * Also re-asserts Linux one-shot TCP_QUICKACK on :5288 at 1 Hz and logs >= 400 ms RX silence gaps
+ * or TCP retransmission increments (catching off-channel phone Wi-Fi scans between 1 s pings). */
 static void poll_aa_rx_heartbeat(int *rx_fd, uint64_t *rx_seq)
 {
 	int tfd = __atomic_load_n(&g_aa_tcp_fd, __ATOMIC_ACQUIRE);
@@ -1128,7 +1182,31 @@ static void poll_aa_rx_heartbeat(int *rx_fd, uint64_t *rx_seq)
 	memset(&ti, 0, sizeof(ti));
 	socklen_t tilen = sizeof(ti);
 	if (getsockopt(tfd, IPPROTO_TCP, TCP_INFO, &ti, &tilen) == 0 &&
-	    tilen >= offsetof(struct tcp_info, tcpi_last_ack_recv) + sizeof(uint32_t)) {
+	    tilen >= offsetof(struct tcp_info, tcpi_total_retrans) + sizeof(uint32_t)) {
+		static int prev_fd = -1;
+		static uint32_t prev_tot_retrans = 0;
+		static unsigned int gap_logs = 0;
+		if (tfd != prev_fd) {
+			prev_fd = tfd;
+			prev_tot_retrans = ti.tcpi_total_retrans;
+		}
+		uint32_t d_retrans = (ti.tcpi_total_retrans >= prev_tot_retrans)
+			? (ti.tcpi_total_retrans - prev_tot_retrans) : ti.tcpi_total_retrans;
+		prev_tot_retrans = ti.tcpi_total_retrans;
+		if (ti.tcpi_state == TCP_ESTABLISHED &&
+		    (ti.tcpi_last_data_recv >= 400u || ti.tcpi_retransmits > 0u || d_retrans > 0u)) {
+			unsigned int n = ++gap_logs;
+			if (aaw_diag_enabled() || n <= 60u || (n % 20u) == 0u) {
+				cpaac_log_ext("aaw-tcp: :5288 Wi-Fi stall/retrans (#%u, +retrans=%u) [retrans=%u total_retrans=%u lost=%u sacked=%u unacked=%u backoff=%u rto_ms=%u srtt_ms=%u rttvar_ms=%u cwnd=%u last_data_rx_ms=%u last_ack_rx_ms=%u]",
+					      n, (unsigned)d_retrans,
+					      (unsigned)ti.tcpi_retransmits, (unsigned)ti.tcpi_total_retrans,
+					      (unsigned)ti.tcpi_lost, (unsigned)ti.tcpi_sacked,
+					      (unsigned)ti.tcpi_unacked, (unsigned)ti.tcpi_backoff,
+					      (unsigned)(ti.tcpi_rto / 1000u), (unsigned)(ti.tcpi_rtt / 1000u),
+					      (unsigned)(ti.tcpi_rttvar / 1000u), (unsigned)ti.tcpi_snd_cwnd,
+					      (unsigned)ti.tcpi_last_data_recv, (unsigned)ti.tcpi_last_ack_recv);
+			}
+		}
 		if (ti.tcpi_state == TCP_ESTABLISHED &&
 		    ti.tcpi_retransmits == 0 &&
 		    ti.tcpi_backoff == 0 &&
@@ -1592,26 +1670,21 @@ static long aaw_hook_ppc_checkTimeout(void *self, long rtt, long sent_ts)
 	if (!fn) return 0L;
 
 	if (aaw_ping_fix_enabled()) {
+		long diag_ms = aaw_ping_diag_threshold_ms();
 		if (rtt < 0) {
 			rtt = 0;
-		} else if (rtt > AAW_PING_WIRED_TIMEOUT_MS) {
-			char ti_buf[144] = "";
-#ifdef TCP_INFO
-			int tfd = __atomic_load_n(&g_aa_tcp_fd, __ATOMIC_ACQUIRE);
-			if (tfd >= 0 && is_aa_5288_sock(tfd)) {
-				struct tcp_info ti;
-				memset(&ti, 0, sizeof(ti));
-				socklen_t tilen = sizeof(ti);
-				if (getsockopt(tfd, IPPROTO_TCP, TCP_INFO, &ti, &tilen) == 0 &&
-				    tilen >= offsetof(struct tcp_info, tcpi_total_retrans) + sizeof(uint32_t)) {
-					snprintf(ti_buf, sizeof(ti_buf),
-						 " [retrans=%u total_retrans=%u backoff=%u rto_ms=%u srtt_ms=%u unacked=%u]",
-						 (unsigned)ti.tcpi_retransmits, (unsigned)ti.tcpi_total_retrans,
-						 (unsigned)ti.tcpi_backoff, (unsigned)(ti.tcpi_rto / 1000u),
-						 (unsigned)(ti.tcpi_rtt / 1000u), (unsigned)ti.tcpi_unacked);
-				}
+		} else if (rtt >= diag_ms && rtt <= AAW_PING_WIRED_TIMEOUT_MS) {
+			static unsigned int diag_logs = 0;
+			unsigned int n = __atomic_add_fetch(&diag_logs, 1, __ATOMIC_RELAXED);
+			if (aaw_diag_enabled() || n <= 60u || (n % 20u) == 0u) {
+				char ti_buf[240] = "";
+				format_aa_tcp_info(__atomic_load_n(&g_aa_tcp_fd, __ATOMIC_ACQUIRE), ti_buf, sizeof(ti_buf));
+				cpaac_log_ext("aaw-ping: elevated Wi-Fi ping RTT=%ld ms (>= %ld ms diag threshold, #%u)%s",
+					      rtt, diag_ms, n, ti_buf);
 			}
-#endif
+		} else if (rtt > AAW_PING_WIRED_TIMEOUT_MS) {
+			char ti_buf[240] = "";
+			format_aa_tcp_info(__atomic_load_n(&g_aa_tcp_fd, __ATOMIC_ACQUIRE), ti_buf, sizeof(ti_buf));
 			if (rtt <= AAW_PING_WIFI_TIMEOUT_MS) {
 				static unsigned int spike_logs = 0;
 				unsigned int n = __atomic_add_fetch(&spike_logs, 1, __ATOMIC_RELAXED);
@@ -1710,9 +1783,9 @@ static void aaw_hook_lvs_addSupportedConfigurations(
 
 	if (__atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE) &&
 	    (aaw_flags_get() & (AAW_F_OFF | AAW_F_STOCK_UNACKED)) == 0 &&
-	    max_unacked > 0 && max_unacked < 16) {
-		cpaac_log_ext("aaw: increased VideoSink maxUnacked %d -> 16 for 60 FPS Wi-Fi streaming", max_unacked);
-		max_unacked = 16;
+	    max_unacked > 0 && max_unacked < 64) {
+		cpaac_log_ext("aaw: increased VideoSink maxUnacked %d -> 64 for 60 FPS Wi-Fi streaming", max_unacked);
+		max_unacked = 64;
 	}
 	fn(self, max_unacked, screens);
 }
@@ -1747,9 +1820,9 @@ int _ZN9VideoSink25addSupportedConfigurationEiiiiiiii(
 	    (aaw_flags_get() & (AAW_F_OFF | AAW_F_STOCK_UNACKED)) == 0) {
 		int32_t *p_max_unacked = (int32_t *)((unsigned char *)video_sink + 0x20);
 		int32_t cur = *p_max_unacked;
-		if (cur >= 1 && cur < 16) {
-			*p_max_unacked = 16;
-			cpaac_log_ext("aaw: increased VideoSink maxUnacked %d -> 16 for 60 FPS Wi-Fi streaming (VideoSink)",
+		if (cur >= 1 && cur < 64) {
+			*p_max_unacked = 64;
+			cpaac_log_ext("aaw: increased VideoSink maxUnacked %d -> 64 for 60 FPS Wi-Fi streaming (VideoSink)",
 				      (int)cur);
 		}
 	}
@@ -1840,12 +1913,45 @@ static void aap_track_audio_pipe(void *pipe)
 	pthread_mutex_unlock(&g_aap_gst_mu);
 }
 
-/* Stock AudioPlayer::startPipeline (libAAPMediaFramework.so 0xb38d) caps appsrc `max-bytes` at
- * 200,000 B (~1.04 s of 48 kHz 16-bit stereo PCM). Over Wi-Fi with AudioSink maxUnacked=16, appsrc
- * prematurely hits `enough-data` -> `stopFeed`, backing incoming frames up in `AudioPlayer::m_frameList`
- * where > 3 frames triggers redundant `gst_element_set_state(PLAYING)` lock stalls on the shared
- * :5288 Video+Audio reader thread and > 40 frames triggers `_M_clear()` (0.5-1.0 s audio dropout, #61).
- * Widen appsrc `max-bytes` to 1,048,576 B (~5.4 s) so `pushFrame` drains bursts immediately. */
+static void aaw_read_audio_tuning(int *out_prebuf_frames, int *out_alsabuf_ms)
+{
+	int prebuf = AAW_PREBUF_DEFAULT_FRAMES;
+	int alsabuf = AAW_ALSABUF_DEFAULT_MS;
+	const char * const paths[2] = { AAW_AUDIO_RUN_CONF, AAW_AUDIO_PERSIST_CONF };
+	for (int p = 0; p < 2; p++) {
+		FILE *f = fopen(paths[p], "r");
+		if (!f) continue;
+		char line[128];
+		while (fgets(line, sizeof(line), f)) {
+			trim_right(line);
+			char *eq = strchr(line, '=');
+			if (!eq) continue;
+			*eq = '\0';
+			char *k = line, *v = eq + 1;
+			while (*k == ' ' || *k == '\t') k++;
+			trim_right(k);
+			while (*v == ' ' || *v == '\t') v++;
+			char *endp = NULL;
+			long val = strtol(v, &endp, 10);
+			if (endp == v) continue;
+			if (strcmp(k, "prebuf_frames") == 0 && val >= 4L && val <= 120L) {
+				prebuf = (int)val;
+			} else if (strcmp(k, "alsabuf_ms") == 0 && val >= 100L && val <= 1000L) {
+				alsabuf = (int)val;
+			}
+		}
+		fclose(f);
+		break;
+	}
+	if (out_prebuf_frames) *out_prebuf_frames = prebuf;
+	if (out_alsabuf_ms) *out_alsabuf_ms = alsabuf;
+}
+
+/* Stock AudioPlayer::startPipeline (libAAPMediaFramework.so 0xb38d / 0xb4e9) caps appsrc `max-bytes`
+ * at 200,000 B (~1.04 s of 48 kHz 16-bit stereo PCM) and leaves `alsasink` ([self+0x100]) at its
+ * 200 ms default `buffer-time`. Widen appsrc `max-bytes` to 2,097,152 B (~10.9 s) and `alsasink`
+ * `buffer-time` to 500 ms (configurable via `alsabuf_ms` in aa_audio.conf) so 2.0 s Wi-Fi 6E/7
+ * tri-band background scans drain smoothly without ALSA ringbuffer underrun (#61). */
 static int aaw_hook_ap_startPipeline(void *self)
 {
 	ApStartPipeFn fn = __atomic_load_n(&g_real_ap_start_pipe, __ATOMIC_ACQUIRE);
@@ -1864,13 +1970,21 @@ static int aaw_hook_ap_startPipeline(void *self)
 		aap_track_audio_pipe(pipe);
 		if (aaw_gst_fix_enabled()) {
 			void *appsrc = *(void * const *)((const char *)self + 0xf8);
+			void *alsasink = *(void * const *)((const char *)self + 0x100);
 			GObjectSetFn gset = aaw_get_g_object_set();
+			int alsabuf_ms = AAW_ALSABUF_DEFAULT_MS;
+			aaw_read_audio_tuning(NULL, &alsabuf_ms);
 			if (appsrc != NULL && gset != NULL) {
-				gset(appsrc, "max-bytes", (uint64_t)1048576ULL, (const char *)NULL);
-				static int logged = 0;
-				if (!__atomic_exchange_n(&logged, 1, __ATOMIC_ACQ_REL)) {
-					cpaac_log_ext("aaw-gst: widened AudioPlayer appsrc max-bytes 200000 -> 1048576 B");
-				}
+				gset(appsrc, "max-bytes", (uint64_t)2097152ULL, (const char *)NULL);
+			}
+			if (ptr_plausible(alsasink) && gset != NULL) {
+				int64_t buf_us = (int64_t)alsabuf_ms * 1000LL;
+				gset(alsasink, "buffer-time", buf_us, (const char *)NULL);
+			}
+			static int logged = 0;
+			if (!__atomic_exchange_n(&logged, 1, __ATOMIC_ACQ_REL)) {
+				cpaac_log_ext("aaw-gst: widened AudioPlayer appsrc max-bytes 200000 -> 2097152 B + alsasink buffer-time -> %d ms",
+					      alsabuf_ms);
 			}
 		}
 	}
@@ -2249,17 +2363,21 @@ static void install_aap_audio_patches(void)
 		0x76, 0x39
 	};
 
+	int prebuf_frames = AAW_PREBUF_DEFAULT_FRAMES;
+	aaw_read_audio_tuning(&prebuf_frames, NULL);
+	uint8_t prebuf_imm = (uint8_t)(prebuf_frames - 1);
+
 	uint8_t *qmf = (uint8_t *)dlsym(RTLD_DEFAULT, "_ZN11AudioPlayer15queueMediaFrameEimPhml");
 	uint8_t *daf = (uint8_t *)dlsym(RTLD_DEFAULT, "_ZN11AudioPlayer17dequeueAudioFrameEP10AudioFrame");
 	int ok_prebuf = 0, ok_cap = 0;
 	if (qmf && !aaw_is_self_addr(qmf)) {
-		ok_prebuf = patch_verified_text_u8(qmf + 0x131, sizeof(qmf_sig), qmf_sig, 20, 0x11);
+		ok_prebuf = patch_verified_text_u8(qmf + 0x131, sizeof(qmf_sig), qmf_sig, 20, prebuf_imm);
 	}
 	if (daf && !aaw_is_self_addr(daf)) {
 		ok_cap = patch_verified_text_u8(daf + 0xcf, sizeof(daf_sig), daf_sig, 14, 0x7f);
 	}
-	cpaac_log_ext("aaw-gst: AudioPlayer Wi-Fi buffer tuning prebuf_4_to_18=%d drop_cap_40_to_127=%d",
-		      ok_prebuf, ok_cap);
+	cpaac_log_ext("aaw-gst: AudioPlayer Wi-Fi buffer tuning prebuf_4_to_%d=%d drop_cap_40_to_127=%d",
+		      prebuf_frames, ok_prebuf, ok_cap);
 }
 
 static void install_lhu_got_hooks(void)
@@ -2367,9 +2485,9 @@ int _ZN9AudioSink25addSupportedConfigurationEjjj(
 	    (aaw_flags_get() & (AAW_F_OFF | AAW_F_STOCK_UNACKED | AAW_F_STOCK_AUNACKED)) == 0) {
 		int32_t *p_max_unacked = (int32_t *)((unsigned char *)audio_sink + 0x20);
 		int32_t cur = *p_max_unacked;
-		if (cur >= 1 && cur < 48) {
-			*p_max_unacked = 48;
-			cpaac_log_ext("aaw: increased AudioSink maxUnacked %d -> 48 (%u Hz %u-bit %u-ch PCM) for stutter-free Wi-Fi audio",
+		if (cur >= 1 && cur < 128) {
+			*p_max_unacked = 128;
+			cpaac_log_ext("aaw: increased AudioSink maxUnacked %d -> 128 (%u Hz %u-bit %u-ch PCM) for stutter-free Wi-Fi audio",
 				      (int)cur, sample_rate, num_bits, num_channels);
 		}
 	}

@@ -367,7 +367,9 @@ fn current_ultra_theme(shim_identity_path: &str) -> Option<Theme> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("/run/iap2bt"));
-    let theme_on = run_dir.join("cpaac.ultra").exists() || run_dir.join("cpaac.apps").exists();
+    let ultra_on =
+        run_dir.join("cpaac.ultra").exists() && !run_dir.join("cpaac.ultra.backoff").exists();
+    let theme_on = ultra_on || run_dir.join("cpaac.apps").exists();
     if theme_on && run_dir.join("cpaac.vspi").exists() {
         Theme::parse(ULTRA_THEME_SPEC)
     } else {
@@ -1947,7 +1949,7 @@ async fn run(mut c: conf::Conf) {
             ev_models.clone(),
         );
         if !c.name_pinned {
-            if let Some(fresh) = conf::vbt_device_name() {
+            if let Some(fresh) = conf::vbt_display_name() {
                 if id.name != fresh {
                     log!("identity: refreshed vehicle name from VBTConfig.json: {:?} -> {:?}", id.name, fresh);
                     id.name = fresh;
@@ -2521,7 +2523,7 @@ async fn run(mut c: conf::Conf) {
                     id.theme = ultra_theme.clone();
                     cp.theme = ultra_theme;
                     if !c.name_pinned {
-                        if let Some(fresh) = conf::vbt_device_name() {
+                        if let Some(fresh) = conf::vbt_display_name() {
                             if id.name != fresh {
                                 log!("identity: refreshed vehicle name from VBTConfig.json: {:?} -> {:?}", id.name, fresh);
                                 id.name = fresh;
@@ -2595,6 +2597,23 @@ async fn run(mut c: conf::Conf) {
                             .await;
                         }
                         bt_watch.on_tunnel_end(Instant::now());
+                    }
+                }
+                tunnel::Up::SetupFailed => {
+                    if tun.is_none() {
+                        if let Some(mut old) = session.take() {
+                            log!(
+                                "tunnel: RTSP session torn down during SETUP before startSession - closing BT iAP2 session #{} for fast retry",
+                                old.sid
+                            );
+                            state("setup_teardown");
+                            let _ = old.wr.shutdown().await;
+                            resyncs = 0;
+                            dropped_idle = 0;
+                            bt_watch.on_bringup_failed(Instant::now());
+                        } else {
+                            log!("tunnel: RTSP session torn down during SETUP before startSession (no active BT session)");
+                        }
                     }
                 }
             },
@@ -4360,6 +4379,12 @@ mod tests {
         std::fs::write(dir.join("cpaac.vspi"), b"bplist00").unwrap();
         let theme = super::current_ultra_theme(pk_str).expect("Ultra theme active");
         assert_eq!((theme.id.as_str(), theme.version, theme.sdk_version.as_str()), ("44C9FA31EC", 985, "19.0"));
+
+        // cpaac.ultra.backoff (after >=2 rapid <8 s Ultra teardowns) suppresses Ultra theme advertisement
+        std::fs::write(dir.join("cpaac.ultra.backoff"), "").unwrap();
+        assert_eq!(super::current_ultra_theme(pk_str), None, "cpaac.ultra.backoff must fall back to Classic");
+        std::fs::remove_file(dir.join("cpaac.ultra.backoff")).unwrap();
+        assert!(super::current_ultra_theme(pk_str).is_some());
 
         // Mode 2 ("Apps" / "Ultra Light"): cpaac.apps + cpaac.vspi advertises 44C9FA31EC without cpaac.ultra
         std::fs::remove_file(dir.join("cpaac.ultra")).unwrap();

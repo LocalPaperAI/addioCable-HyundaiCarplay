@@ -207,16 +207,20 @@ impl Conf {
         .unwrap_or(([0; 6], "NONE - identification will carry a zero Bluetooth address".to_string()));
         let ssid = get("ssid", "Hyundai-CarPlay");
         let name_pinned = kv.get("name").is_some_and(|s| !s.trim().is_empty());
+        let custom_name = parse_vbt_custom_name(&vbt);
         let detected_name = kv
             .get("name")
             .cloned()
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                json_str(&vbt, "Default Device Name")
-                    .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("Soul"))
-            })
+            .or_else(|| parse_vbt_model_name(&vbt))
             .or_else(|| infer_name_from_ssid(&ssid));
-        let name = detected_name.clone().unwrap_or_else(|| "Ioniq 5".to_string());
+        let name = kv
+            .get("name")
+            .cloned()
+            .filter(|s| !s.trim().is_empty())
+            .or(custom_name)
+            .or_else(|| detected_name.clone())
+            .unwrap_or_else(|| "Ioniq 5".to_string());
 
         let mode = WirelessMode::parse(&get("mode", "carplay"))?;
         let default_listen = match mode {
@@ -348,10 +352,29 @@ pub fn infer_name_from_ssid(ssid: &str) -> Option<String> {
     }
 }
 
+pub fn parse_vbt_custom_name(vbt: &str) -> Option<String> {
+    json_str(vbt, "Device Name")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("Soul"))
+}
+
+pub fn parse_vbt_model_name(vbt: &str) -> Option<String> {
+    json_str(vbt, "Default Device Name")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("Soul"))
+}
+
+/// Hardware model name (`"Default Device Name"`) for CAN/HUD/EV profile classification.
 pub fn vbt_device_name() -> Option<String> {
     let vbt = std::fs::read_to_string(VBT_CONFIG).ok()?;
-    json_str(&vbt, "Default Device Name")
-        .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("Soul"))
+    parse_vbt_model_name(&vbt)
+}
+
+/// User-visible vehicle name: prefers custom Bluetooth `"Device Name"` when configured in
+/// Hyundai Bluetooth Settings (`ioniqApp#25`), falling back to `"Default Device Name"`.
+pub fn vbt_display_name() -> Option<String> {
+    let vbt = std::fs::read_to_string(VBT_CONFIG).ok()?;
+    parse_vbt_custom_name(&vbt).or_else(|| parse_vbt_model_name(&vbt))
 }
 
 /// The adapter address BSA logs at start-up (`[bsa_dm.c:...] BdAddr 02:00:00:00:00:7F`), skipping
@@ -521,5 +544,31 @@ mod tests {
         assert!(!c3.name_pinned);
         assert_eq!(c3.name, "Ioniq 5");
         assert_eq!(c3.detected_name, None);
+    }
+
+    #[test]
+    fn custom_vbt_bluetooth_name_prefers_device_name_while_preserving_model() {
+        let stock = r#"{
+            "Default Device Name" : "Ioniq 5",
+            "Device Address" : "D0:C2:4E:00:11:22",
+            "Device Name" : ""
+        }"#;
+        assert_eq!(super::parse_vbt_custom_name(stock), None);
+        assert_eq!(super::parse_vbt_model_name(stock).as_deref(), Some("Ioniq 5"));
+
+        let custom = r#"{
+            "Default Device Name" : "Ioniq 5",
+            "Device Address" : "D0:C2:4E:00:11:22",
+            "Device Name" : "Charged Particle"
+        }"#;
+        assert_eq!(super::parse_vbt_custom_name(custom).as_deref(), Some("Charged Particle"));
+        assert_eq!(super::parse_vbt_model_name(custom).as_deref(), Some("Ioniq 5"));
+
+        let soul_placeholder = r#"{
+            "Default Device Name" : "Soul",
+            "Device Name" : "Soul"
+        }"#;
+        assert_eq!(super::parse_vbt_custom_name(soul_placeholder), None);
+        assert_eq!(super::parse_vbt_model_name(soul_placeholder), None);
     }
 }

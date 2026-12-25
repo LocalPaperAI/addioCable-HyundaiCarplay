@@ -4,7 +4,7 @@
 //! arrive as `iAPSendMessage` session commands and ours go back the same way. libcpaac.so in
 //! AppProjection carries them between the session and two FIFOs (label '*', made by the script):
 //!   up   (shim -> us): records [kind u8][len u32 BE][bytes]; 1 = session started, 2 = phone data,
-//!                      3 = session ended
+//!                      3 = session ended, 4 = RTSP SETUP torn down before startSession
 //!   down (us -> shim): records [len u32 BE][bytes], each sent to the phone as one iAPSendMessage
 //!
 //! Both FIFOs are opened read+write so neither open blocks and reads never see EOF.
@@ -19,6 +19,7 @@ pub enum Up {
     Start,
     Data(Vec<u8>),
     End,
+    SetupFailed,
 }
 
 pub fn spawn_reader(path: &str, tx: UnboundedSender<Up>) -> std::io::Result<()> {
@@ -41,7 +42,7 @@ pub fn spawn_reader(path: &str, tx: UnboundedSender<Up>) -> std::io::Result<()> 
                 let len = u32::from_be_bytes([acc[1], acc[2], acc[3], acc[4]]) as usize;
                 if len > MAX_RECORD_LEN
                     || (kind == 2 && len == 0)
-                    || (matches!(kind, 1 | 3) && len > 0)
+                    || (matches!(kind, 1 | 3 | 4) && len > 0)
                     || 5usize.checked_add(len).is_none()
                 {
                     crate::log!("tunnel: invalid record kind {kind} len {len} - dropping the buffer");
@@ -55,6 +56,7 @@ pub fn spawn_reader(path: &str, tx: UnboundedSender<Up>) -> std::io::Result<()> 
                     1 => Up::Start,
                     2 => Up::Data(acc[5..5 + len].to_vec()),
                     3 => Up::End,
+                    4 => Up::SetupFailed,
                     k => {
                         crate::log!("tunnel: unknown record kind {k} ({len} bytes) - dropping the buffer");
                         acc.clear();
@@ -106,11 +108,12 @@ mod tests {
         // the shim's records, split across writes the way a pipe may deliver them
         let mut w = std::fs::OpenOptions::new().read(true).write(true).open(&up).unwrap();
         w.write_all(&[1, 0, 0, 0, 0, 2, 0, 0]).unwrap();
-        w.write_all(&[0, 3, b'a', b'b', b'c', 3, 0, 0, 0, 0]).unwrap();
-        let got: Vec<_> = (0..3).map(|_| rx.blocking_recv().unwrap()).collect();
+        w.write_all(&[0, 3, b'a', b'b', b'c', 3, 0, 0, 0, 0, 4, 0, 0, 0, 0]).unwrap();
+        let got: Vec<_> = (0..4).map(|_| rx.blocking_recv().unwrap()).collect();
         assert!(matches!(got[0], Up::Start));
         assert!(matches!(&got[1], Up::Data(d) if d == b"abc"));
         assert!(matches!(got[2], Up::End));
+        assert!(matches!(got[3], Up::SetupFailed));
 
         let out = spawn_writer(&down).unwrap();
         let mut r = std::fs::OpenOptions::new().read(true).write(true).open(&down).unwrap();
