@@ -2331,7 +2331,7 @@ uninstall)
   rm -f /etc/systemd/system/om-hudshim-early.service
   systemctl daemon-reload 2>/dev/null || true
   rm -rf "$OM/iap2" "$OM/a" "$OM/b" "$OM/mm" "$OM/audio" "$OM/history" "$OM/flight-last-session" "$R"
-  rm -f "$OM/ev-soc" "$OM/ev-soh" "$OM/vbt-capture.log" "$OM/cpaac-live.log" "$OM/iap2bt.log" "$OM/flight-recorder.log" "$OM"/iap2-*.log
+  rm -f "$OM/ev-soc" "$OM/ev-soh" "$OM/aa-precond" "$OM/vbt-capture.log" "$OM/cpaac-live.log" "$OM/iap2bt.log" "$OM/flight-recorder.log" "$OM"/iap2-*.log
   rmdir "$OM" 2>/dev/null || true
   sync 2>/dev/null || true
   echo "RESULT: DONE addioCable uninstalled (log: $LOG)"

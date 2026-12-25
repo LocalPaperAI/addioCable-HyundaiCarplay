@@ -261,7 +261,7 @@ ALL_MARKERS=(
 	enable-ap disable-ap wiredboot wireless
 	collect collect-keep
 	diag-on diag-off sniff-on sniff-off chanim-on chanim-off
-	frames-on frames-off delay-on delay-off
+	frames-on frames-off delay-on delay-off aa-precond-on aa-precond-off
 	smooth-off smooth-max3 smooth-max6 smooth-max15 clear-smooth
 	margin-on margin-off rt-on rt-off
 	set-display clear-display display-stock finalize reboot reboot-hu

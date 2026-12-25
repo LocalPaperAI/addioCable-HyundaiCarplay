@@ -70,6 +70,8 @@ pub const AA_EV_FLAG_LOW_BATTERY: u8 = 0x02;
 pub const AA_EV_FLAG_CHARGING: u8 = 0x04;
 
 static AA_EV_SEQ: AtomicU32 = AtomicU32::new(0);
+/// Charge in % and coldest battery part in C, as last pushed.
+static BATTERY_NOW: std::sync::Mutex<(Option<f64>, Option<f32>)> = std::sync::Mutex::new((None, None));
 /// Live cluster distance-unit setting from CAN `0x226` / `0x0882_2501` (`d5.4`):
 /// `0` = not seen yet, `1` = metric (km), `2` = imperial (miles).
 static CLUSTER_UNIT: AtomicU8 = AtomicU8::new(0);
@@ -825,6 +827,10 @@ fn set_open_permissions_and_smack(path: &str) {
     }
 }
 
+pub fn battery_now() -> (Option<f64>, Option<f32>) {
+    *BATTERY_NOW.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Atomically publish `/run/iap2bt/aa_ev.bin` in tmpfs (zero eMMC wear) with `0644` + Smack `*`
 /// so `AppProjection` (`App::projection`) can read live EV telemetry and energy-model updates.
 pub fn write_aa_ev_snapshot(
@@ -834,6 +840,7 @@ pub fn write_aa_ev_snapshot(
     fixed_soc: Option<f64>,
     fixed_range: Option<u16>,
 ) {
+    *BATTERY_NOW.lock().unwrap_or_else(|e| e.into_inner()) = (tel.soc_pct, tel.battery_temp_c);
     let _ = std::fs::remove_file(AA_EV_DISABLED_PATH);
     let seq = AA_EV_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_add(1).max(1);
     let bytes = build_aa_ev_snapshot_bytes(profile, tel, fixed_soc, fixed_range, seq);

@@ -21,6 +21,7 @@ mod hud;
 mod mdns;
 mod mfi;
 mod nowplaying;
+mod precond;
 mod receiver;
 mod sniff;
 mod tunnel;
@@ -1828,6 +1829,7 @@ async fn run(mut c: conf::Conf) {
     let mut hud = hud::Hud::new_for_car(&c.hud_tty, &c.hud_profile, &c.name);
     hud.units = hud::Units::parse(&c.hud_units);
     hud.own = c.hud_own.clone();
+    let mut precond = precond::Precond::default();
     let mut hud_tick = tokio::time::interval(Duration::from_millis(200));
     hud_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -2750,6 +2752,10 @@ async fn run(mut c: conf::Conf) {
             _ = hud_tick.tick() => {
                 hud.tick();
                 bt_guard_ticks = bt_guard_ticks.wrapping_add(1);
+                if bt_guard_ticks % 25 == 0 {
+                    let (soc, temp_c) = ev::battery_now();
+                    precond.poll(hud.next_charger(), soc, temp_c);
+                }
                 if bt_guard_ticks % 25 == 0 && (tun.is_some() || aa_was_active) {
                     ensure_vbtd_autoconnect_paused(
                         &conn,

@@ -312,6 +312,7 @@ Drop an empty file with any of these names at the root of the USB stick and plug
 | `sniff-on` / `sniff-off` | Yes | Toggle 15-minute UDP pcap capture on `wlan0` at boot (off by default) |
 | `frames-on` / `frames-off` | No | Live A/B toggle for exact-frame playout timeline (default: on) |
 | `delay-on` / `delay-off` | No | Live A/B toggle for `snd_pcm_delay` 500 ms EMA (default: on) |
+| `aa-precond-on` / `aa-precond-off` | No | Experimental: start battery preconditioning by itself on the way to a DC fast charger (50 kW and up) in Google Maps on Android Auto. Needs IONIQ Tools (default: off) |
 | `ht40-on` / `vht80-on` / `no-vht` | Yes | Pin 5 GHz AP width to 40 MHz `HT40` (default on EU units to avoid `5795–5815 MHz` DSRC toll interference), 80 MHz `VHT80`, or 20 MHz single-channel (`no-vht`, `vht-on` clears) |
 | `band-24` / `band-5` | Yes | Pin the Wi-Fi AP to 2.4 GHz (`ch 6`) or restore 5 GHz (`ch 36/149`, default) |
 | `corners-on` / `corners-off` | No | Edge-to-edge square CarPlay video without black rounded corner triangles (default: off; reconnect CarPlay; see [docs/CORNERS.md](docs/CORNERS.md)) |

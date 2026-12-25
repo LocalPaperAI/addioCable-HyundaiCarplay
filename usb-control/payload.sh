@@ -33,6 +33,7 @@
 #   dock-default   back to the stock dock
 #   frames-on/off  live exact-frame playout timeline toggle (default: on)
 #   delay-on/off   live snd_pcm_delay EMA smoothing toggle (default: 500 ms)
+#   aa-precond-on/off  live: battery preconditioning on the way to a fast charger in Google Maps (default: off)
 #   set-display    install custom iap2_display.conf -> reboot
 #   clear-display  remove display.conf/display_stock (restore panel default) -> reboot
 #   display-stock  opt into framework 243x91 default on 12.3" panels -> reboot
@@ -256,7 +257,7 @@ if [ -f "$usb_root/flight-box" ]; then
 		log "flight-box: snapshot saved -> ${snap:-flight-logs} (stays armed, no reboot)"
 	fi
 	_more=0
-	for _m in deploy deploy-all mode-carplay mode-aa mode-both collect collect-keep reboot reboot-hu hudshim-off hudshim-on disable-ap enable-ap wiredboot wireless diag-on diag-off alertpcm-on alertpcm-off altopus48-on altopus48-off ht40-on ht40-off vht80-on vht80-off no-vht vht-on band-24 band-5 apsd-on apsd-off ampdu-stock ampdu-lowlat ampdu-txaggr-on ampdu-txaggr-off p2p-on p2p-off sniff-on sniff-off vs-on vs-off vs-classic vs-apps vs-ultra dock-bottom dock-default cmd-temp cmd-all cmd-off probe-wifi hud-demo capture-cluster pull-libs set-display clear-display display-stock corners-on corners-viewarea corners-mask corners-off theme-vehicle theme-sensor theme-dark theme-light; do
+	for _m in deploy deploy-all mode-carplay mode-aa mode-both collect collect-keep reboot reboot-hu hudshim-off hudshim-on aa-precond-on aa-precond-off disable-ap enable-ap wiredboot wireless diag-on diag-off alertpcm-on alertpcm-off altopus48-on altopus48-off ht40-on ht40-off vht80-on vht80-off no-vht vht-on band-24 band-5 apsd-on apsd-off ampdu-stock ampdu-lowlat ampdu-txaggr-on ampdu-txaggr-off p2p-on p2p-off sniff-on sniff-off vs-on vs-off vs-classic vs-apps vs-ultra dock-bottom dock-default cmd-temp cmd-all cmd-off probe-wifi hud-demo capture-cluster pull-libs set-display clear-display display-stock corners-on corners-viewarea corners-mask corners-off theme-vehicle theme-sensor theme-dark theme-light; do
 		has_marker "$_m" && { _more=1; break; }
 	done
 	[ "$_more" -eq 1 ] || exit 0
@@ -474,6 +475,18 @@ if [ -f "$usb_root/delay-off" ] || [ -f "$usb_root/delay-on" ]; then
 	log "delay: ema_ms=$DV written live (run + persistent)"
 	for m in delay-off delay-on; do mv "$usb_root/$m" "$usb_root/$m.done" 2>/dev/null; done
 	exit 0
+fi
+
+if has_marker aa-precond-on || has_marker aa-precond-off; then
+	if has_marker aa-precond-on; then
+		mkdir -p /rw_data/om; : > /rw_data/om/aa-precond; open_smack /rw_data/om/aa-precond
+		log "aa-precond: on (needs IONIQ Tools)"
+	else
+		rm -f /rw_data/om/aa-precond
+		log "aa-precond: off"
+	fi
+	consume_marker aa-precond-on; consume_marker aa-precond-off
+	has_marker deploy || has_marker deploy-all || exit 0
 fi
 
 # Vehicle state and CarPlay dock, standalone (with deploy it is handled in the deploy block): kept in

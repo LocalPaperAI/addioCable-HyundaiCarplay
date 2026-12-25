@@ -21,7 +21,7 @@
 //! While guiding, the flag file `own` is touched every second: libhudshim.so (hudshim/) in
 //! micommanager then leaves the built-in nav's own frames for these ids out of the UART.
 //! 0x0C7 and 0x4ED are never sent: at a route start the built-in nav sends the charger "station
-//! event" there, which can request battery pre-conditioning.
+//! event" there, which can request battery pre-conditioning. precond.rs does that for Android Auto.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -756,7 +756,9 @@ struct Route {
     eta_hhmm: Option<(u8, u8)>,
     road: Option<String>,
     dest: Option<String>,
+    /// Android Auto: the next stop, `dist_remaining` and `time_remaining` are for the last one
     aa_charging_station: Option<AaChargingStation>,
+    aa_next_stop_s: Option<u64>,
     source: Option<String>,
     lane_index: Option<u16>,
     lanes_shown: bool,
@@ -1407,10 +1409,8 @@ impl Hud {
             if self.route.aa_charging_station != Some(cs) {
                 self.route.aa_charging_station = Some(cs);
                 log!(
-                    "hud(aa): destination is EV charging station (max_power_kw={:?}, connectors={:?}/{:?})",
-                    cs.max_power_kw,
-                    cs.available_count,
-                    cs.connector_count
+                    "hud(aa): next stop is EV charging station (max_power_kw={:?})",
+                    cs.max_power_kw
                 );
             }
         } else {
@@ -1591,6 +1591,9 @@ impl Hud {
             }
         }
 
+        if let Some(s) = ev.destination_distances.first().and_then(|d| d.time_to_arrival_seconds) {
+            self.route.aa_next_stop_s = u64::try_from(s).ok();
+        }
         if let Some(dd) = ev.destination_distances.last() {
             if let Some(rem_m) = aa_turn_distance_to_meters(&dd.distance) {
                 self.route.dist_remaining = Some(rem_m);
@@ -1826,6 +1829,14 @@ impl Hud {
         }
         self.last_rx = Some(Instant::now());
         self.render(Refresh::No);
+    }
+
+    /// The next stop of the Android Auto route, when it is a charging station.
+    pub fn next_charger(&self) -> Option<crate::precond::Charger> {
+        Some(crate::precond::Charger {
+            kw: self.route.aa_charging_station?.max_power_kw?,
+            secs: self.route.aa_next_stop_s,
+        })
     }
 
     /// The CarPlay/Android Auto session or the phone went away.
@@ -2351,8 +2362,6 @@ struct AaNavStep {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct AaChargingStation {
-    connector_count: Option<i32>,
-    available_count: Option<i32>,
     max_power_kw: Option<i32>,
 }
 
@@ -2431,11 +2440,13 @@ fn parse_aa_nav_step(buf: &[u8]) -> Option<AaNavStep> {
 
 fn parse_aa_nav_notification(buf: &[u8]) -> Option<AaNavNotification> {
     let mut out = AaNavNotification::default();
+    let mut stops = 0;
     let mut pos = 0;
     while let Some((field, val)) = aa_pb_next(buf, &mut pos)? {
         match (field, val) {
             (1, AaPbVal::Bytes(sb)) => out.steps.push(parse_aa_nav_step(sb)?),
             (2, AaPbVal::Bytes(db)) => {
+                stops += 1;
                 let mut dpos = 0;
                 while let Some((df, dv)) = aa_pb_next(db, &mut dpos)? {
                     match (df, dv) {
@@ -2445,14 +2456,16 @@ fn parse_aa_nav_notification(buf: &[u8]) -> Option<AaNavNotification> {
                                 out.destinations.push(s);
                             }
                         }
-                        (2, AaPbVal::Bytes(cb)) => {
+                        (2, AaPbVal::Bytes(cb)) if stops == 1 => {
                             let mut cs = AaChargingStation::default();
                             let mut cpos = 0;
                             while let Some((cf, cv)) = aa_pb_next(cb, &mut cpos)? {
                                 match (cf, cv) {
-                                    (1, AaPbVal::Varint(v)) => cs.connector_count = Some(v as i32),
-                                    (2, AaPbVal::Varint(v)) => cs.available_count = Some(v as i32),
-                                    (3, AaPbVal::Varint(v)) => cs.max_power_kw = Some(v as i32),
+                                    // {1: departure energy in Wh, 2: rated power in W, 3: planned charging time in s},
+                                    // -1 for none. Seen at a 300 kW charger: 49203, 300000, -1.
+                                    (2, AaPbVal::Varint(v)) => {
+                                        cs.max_power_kw = i32::try_from(v / 1000).ok().filter(|kw| *kw > 0);
+                                    }
                                     _ => {}
                                 }
                             }
@@ -4343,9 +4356,10 @@ mod tests {
         let mut n6_chg = Vec::new();
         {
             let mut cs = Vec::new();
-            pb_tag_var(&mut cs, 1, 6);   // connector_count = 6
-            pb_tag_var(&mut cs, 2, 4);   // available_count = 4
-            pb_tag_var(&mut cs, 3, 350); // max_power_kw = 350
+            // Google Maps on the way to a 300 kW charger, 2026-12-25
+            pb_tag_var(&mut cs, 1, 49_203);
+            pb_tag_var(&mut cs, 2, 300_000);
+            pb_tag_var(&mut cs, 3, u64::MAX); // -1
             let mut dst = Vec::new();
             pb_tag_bytes(&mut dst, 1, b"IONITY Fast Charger");
             pb_tag_bytes(&mut dst, 2, &cs);
@@ -4355,12 +4369,30 @@ mod tests {
         assert_eq!(parsed.destinations, vec!["IONITY Fast Charger".to_string()]);
         assert_eq!(
             parsed.charging_station,
-            Some(AaChargingStation {
-                connector_count: Some(6),
-                available_count: Some(4),
-                max_power_kw: Some(350),
-            })
+            Some(AaChargingStation { max_power_kw: Some(300) })
         );
+
+        // 9. Only the next stop counts, with its own time: charger in 10 min, then home in 60 min.
+        let mut home = Vec::new();
+        pb_tag_bytes(&mut home, 1, b"Home");
+        let mut n7_two = Vec::new();
+        for secs in [600, 3600] {
+            let mut dd = Vec::new();
+            pb_tag_var(&mut dd, 3, secs);
+            pb_tag_bytes(&mut n7_two, 2, &dd);
+        }
+        let mut home_first = Vec::new();
+        pb_tag_bytes(&mut home_first, 2, &home);
+        home_first.extend_from_slice(&n6_chg);
+        pb_tag_bytes(&mut n6_chg, 2, &home);
+        h.on_aa_nav_packet(&format!("N6\t{}\nN7\t{}\n", to_hex(&n6_chg), to_hex(&n7_two)));
+        let want = crate::precond::Charger { kw: 300, secs: Some(600) };
+        assert_eq!((h.next_charger(), h.route.time_remaining), (Some(want), Some(3600)));
+        h.on_aa_nav_packet(&format!("N6\t{}\n", to_hex(&home_first)));
+        assert_eq!(h.next_charger(), None);
+        h.on_aa_nav_packet(&format!("N6\t{}\n", to_hex(&n6_chg)));
+        h.on_aa_nav_packet("S\t2\n");
+        assert_eq!(h.next_charger(), None);
     }
 
     #[test]
