@@ -95,7 +95,7 @@ fi
 if [ -d "$OM/history" ]; then
 	copy_redacted_dir "$OM/history" "$OUT/history"
 fi
-for f in cpaac.log cpaac-prev.log state cpaac.ids cpaac.pk cpaac.display cpaac.smooth cpaac.delay cpaac.margin \
+for f in cpaac.log cpaac-prev.log cpaac-ultra.log state cpaac.ids cpaac.pk cpaac.display cpaac.smooth cpaac.delay cpaac.margin \
          iap2-chanmon.log hud-shim.log pid apkeeper.pid dhcpd.pid flightwatch.pid; do
 	[ -f "$R/$f" ] && copy_redacted "$R/$f" "$OUT/run/$f"
 done

@@ -374,6 +374,7 @@ if ( has_marker collect || has_marker logs || has_marker collect-keep ) && ! has
 		done
 		[ -f /run/iap2bt/cpaac.log ] && { cp /run/iap2bt/cpaac.log "$usb_root/collected/cpaac-run.log"; log "collected cpaac-run.log"; }
 		[ -f /run/iap2bt/cpaac-prev.log ] && { cp /run/iap2bt/cpaac-prev.log "$usb_root/collected/cpaac-prev.log"; log "collected cpaac-prev.log"; }
+		[ -f /run/iap2bt/cpaac-ultra.log ] && { cp /run/iap2bt/cpaac-ultra.log "$usb_root/collected/cpaac-ultra.log"; log "collected cpaac-ultra.log"; }
 		[ -f /log_data/backtrace/aprojection_backtrace.txt ] && { tail -c 65536 /log_data/backtrace/aprojection_backtrace.txt > "$usb_root/collected/aprojection_backtrace.txt" 2>/dev/null; log "collected aprojection_backtrace.txt"; }
 		[ -f /run/iap2bt/hud-shim.log ] && { cp /run/iap2bt/hud-shim.log "$usb_root/collected/hud-shim.log"; log "collected hud-shim.log"; }
 		for f in /run/iap2bt/vs-0.bin /run/iap2bt/vs-1.bin; do
