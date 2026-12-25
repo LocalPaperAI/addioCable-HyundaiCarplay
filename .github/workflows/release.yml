@@ -85,6 +85,7 @@ jobs:
           ./tests/usb-failed.sh
           sh tests/boot-recycle.sh
           sh tests/redact.sh
+          sh tests/ultra-keepalive.sh
 
       - name: Build zero-proprietary-input universal bundle & ready-to-unzip USB zips
         run: |

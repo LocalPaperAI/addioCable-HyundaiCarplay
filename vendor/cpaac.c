@@ -42,6 +42,7 @@
 #include <math.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -98,6 +99,7 @@
 #define ALTOPUS48_FLAG CPAAC_RUNDIR "/cpaac.altopus48"
 #define ALTOPUSALL_FLAG CPAAC_RUNDIR "/cpaac.altopusall"
 #define NOUPMIX_FLAG CPAAC_RUNDIR "/cpaac.noupmix"
+#define NOALTKA_FLAG CPAAC_RUNDIR "/cpaac.noaltka"
 #define THEME_CONF CPAAC_RUNDIR "/cpaac.theme"
 #define DISPLAY_CONF CPAAC_RUNDIR "/cpaac.display"
 #define CORNERS_CONF CPAAC_RUNDIR "/cpaac.corners"
@@ -2731,6 +2733,48 @@ static void data_stream_setup(void *session, const void *request, void **respons
  * dual-stack port, discard its bytes cleanly, and return {type: 111, dataPort: port} in response. */
 struct alt_sink { int lfd; unsigned gen; };
 
+/* The SDK never hears of stream 111, so once the main screen stops (Car home screen, native menus) it
+ * counts the session as idle and ends it after 30 s without a datagram on its keepAlivePort (DLT:
+ * "Keep alive thread timeout"). The phone still has its 111 stream and sends none (#2). While that
+ * stream's connection is up we send one ourselves over loopback. TCP keepalive ends the connection when
+ * the phone is gone, so a real loss still times out in the SDK. Opt-out: cpaac.noaltka. */
+#ifndef ALT_KA_MS
+#define ALT_KA_MS 5000.0
+#endif
+static int g_keepalive_port;	/* keepAlivePort of the last wireless session SETUP reply, 0 = none */
+
+static void alt_tcp_keepalive(int cfd)
+{
+	int on = 1, idle = 5, intvl = 5, cnt = 3;
+	(void)setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on);
+	(void)setsockopt(cfd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
+	(void)setsockopt(cfd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof intvl);
+	(void)setsockopt(cfd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof cnt);
+}
+
+/* one datagram to the SDK's keepalive socket; a closed port shows as ECONNREFUSED on the next one */
+static void alt_keepalive(int *ufd, double *next, unsigned long *sent)
+{
+	static const unsigned char beat[8];
+	int port = __atomic_load_n(&g_keepalive_port, __ATOMIC_ACQUIRE);
+	double now = mono_ms();
+	if (port <= 0 || now < *next) return;
+	*next = now + ALT_KA_MS;
+	if (disabled() || access(NOALTKA_FLAG, F_OK) == 0) return;
+	if (*ufd < 0) {
+		struct sockaddr_in6 to = {.sin6_family = AF_INET6, .sin6_port = htons((uint16_t)port), .sin6_addr = IN6ADDR_LOOPBACK_INIT};
+		*ufd = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+		if (*ufd >= 0 && connect(*ufd, (struct sockaddr *)&to, sizeof to) != 0) close(*ufd), *ufd = -1;
+	}
+	static int said_ok, said_bad;
+	if (*ufd >= 0 && write(*ufd, beat, sizeof beat) == (ssize_t)sizeof beat) {
+		++*sent;
+		if (!said_ok++) L("ultra cluster (type 111): sending keepalives to the SDK on port %d while it is connected", port);
+	} else if (!said_bad++) {
+		L("ultra cluster (type 111): keepalive to port %d failed (errno %d)", port, errno);
+	}
+}
+
 static void *alt_screen_thread(void *arg)
 {
 	struct alt_sink *a = arg;
@@ -2760,7 +2804,12 @@ static void *alt_screen_thread(void *arg)
 		pthread_mutex_unlock(&g_ds_owner_mu);
 		L("ultra cluster (type 111): phone connected");
 		unsigned long long bytes = 0;
+		int ufd = -1;
+		double ka_next = 0;
+		unsigned long ka_sent = 0;
+		alt_tcp_keepalive(cfd);
 		for (;;) {
+			alt_keepalive(&ufd, &ka_next, &ka_sent);
 			struct pollfd cp = {cfd, POLLIN, 0};
 			int q = poll(&cp, 1, 1000);
 			if (q < 0 && errno == EINTR) continue;
@@ -2776,7 +2825,8 @@ static void *alt_screen_thread(void *arg)
 		if (g_alt_cfd == cfd) g_alt_cfd = -1;
 		close(cfd);
 		pthread_mutex_unlock(&g_ds_owner_mu);
-		L("ultra cluster (type 111): connection closed (%llu bytes drained)", bytes);
+		if (ufd >= 0) close(ufd);
+		L("ultra cluster (type 111): connection closed (%llu bytes drained, %lu keepalives)", bytes, ka_sent);
 	}
 	close(a->lfd);
 	free(buf);
@@ -2921,6 +2971,9 @@ EXPORT int32_t AirPlayReceiverSessionSetup(void *session, const void *request, v
 				g_torn_session = NULL;
 			}
 			pthread_mutex_unlock(&g_sess_mu);
+			struct cfl c;
+			if (*response && cfl_load(&c) && !cfl_get(&c, request, "streams"))
+				__atomic_store_n(&g_keepalive_port, (int)cfl_num(&c, *response, "keepAlivePort"), __ATOMIC_RELEASE);
 			if (*response) enable_features(session, request, response);
 			data_stream_setup(session, request, response);
 		} else {
