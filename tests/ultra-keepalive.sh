@@ -33,6 +33,7 @@ cat > "$TMP/test.c" <<'EOF2'
 #include <time.h>
 #include <unistd.h>
 #define NOALTKA_FLAG "./noaltka"
+#define ULTRA_LOG "./ultra.log"
 #define ALT_KA_MS 200.0
 static int off;
 static int disabled(void) { return off; }
@@ -73,6 +74,16 @@ static int beats(int fd, int ms)	/* datagrams that arrive within ms */
 	return n;
 }
 
+static int logged(const char *what)
+{
+	char b[512];
+	int n = 0;
+	FILE *f = fopen(ULTRA_LOG, "r");
+	while (f && fgets(b, sizeof b, f)) n += strstr(b, what) != NULL;
+	if (f) fclose(f);
+	return n;
+}
+
 int main(void)
 {
 	int kport, port, session;
@@ -82,6 +93,10 @@ int main(void)
 	check(beats(sdk, 1200) == 0, "no keepalive before the phone has connected");
 	int ph = phone(port);
 	check(beats(sdk, 3500) >= 2, "keepalives while the connection is up, even without video data");
+	check(logged(" bytes unread, 0 drops") >= 2 && logged(": 0 bytes unread") >= 2, "the log shows that they are read");
+	usleep(3500 * 1000);
+	check(logged("unread") > logged(": 0 bytes unread"), "  and shows it when nobody reads them");
+	beats(sdk, 300);
 	int on = 0, idle = 0;
 	socklen_t n = sizeof on;
 	pthread_mutex_lock(&g_ds_owner_mu);
@@ -98,6 +113,7 @@ int main(void)
 	close(ph);
 	beats(sdk, 300);
 	check(beats(sdk, 2500) == 0, "none after the phone has closed the stream");
+	check(logged("(closed by the phone)") == 1, "  and the log says who closed it");
 	ph = phone(port);
 	check(beats(sdk, 2500) >= 1, "they start again when it reconnects");
 	__atomic_add_fetch(&g_alt_gen, 1u, __ATOMIC_ACQ_REL);	/* what ds_shutdown_session() does */
@@ -114,5 +130,6 @@ int main(void)
 EOF2
 $CC -std=gnu11 -O1 -g -Wall -Wno-unused-function -I"$TMP" -o "$TMP/test" "$TMP/test.c" -lpthread
 cd "$TMP"
-./test
+./test || { cat ultra.log; exit 1; }
+head -4 ultra.log
 echo "PASS: ultra-keepalive"

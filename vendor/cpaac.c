@@ -100,6 +100,7 @@
 #define ALTOPUSALL_FLAG CPAAC_RUNDIR "/cpaac.altopusall"
 #define NOUPMIX_FLAG CPAAC_RUNDIR "/cpaac.noupmix"
 #define NOALTKA_FLAG CPAAC_RUNDIR "/cpaac.noaltka"
+#define ULTRA_LOG CPAAC_RUNDIR "/cpaac-ultra.log"
 #define THEME_CONF CPAAC_RUNDIR "/cpaac.theme"
 #define DISPLAY_CONF CPAAC_RUNDIR "/cpaac.display"
 #define CORNERS_CONF CPAAC_RUNDIR "/cpaac.corners"
@@ -2752,27 +2753,73 @@ static void alt_tcp_keepalive(int cfd)
 	(void)setsockopt(cfd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof cnt);
 }
 
+/* ULTRA_LOG: this workaround's own log, so that a report shows whether it works (collected as cpaac-ultra.log) */
+static void alt_log(const char *f, ...)
+{
+	char b[320];
+	double now = mono_ms();
+	int n = snprintf(b, sizeof b, "[%9.3f] ", now / 1e3);
+	va_list ap;
+	va_start(ap, f);
+	n += vsnprintf(b + n, sizeof b - (size_t)n - 1, f, ap);
+	va_end(ap);
+	if (n > (int)sizeof b - 2) n = sizeof b - 2;
+	b[n++] = '\n';
+	int fd = open(ULTRA_LOG, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0644);
+	if (fd < 0) return;
+	if (lseek(fd, 0, SEEK_END) < 256 * 1024) (void)!write(fd, b, (size_t)n);
+	close(fd);
+}
+
+/* What the kernel says about the UDP socket on port: bytes nobody has read yet and drops. Unread bytes that
+ * grow with every keepalive mean the SDK is not reading them. */
+static void alt_ka_socket(int port, char *out, size_t cap)
+{
+	static const char *const tab[2] = {"/proc/net/udp6", "/proc/net/udp"};
+	snprintf(out, cap, "no UDP socket on port %d", port);
+	for (int t = 0; t < 2; t++) {
+		FILE *f = fopen(tab[t], "re");
+		char line[320];
+		while (f && fgets(line, sizeof line, f)) {
+			unsigned lport, unread;
+			unsigned long drops;
+			if (sscanf(line, " %*d: %*[0-9A-Fa-f]:%x %*[0-9A-Fa-f]:%*x %*x %*x:%x %*x:%*x %*x %*u %*u %*u %*d %*s %lu",
+				   &lport, &unread, &drops) != 3 || (int)lport != port) continue;
+			snprintf(out, cap, "SDK socket (%s): %u bytes unread, %lu drops", tab[t] + 10, unread, drops);
+			fclose(f);
+			return;
+		}
+		if (f) fclose(f);
+	}
+}
+
+struct alt_ka { int ufd; double next, since, last_data; unsigned long sent, failed; unsigned long long bytes; };
+
 /* one datagram to the SDK's keepalive socket; a closed port shows as ECONNREFUSED on the next one */
-static void alt_keepalive(int *ufd, double *next, unsigned long *sent)
+static void alt_keepalive(struct alt_ka *k)
 {
 	static const unsigned char beat[8];
 	int port = __atomic_load_n(&g_keepalive_port, __ATOMIC_ACQUIRE);
 	double now = mono_ms();
-	if (port <= 0 || now < *next) return;
-	*next = now + ALT_KA_MS;
+	if (now < k->next) return;
+	k->next = now + ALT_KA_MS;
+	if (port <= 0) {
+		if (!k->failed++) alt_log("no keepAlivePort in the SETUP reply - nothing sent");
+		return;
+	}
 	if (disabled() || access(NOALTKA_FLAG, F_OK) == 0) return;
-	if (*ufd < 0) {
+	char sock[96];
+	alt_ka_socket(port, sock, sizeof sock);	/* before sending: what is left of the previous ones */
+	if (k->ufd < 0) {
 		struct sockaddr_in6 to = {.sin6_family = AF_INET6, .sin6_port = htons((uint16_t)port), .sin6_addr = IN6ADDR_LOOPBACK_INIT};
-		*ufd = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-		if (*ufd >= 0 && connect(*ufd, (struct sockaddr *)&to, sizeof to) != 0) close(*ufd), *ufd = -1;
+		k->ufd = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+		if (k->ufd >= 0 && connect(k->ufd, (struct sockaddr *)&to, sizeof to) != 0) close(k->ufd), k->ufd = -1;
 	}
-	static int said_ok, said_bad;
-	if (*ufd >= 0 && write(*ufd, beat, sizeof beat) == (ssize_t)sizeof beat) {
-		++*sent;
-		if (!said_ok++) L("ultra cluster (type 111): sending keepalives to the SDK on port %d while it is connected", port);
-	} else if (!said_bad++) {
-		L("ultra cluster (type 111): keepalive to port %d failed (errno %d)", port, errno);
-	}
+	int ok = k->ufd >= 0 && write(k->ufd, beat, sizeof beat) == (ssize_t)sizeof beat, err = ok ? 0 : errno;
+	if (ok) k->sent++;
+	else k->failed++;
+	alt_log("keepalive %lu to port %d: %s (errno %d) | %s | phone's cluster stream: %llu bytes, last %.1f s ago",
+		k->sent + k->failed, port, ok ? "sent" : "FAILED", err, sock, k->bytes, (now - k->last_data) / 1e3);
 }
 
 static void *alt_screen_thread(void *arg)
@@ -2803,13 +2850,13 @@ static void *alt_screen_thread(void *arg)
 		g_alt_cfd = cfd;
 		pthread_mutex_unlock(&g_ds_owner_mu);
 		L("ultra cluster (type 111): phone connected");
-		unsigned long long bytes = 0;
-		int ufd = -1;
-		double ka_next = 0;
-		unsigned long ka_sent = 0;
+		struct alt_ka k = {.ufd = -1, .since = mono_ms(), .last_data = mono_ms()};
+		const char *why = "session ended by the car";
+		alt_log("phone connected, keepAlivePort %d%s", __atomic_load_n(&g_keepalive_port, __ATOMIC_ACQUIRE),
+			access(NOALTKA_FLAG, F_OK) == 0 ? ", keepalives off (cpaac.noaltka)" : "");
 		alt_tcp_keepalive(cfd);
 		for (;;) {
-			alt_keepalive(&ufd, &ka_next, &ka_sent);
+			alt_keepalive(&k);
 			struct pollfd cp = {cfd, POLLIN, 0};
 			int q = poll(&cp, 1, 1000);
 			if (q < 0 && errno == EINTR) continue;
@@ -2818,15 +2865,20 @@ static void *alt_screen_thread(void *arg)
 				continue;
 			}
 			ssize_t r = q < 0 ? -1 : recv(cfd, buf, 65536, 0);
-			if (r <= 0) break;
-			bytes += (unsigned long long)r;
+			if (r <= 0) {
+				if (a->gen == __atomic_load_n(&g_alt_gen, __ATOMIC_ACQUIRE))
+					why = r == 0 ? "closed by the phone" : strerror(errno);
+				break;
+			}
+			k.bytes += (unsigned long long)r, k.last_data = mono_ms();
 		}
 		pthread_mutex_lock(&g_ds_owner_mu);
 		if (g_alt_cfd == cfd) g_alt_cfd = -1;
 		close(cfd);
 		pthread_mutex_unlock(&g_ds_owner_mu);
-		if (ufd >= 0) close(ufd);
-		L("ultra cluster (type 111): connection closed (%llu bytes drained, %lu keepalives)", bytes, ka_sent);
+		if (k.ufd >= 0) close(k.ufd);
+		alt_log("connection over after %.1f s (%s): %lu keepalives sent, %lu failed", (mono_ms() - k.since) / 1e3, why, k.sent, k.failed);
+		L("ultra cluster (type 111): connection closed (%llu bytes drained, %lu keepalives)", k.bytes, k.sent);
 	}
 	close(a->lfd);
 	free(buf);

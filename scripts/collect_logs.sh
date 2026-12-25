@@ -672,6 +672,7 @@ done
 
 redact_file "$RUN_DIR/cpaac.log" "$STAGE/logs/cpaac-run.log" 393216
 redact_file "$RUN_DIR/cpaac-prev.log" "$STAGE/logs/cpaac-prev.log" 262144
+redact_file "$RUN_DIR/cpaac-ultra.log" "$STAGE/logs/cpaac-ultra.log" 262144
 redact_file "$RUN_DIR/iap2vs.log" "$STAGE/logs/iap2vs.log" 262144
 redact_file "$RUN_DIR/hud-shim.log" "$STAGE/logs/hud-shim.log" 262144
 for _btf in aprojection_backtrace.txt AppManager_deregister.txt AppManager_backtrace.txt; do
@@ -768,6 +769,7 @@ EOF
 	append_section "iap2bt.log (tail)" "$STAGE/logs/iap2bt.log" 81920
 	append_section "cpaac-prev.log (pre-restart tail)" "$STAGE/logs/cpaac-prev.log" 32768
 	append_section "cpaac-run.log (tail)" "$STAGE/logs/cpaac-run.log" 65536
+	append_section "cpaac-ultra.log (tail)" "$STAGE/logs/cpaac-ultra.log" 16384
 	append_section "iap2vs.log (CarPlay Ultra)" "$STAGE/logs/iap2vs.log" 40960
 	append_section "hud-shim.log" "$STAGE/logs/hud-shim.log" 32768
 	for _af in iap2-ap.log iap2-wpa5.log iap2-dhcp.log; do
