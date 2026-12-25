@@ -4,6 +4,21 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.38 — 2026-12-25 — Bundle [`IONIQ Tools v2.8.12`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.12) (Per-Seat Auto-Heat Temperature Thresholds & Full-Trip Passenger Pickup)
+
+- **Bundles [`IONIQ Tools v2.8.12`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.12)** in all `IONIQ-AIO-USB-*.zip` All-in-One USB packages (`ioniqApp#20`, requested by `@blfarkas`):
+  - **Per-seat Auto-Heat temperature thresholds (`All Seats` | `Driver` | `Passenger` | `Rear L` | `Rear R`):** Set shared **Low / Med / High** outside-temperature thresholds for all seats at once, or customize separate thresholds for each individual seat (for example, Driver `< 10 / 5 / 0 °C` and Passenger `< 7 / 3 / -2 °C`, plus independent Rear Left, Rear Right, and Steering Wheel thresholds).
+  - **Full-trip passenger pickup (no 60-second cutoff):** Opening a passenger or rear door at any point during a drive — even 15 minutes into a trip — now automatically heats that seat (when set to **`Door`**) and switches **`Driver Only` (`Solo`)** cabin climate back **OFF** at **0% idle CPU**.
+  - **Hardware seat-sensor (`SBR`) & seatbelt support on wired-`can1` models:** Automatically reads `can1` seat-pressure-mat and seatbelt occupancy signals alongside per-door events on models where `can1` is wired to the head unit.
+
+<details>
+<summary>Technical details</summary>
+
+- Updates All-in-One CI packaging (`IONIQ-AIO-USB-Install.zip`, `IONIQ-AIO-USB-Update.zip`, `IONIQ-AIO-USB-Collect-Logs.zip`, `IONIQ-AIO-USB-Uninstall.zip`) to bundle [`LocalPaperAI/ioniqApp` `v2.8.12`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.12) (`ioniq-autoheat` per-zone `drv_t1..3` / `pas_t1..3` / `rl_t1..3` / `rr_t1..3` thresholds, full-trip `0x834B` passenger boarding without `BOARDING_WINDOW_MS`, interface-aware `can0` door vs `can1` `ValetModeCommon` SBR/seatbelt decoding, and 6-language QML threshold scope selector).
+</details>
+
+---
+
 ## v1.2.37 — 2026-12-25 — Smooth `2D` CarPlay Climate Full Control (`#2`), Cold-Boot Wireless Android Auto Screen Opening (`#42`), HV Battery Heater Power While Parked (`#59`), and Bundle [`IONIQ Tools v2.8.11`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.11)
 
 - **Fixes `2D` CarPlay Climate Full Control (`cmd-all`) temperature slider runaway and toggle fighting on Hyundai Elantra `CN7_PE` & Inster (`#2`)** *(diagnosed from a live `v1.2.36` Full Control CAN & `iap2vs` trace on a 2024 EU Hyundai Elantra `CN7_PE` `260820` by `@Adrixop95`)*:
