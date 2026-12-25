@@ -4,6 +4,26 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.46 — 2026-12-26 — Faster Post-Session CarPlay Reconnect (`#2`, PR `#73`) & Separator-Free Bluetooth MAC Privacy Masking (PR `#72`)
+
+- **Faster ~4–6 second CarPlay reconnect right after a session ends (`#2`, PR `#73`)** *(contributed by `@Adrixop95`, verified against `vbtd-51` disassembly)*:
+  - **Why reconnecting after an ended CarPlay session took ~10–12 seconds:** Whenever a CarPlay session ends, stock `vbtd` cancels active auto-connect (`StopAutoConnect`) and waits a full 5 seconds (`StartAutoConnectByProjection ... in 5000 ms`) before paging the phone's Bluetooth link again, and `iap2bt` previously waited for `vbtd` to bring Bluetooth back before dialing SPP.
+  - **How it is improved:** Right after `iap2bt`'s 3-second session cooldown, if the iPhone from that session is not back on Bluetooth yet (and matches the single device last seen on Bluetooth), `iap2bt` dials `ConnectSPP` directly **once** (saving ~3–5 seconds per reconnect; if the phone already walked away, `vbtd`'s normal 5-second `VBTTimer` expires and standard `StartAutoConnect` continues as before; opt-out: `/rw_data/om/iap2/no_redial` or `/run/iap2bt/no_redial`).
+- **Stronger privacy masking in collected diagnostic logs (PR `#72`)** *(contributed by `@Adrixop95`)*:
+  - Masks 12-digit Bluetooth addresses logged without colons by Broadcom's BSA stack (such as `btm_acl_removed: ACL Removed - RemBdAddr: a1b2c3d4e5f6` → `a1b2c3xxxxf6`) in `scripts/collect_logs.sh`, while leaving UUIDs, firmware build timestamps, and longer hex strings intact (`tests/redact.sh`).
+
+<details>
+<summary>Technical details</summary>
+
+- **Post-session `ConnectSPP` redial (`third_party/ioniq5-mods/iap2-bridge/src/main.rs`, PR `#73` by `@Adrixop95`):**
+  - Disassembly of `vbtd-51` confirms `StackDeviceStub::ConnectSPP` (`0x63b710`) → `VBTSppManager::Connect` (`0x492270`) does **not** require `RemoteDevice::IsConnected()`; it checks only `DeviceManager::GetSerialPortConnectionStatus` and `AdapterManager::GetPowerOffMode()/GetPowerMode()`, sets a `5000 ms` (`0x1388`) `VBTTimer` (`0x1902`), and dispatches `VBTSppHandler::VBTSppConnectReq` (`0x729ea0`) → `BrcmSpp::BrcmSppOpenCmd` (`0x7839c0`) → Broadcom `BSA_DgOpen` (`0x93b570`), which pages the target `BD_ADDR` over baseband ACL directly.
+  - `BtReconnectWatch::arm_redial()` fires at most once per `on_tunnel_end` after the 3 s cooldown when `last_seen` and `active_bt_mac` agree and `*connected == Some(false)`.
+- **Separator-less `BdAddr` redaction (`scripts/collect_logs.sh`, `tests/redact.sh`, PR `#72` by `@Adrixop95`):**
+  - Extends `mask_hex12_macs()` to match `[Bb][Dd]_?[Aa][Dd][Dd][Rr]([Ee][Ss][Ss])?[[:space:]]*[:=]?[[:space:]]*(0x)?` followed by exactly 12 hex digits, verified across `mawk`, `gawk`, `busybox awk`, and BSD `awk`.
+</details>
+
+---
+
 ## v1.2.45 — 2026-12-26 — Keep CarPlay Ultra Connected When Leaving the CarPlay Screen (`#2`, PR `#70`) & CI Test Isolation
 
 - **Fixes CarPlay Ultra disconnecting ~30 seconds after switching back to the car's native Home / menus (`#2`, PR `#70`)** *(root-caused and contributed by `@Adrixop95`, verified against `libAirPlay.so` disassembly)*:
