@@ -1729,7 +1729,7 @@ static int teardown_has_streams(const void *request)
 
 static void end_tracked_session(void *session, const char *why)
 {
-	int ended = 0, had_setup = 0, rel_pairing = 0;
+	int ended = 0, had_setup = 0, rel_pairing = 0, never_started = 0;
 	int is_finalize = (why && strcmp(why, "Finalize") == 0);
 	double sstart = 0.0;
 	int was_ultra = 0, was_corners = 0, was_vs_dock = 0;
@@ -1755,6 +1755,7 @@ static void end_tracked_session(void *session, const char *why)
 	if ((ended || had_setup || is_finalize) && g_session == NULL) {
 		rel_pairing = 1;
 	}
+	never_started = had_setup && !ended && g_session == NULL;
 	pthread_mutex_unlock(&g_sess_mu);
 	if (ended || is_finalize) {
 		__atomic_store_n(&g_playout_reset, 1, __ATOMIC_RELEASE);
@@ -1796,6 +1797,10 @@ static void end_tracked_session(void *session, const char *why)
 		cpaac_reset_screen_take_state();
 		tun_send(3, NULL, 0);
 		L("tunnel: session ended via %s (%lu in, %lu out, %lu failed)", why, g_tun_in, g_tun_out, g_tun_fail);
+	} else if (never_started) {
+		/* the phone left between SETUP and startSession: tell the bridge, which would wait out its 20 s (#2) */
+		tun_send(3, NULL, 0);
+		L("tunnel: session ended via %s before it started - bridge told to retry", why);
 	}
 }
 

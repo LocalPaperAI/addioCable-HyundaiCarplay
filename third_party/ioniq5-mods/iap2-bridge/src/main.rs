@@ -1998,7 +1998,7 @@ async fn run(mut c: conf::Conf) {
             run_accessory(ev::EvChannel::new(channel, ev_models), auth, id, cp, ev_tx, vfeed).await;
             let _ = end_tx.send(sid);
         });
-        Sess { sid, ch: None, wr, gated, dropped: 0, start_sent: false, started_at: Instant::now() }
+        Sess { sid, ch: None, wr, gated, dropped: 0, start_sent: false, started_at: Instant::now(), setup_failed_at: None }
     };
 
     // iAP2 inside the CarPlay session (tunnel.rs): the shim's FIFOs exist only when the script set
@@ -2046,12 +2046,7 @@ async fn run(mut c: conf::Conf) {
             .map(|(_, at)| tokio::time::Instant::from_std(at + Duration::from_millis(PENDING_PROTO_WAIT_MS)));
         let sess_deadline = if tun.is_none() {
             session.as_ref().map(|s| {
-                let limit = if s.start_sent {
-                    BT_POST_START_TIMEOUT_SECS
-                } else {
-                    BT_BRINGUP_TIMEOUT_SECS
-                };
-                tokio::time::Instant::from_std(s.started_at + Duration::from_secs(limit))
+                tokio::time::Instant::from_std(bringup_deadline(s.started_at, s.start_sent, s.setup_failed_at))
             })
         } else {
             None
@@ -2595,6 +2590,9 @@ async fn run(mut c: conf::Conf) {
                             .await;
                         }
                         bt_watch.on_tunnel_end(Instant::now());
+                    } else if let Some(s) = session.as_mut().filter(|s| s.start_sent && s.setup_failed_at.is_none()) {
+                        log!("iAP2 session #{}: the phone left the CarPlay session before it started - retrying in {SETUP_FAILED_GRACE_SECS} s", s.sid);
+                        s.setup_failed_at = Some(Instant::now());
                     }
                 }
             },
@@ -3538,6 +3536,13 @@ async fn run(mut c: conf::Conf) {
     }
 }
 
+/// When a Bluetooth iAP2 session without a Wi-Fi tunnel is given up.
+fn bringup_deadline(started_at: Instant, start_sent: bool, setup_failed_at: Option<Instant>) -> Instant {
+    let limit = if start_sent { BT_POST_START_TIMEOUT_SECS } else { BT_BRINGUP_TIMEOUT_SECS };
+    let stall = started_at + Duration::from_secs(limit);
+    setup_failed_at.map_or(stall, |t| stall.min(t + Duration::from_secs(SETUP_FAILED_GRACE_SECS)))
+}
+
 const MAX_RESYNCS: u32 = 5;
 const DETECT_MARKER: [u8; 6] = [0xFF, 0x55, 0x02, 0x00, 0xEE, 0x10];
 const DEFAULT_BT_RECONNECT_DELAY_SECS: u64 = 1;
@@ -3545,6 +3550,9 @@ const TUNNEL_END_COOLDOWN_SECS: u64 = 3;
 const HANDOVER_WAIT_SECS: u64 = 15;
 const BT_BRINGUP_TIMEOUT_SECS: u64 = 45;
 const BT_POST_START_TIMEOUT_SECS: u64 = 20;
+/// After the shim reports that the phone left between SETUP and startSession: time for the phone to
+/// come back by itself before the bridge starts over.
+const SETUP_FAILED_GRACE_SECS: u64 = 2;
 const BT_RETRY_MAX: u8 = 4;
 const BT_RETRY_INTERVAL_SECS: u64 = 5;
 const BT_DEFER_SECS: u64 = 1;
@@ -3737,6 +3745,7 @@ struct Sess {
     gated: bool,
     dropped: usize,
     start_sent: bool,
+    setup_failed_at: Option<Instant>,
     started_at: Instant,
 }
 
@@ -4331,6 +4340,16 @@ mod tests {
             Some(aa::SppProto::CarPlay),
         ));
         assert!(!super::should_defer_same_peer_aa_spp(true, None));
+    }
+
+    #[test]
+    fn failed_setup_shortens_the_wait_for_the_tunnel() {
+        let t0 = std::time::Instant::now();
+        let s = std::time::Duration::from_secs;
+        assert_eq!(super::bringup_deadline(t0, false, None), t0 + s(45));
+        assert_eq!(super::bringup_deadline(t0, true, None), t0 + s(20));
+        assert_eq!(super::bringup_deadline(t0, true, Some(t0 + s(6))), t0 + s(8));
+        assert_eq!(super::bringup_deadline(t0, true, Some(t0 + s(19))), t0 + s(20), "never later than the stall timer");
     }
 
     #[tokio::test]
