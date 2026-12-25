@@ -12,8 +12,10 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dlfcn.h>
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <link.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -1244,7 +1246,74 @@ int accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags)
  *      -> CAAPCtrl::onCBNoPingUSB() -> CAndroidAutoInterface::deinit(), killing a healthy session!
  *   2. handlePingRequest() (0x73270) arms a 3000 ms wired-USB single-ping death timer, which trips
  *      on transient 3-5 s Wi-Fi scans or BCM4359 BT/Wi-Fi coexistence pauses.
+ *
+ * CRITICAL ELF DT_NEEDED NOTE (#34):
+ * In /app/bin/AppProjection, `liblinux-head-unit.so` is DT_NEEDED #5 whereas
+ * `libCarPlayAppFramework.so` (this shim) is DT_NEEDED #8 (and `libreceiver-lib.so` is loaded
+ * after #8 as a child dependency of `liblinux-head-unit.so`). Therefore, symbols defined in
+ * `liblinux-head-unit.so` resolve to #5 ahead of #8 unless we explicitly rebind
+ * `liblinux-head-unit.so`'s `.got.plt` / `.got` relocation slots via `dl_iterate_phdr()`
+ * (`install_lhu_got_hooks()`) and resolve their real implementations from `liblinux-head-unit.so`'s
+ * own symbol table rather than `RTLD_NEXT`.
  * Opt-out marker for A/B testing: /run/iap2bt/aa.stock_ping. */
+typedef long (*PpcGetTsFn)(void *);
+typedef int  (*LhuSetTimerFn)(void *, int *, long, void (*)(int, void *), void *);
+typedef long (*PpcCheckTimeoutFn)(void *, long, long);
+typedef long (*DmSetByeByeFn)(void *, int);
+typedef long (*TbSetIoErrFn)(void *, unsigned char);
+typedef long (*AamDeinitFn)(void *);
+typedef void (*LvsAddSupCfgFn)(void *, int, const void *);
+
+static PpcGetTsFn        g_real_ppc_get_ts        = NULL;
+static LhuSetTimerFn     g_real_lhu_set_timer     = NULL;
+static PpcCheckTimeoutFn g_real_ppc_check_timeout = NULL;
+static DmSetByeByeFn     g_real_dm_set_byebye     = NULL;
+static TbSetIoErrFn      g_real_tb_set_io_err     = NULL;
+static AamDeinitFn       g_real_aam_deinit        = NULL;
+static LvsAddSupCfgFn    g_real_lvs_add_cfgs      = NULL;
+
+static void *aaw_self_dso_base(void)
+{
+	static void *cached = NULL;
+	void *b = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+	if (b) return b;
+	Dl_info dli;
+	if (dladdr((const void *)aaw_self_dso_base, &dli) != 0 && dli.dli_fbase != NULL) {
+		__atomic_store_n(&cached, dli.dli_fbase, __ATOMIC_RELEASE);
+		return dli.dli_fbase;
+	}
+	return NULL;
+}
+
+static int aaw_is_self_addr(const void *p)
+{
+	if (!p) return 0;
+	void *self_base = aaw_self_dso_base();
+	if (!self_base) return 0;
+	Dl_info dli;
+	return (dladdr(p, &dli) != 0 && dli.dli_fbase == self_base);
+}
+
+static void *resolve_lhu_real_sym(const char *sym_name)
+{
+	void *p = dlsym(RTLD_NEXT, sym_name);
+	if (p && !aaw_is_self_addr(p)) return p;
+
+	static const char * const lhu_paths[] = {
+		"/usr/lib/liblinux-head-unit.so",
+		"/app/lib/liblinux-head-unit.so",
+		"liblinux-head-unit.so",
+	};
+	for (size_t i = 0; i < sizeof(lhu_paths) / sizeof(lhu_paths[0]); i++) {
+		void *h = dlopen(lhu_paths[i], RTLD_LAZY | RTLD_NOLOAD);
+		if (!h) continue;
+		p = dlsym(h, sym_name);
+		dlclose(h);
+		if (p && !aaw_is_self_addr(p)) return p;
+	}
+	return NULL;
+}
+
 static int aaw_ping_fix_enabled(void)
 {
 	return __atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE) &&
@@ -1252,11 +1321,11 @@ static int aaw_ping_fix_enabled(void)
 	       access(CPAAC_RUNDIR "/aa.stock_ping", F_OK) != 0;
 }
 
-__attribute__((visibility("default")))
-long _ZN19PeriodicPingChecker12getTimestampEv(void *self)
+/* Note: each hook body is `static` so `install_lhu_got_hooks()` takes a direct PC-relative
+ * function address inside libcpaac.so rather than going through libcpaac.so's own GOT
+ * (which ld.so would otherwise bind to DT_NEEDED #5 `liblinux-head-unit.so`). */
+static long aaw_hook_ppc_getTimestamp(void *self)
 {
-	typedef long (*GetTsFn)(void *);
-	static GetTsFn real = NULL;
 	if (aaw_ping_fix_enabled()) {
 		struct timespec ts;
 		if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
@@ -1264,27 +1333,30 @@ long _ZN19PeriodicPingChecker12getTimestampEv(void *self)
 			return (long)ts.tv_sec * 1000L + (long)(ts.tv_nsec / 1000000L) + 1000000000L;
 		}
 	}
-	GetTsFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	PpcGetTsFn fn = __atomic_load_n(&g_real_ppc_get_ts, __ATOMIC_ACQUIRE);
 	if (!fn) {
-		fn = (GetTsFn)dlsym(RTLD_NEXT, "_ZN19PeriodicPingChecker12getTimestampEv");
-		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+		fn = (PpcGetTsFn)resolve_lhu_real_sym("_ZN19PeriodicPingChecker12getTimestampEv");
+		if (fn) __atomic_store_n(&g_real_ppc_get_ts, fn, __ATOMIC_RELEASE);
 	}
 	return fn ? fn(self) : 0L;
 }
 
 __attribute__((visibility("default")))
-int _ZN5Timer9set_timerEPilPFviPvES1_(
+long _ZN19PeriodicPingChecker12getTimestampEv(void *self)
+{
+	return aaw_hook_ppc_getTimestamp(self);
+}
+
+static int aaw_hook_lhu_set_timer(
 	void *self, int *key, long ms, void (*cb)(int, void *), void *arg)
 {
-	typedef int (*SetTimerFn)(void *, int *, long, void (*)(int, void *), void *);
-	static SetTimerFn real = NULL;
 	static void *ping_cb = NULL;
 	static int ping_cb_looked_up = 0;
 
-	SetTimerFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	LhuSetTimerFn fn = __atomic_load_n(&g_real_lhu_set_timer, __ATOMIC_ACQUIRE);
 	if (!fn) {
-		fn = (SetTimerFn)dlsym(RTLD_NEXT, "_ZN5Timer9set_timerEPilPFviPvES1_");
-		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+		fn = (LhuSetTimerFn)resolve_lhu_real_sym("_ZN5Timer9set_timerEPilPFviPvES1_");
+		if (fn) __atomic_store_n(&g_real_lhu_set_timer, fn, __ATOMIC_RELEASE);
 	}
 	if (!fn) return -1;
 
@@ -1308,14 +1380,18 @@ int _ZN5Timer9set_timerEPilPFviPvES1_(
 }
 
 __attribute__((visibility("default")))
-long _ZN19PeriodicPingChecker12checkTimeoutEll(void *self, long rtt, long sent_ts)
+int _ZN5Timer9set_timerEPilPFviPvES1_(
+	void *self, int *key, long ms, void (*cb)(int, void *), void *arg)
 {
-	typedef long (*CheckTimeoutFn)(void *, long, long);
-	static CheckTimeoutFn real = NULL;
-	CheckTimeoutFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	return aaw_hook_lhu_set_timer(self, key, ms, cb, arg);
+}
+
+static long aaw_hook_ppc_checkTimeout(void *self, long rtt, long sent_ts)
+{
+	PpcCheckTimeoutFn fn = __atomic_load_n(&g_real_ppc_check_timeout, __ATOMIC_ACQUIRE);
 	if (!fn) {
-		fn = (CheckTimeoutFn)dlsym(RTLD_NEXT, "_ZN19PeriodicPingChecker12checkTimeoutEll");
-		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+		fn = (PpcCheckTimeoutFn)resolve_lhu_real_sym("_ZN19PeriodicPingChecker12checkTimeoutEll");
+		if (fn) __atomic_store_n(&g_real_ppc_check_timeout, fn, __ATOMIC_RELEASE);
 	}
 	if (!fn) return 0L;
 
@@ -1338,16 +1414,19 @@ long _ZN19PeriodicPingChecker12checkTimeoutEll(void *self, long rtt, long sent_t
 	return fn(self, rtt, sent_ts);
 }
 
-/* ---- GAL disconnect-cause diagnostic passthrough interposers ---- */
 __attribute__((visibility("default")))
-long _ZN13DeviceManager15setByeByeReasonE12ByeByeReason(void *self, int reason)
+long _ZN19PeriodicPingChecker12checkTimeoutEll(void *self, long rtt, long sent_ts)
 {
-	typedef long (*SetByeByeFn)(void *, int);
-	static SetByeByeFn real = NULL;
-	SetByeByeFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	return aaw_hook_ppc_checkTimeout(self, rtt, sent_ts);
+}
+
+/* ---- GAL disconnect-cause diagnostic passthrough interposers ---- */
+static long aaw_hook_dm_setByeByeReason(void *self, int reason)
+{
+	DmSetByeByeFn fn = __atomic_load_n(&g_real_dm_set_byebye, __ATOMIC_ACQUIRE);
 	if (!fn) {
-		fn = (SetByeByeFn)dlsym(RTLD_NEXT, "_ZN13DeviceManager15setByeByeReasonE12ByeByeReason");
-		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+		fn = (DmSetByeByeFn)resolve_lhu_real_sym("_ZN13DeviceManager15setByeByeReasonE12ByeByeReason");
+		if (fn) __atomic_store_n(&g_real_dm_set_byebye, fn, __ATOMIC_RELEASE);
 	}
 	if (__atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE)) {
 		cpaac_log_ext("aaw-diag: DeviceManager::setByeByeReason(%d)", reason);
@@ -1356,15 +1435,18 @@ long _ZN13DeviceManager15setByeByeReasonE12ByeByeReason(void *self, int reason)
 }
 
 __attribute__((visibility("default")))
-long _ZN13TransportBase16setIOErrorStatusEb(void *self, unsigned char status)
+long _ZN13DeviceManager15setByeByeReasonE12ByeByeReason(void *self, int reason)
 {
-	typedef long (*SetIoErrFn)(void *, unsigned char);
-	static SetIoErrFn real = NULL;
+	return aaw_hook_dm_setByeByeReason(self, reason);
+}
+
+static long aaw_hook_tb_setIOErrorStatus(void *self, unsigned char status)
+{
 	int saved_errno = errno;
-	SetIoErrFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	TbSetIoErrFn fn = __atomic_load_n(&g_real_tb_set_io_err, __ATOMIC_ACQUIRE);
 	if (!fn) {
-		fn = (SetIoErrFn)dlsym(RTLD_NEXT, "_ZN13TransportBase16setIOErrorStatusEb");
-		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+		fn = (TbSetIoErrFn)resolve_lhu_real_sym("_ZN13TransportBase16setIOErrorStatusEb");
+		if (fn) __atomic_store_n(&g_real_tb_set_io_err, fn, __ATOMIC_RELEASE);
 	}
 	if (status != 0 && __atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE)) {
 		cpaac_log_ext("aaw-diag: TransportBase::setIOErrorStatus(1) (self=%p errno=%d)",
@@ -1375,14 +1457,17 @@ long _ZN13TransportBase16setIOErrorStatusEb(void *self, unsigned char status)
 }
 
 __attribute__((visibility("default")))
-long _ZN16CAndroidAutoMain6deinitEv(void *self)
+long _ZN13TransportBase16setIOErrorStatusEb(void *self, unsigned char status)
 {
-	typedef long (*DeinitFn)(void *);
-	static DeinitFn real = NULL;
-	DeinitFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	return aaw_hook_tb_setIOErrorStatus(self, status);
+}
+
+static long aaw_hook_aam_deinit(void *self)
+{
+	AamDeinitFn fn = __atomic_load_n(&g_real_aam_deinit, __ATOMIC_ACQUIRE);
 	if (!fn) {
-		fn = (DeinitFn)dlsym(RTLD_NEXT, "_ZN16CAndroidAutoMain6deinitEv");
-		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+		fn = (AamDeinitFn)resolve_lhu_real_sym("_ZN16CAndroidAutoMain6deinitEv");
+		if (fn) __atomic_store_n(&g_real_aam_deinit, fn, __ATOMIC_RELEASE);
 	}
 	if (__atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE)) {
 		cpaac_log_ext("aaw-diag: CAndroidAutoMain::deinit() called");
@@ -1390,18 +1475,21 @@ long _ZN16CAndroidAutoMain6deinitEv(void *self)
 	return fn ? fn(self) : 0L;
 }
 
-/* ---- LinuxVideoSinkBase::addSupportedConfigurations PLT interposer ---- */
 __attribute__((visibility("default")))
-void _ZN18LinuxVideoSinkBase26addSupportedConfigurationsEiRKSt6vectorI10ScreenInfoSaIS1_EE(
+long _ZN16CAndroidAutoMain6deinitEv(void *self)
+{
+	return aaw_hook_aam_deinit(self);
+}
+
+/* ---- LinuxVideoSinkBase & VideoSink maxUnacked (1 -> 8) interposers ---- */
+static void aaw_hook_lvs_addSupportedConfigurations(
 	void *self, int max_unacked, const void *screens)
 {
-	typedef void (*AddSupCfgFn)(void *, int, const void *);
-	static AddSupCfgFn real = NULL;
-	AddSupCfgFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	LvsAddSupCfgFn fn = __atomic_load_n(&g_real_lvs_add_cfgs, __ATOMIC_ACQUIRE);
 	if (!fn) {
-		fn = (AddSupCfgFn)dlsym(RTLD_NEXT,
+		fn = (LvsAddSupCfgFn)resolve_lhu_real_sym(
 			"_ZN18LinuxVideoSinkBase26addSupportedConfigurationsEiRKSt6vectorI10ScreenInfoSaIS1_EE");
-		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+		if (fn) __atomic_store_n(&g_real_lvs_add_cfgs, fn, __ATOMIC_RELEASE);
 	}
 	if (!fn) return;
 
@@ -1413,6 +1501,288 @@ void _ZN18LinuxVideoSinkBase26addSupportedConfigurationsEiRKSt6vectorI10ScreenIn
 		max_unacked = 8;
 	}
 	fn(self, max_unacked, screens);
+}
+
+__attribute__((visibility("default")))
+void _ZN18LinuxVideoSinkBase26addSupportedConfigurationsEiRKSt6vectorI10ScreenInfoSaIS1_EE(
+	void *self, int max_unacked, const void *screens)
+{
+	aaw_hook_lvs_addSupportedConfigurations(self, max_unacked, screens);
+}
+
+/* Direct PLT interposer on `libreceiver-lib.so` (loaded AFTER libcpaac.so, same as AudioSink):
+ * LinuxVideoSinkBase::addSupportedConfigurations (0x33444) stores `max_unacked` into
+ * `VideoSink+0x20` (`MediaSinkBase::max_unacked`) right before calling
+ * `VideoSink::addSupportedConfiguration`. Raising `VideoSink+0x20` here guarantees `max_unacked = 8`
+ * even without GOT rebinding. */
+__attribute__((visibility("default")))
+int _ZN9VideoSink25addSupportedConfigurationEiiiiiiii(
+	void *video_sink, int a1, int a2, int a3, int a4, int a5, int a6, int a7, int a8)
+{
+	typedef int (*AddVideoCfgFn)(void *, int, int, int, int, int, int, int, int);
+	static AddVideoCfgFn real = NULL;
+	AddVideoCfgFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (AddVideoCfgFn)dlsym(RTLD_NEXT, "_ZN9VideoSink25addSupportedConfigurationEiiiiiiii");
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	if (!fn) return 0;
+
+	if (video_sink != NULL &&
+	    __atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE) &&
+	    access(AAW_OFF_FLAG, F_OK) != 0 &&
+	    access(CPAAC_RUNDIR "/aa.stock_unacked", F_OK) != 0) {
+		int32_t *p_max_unacked = (int32_t *)((unsigned char *)video_sink + 0x20);
+		int32_t cur = *p_max_unacked;
+		if (cur >= 1 && cur < 8) {
+			*p_max_unacked = 8;
+			cpaac_log_ext("aaw: increased VideoSink maxUnacked %d -> 8 for 60 FPS Wi-Fi streaming (VideoSink)",
+				      (int)cur);
+		}
+	}
+	return fn(video_sink, a1, a2, a3, a4, a5, a6, a7, a8);
+}
+
+/* ---- ELF GOT binder for liblinux-head-unit.so (DT_NEEDED #5 < libcpaac.so #8) ---- */
+typedef struct {
+	const char *name;
+	void       *hook_fn;
+	void      **real_slot;
+} LhuGotHookSpec;
+
+static int get_vma_prot(uintptr_t addr)
+{
+	FILE *f = fopen("/proc/self/maps", "r");
+	if (!f) return -1;
+	char line[512];
+	int prot = -1;
+	while (fgets(line, sizeof(line), f)) {
+		unsigned long lo = 0, hi = 0;
+		char perms[8] = "";
+		if (sscanf(line, "%lx-%lx %7s", &lo, &hi, perms) == 3) {
+			if (addr >= (uintptr_t)lo && addr < (uintptr_t)hi) {
+				prot = 0;
+				if (perms[0] == 'r') prot |= PROT_READ;
+				if (perms[1] == 'w') prot |= PROT_WRITE;
+				if (perms[2] == 'x') prot |= PROT_EXEC;
+				break;
+			}
+		}
+	}
+	fclose(f);
+	return prot;
+}
+
+static int patch_got_entry(void **slot, void *new_fn)
+{
+	if (!slot || !new_fn) return 0;
+	if (__atomic_load_n(slot, __ATOMIC_ACQUIRE) == new_fn) return 0;
+
+	int orig_prot = get_vma_prot((uintptr_t)slot);
+	if (orig_prot >= 0 && (orig_prot & PROT_WRITE)) {
+		__atomic_store_n(slot, new_fn, __ATOMIC_RELEASE);
+		return 1;
+	}
+
+	long psize = sysconf(_SC_PAGESIZE);
+	if (psize <= 0) psize = 4096;
+	uintptr_t page = (uintptr_t)slot & ~(uintptr_t)(psize - 1);
+	if (mprotect((void *)page, (size_t)psize, PROT_READ | PROT_WRITE) != 0) {
+		return 0;
+	}
+	__atomic_store_n(slot, new_fn, __ATOMIC_RELEASE);
+	if (orig_prot >= 0 && !(orig_prot & PROT_WRITE)) {
+		(void)mprotect((void *)page, (size_t)psize, orig_prot);
+	}
+	return 1;
+}
+
+static uintptr_t elf_dyn_ptr(Elf64_Addr base, Elf64_Addr ptr)
+{
+	return (base != 0 && ptr < base) ? (uintptr_t)(base + ptr) : (uintptr_t)ptr;
+}
+
+typedef struct {
+	LhuGotHookSpec *specs;
+	size_t          nspecs;
+	void           *self_base;
+	int             pass;
+	int             patched;
+	int             modules_patched;
+} LhuGotWalkCtx;
+
+static void scan_rela_table(Elf64_Addr base, int resolve_only,
+			    const Elf64_Rela *rela, size_t rela_bytes,
+			    const Elf64_Sym *symtab, const char *strtab, size_t strsz,
+			    LhuGotWalkCtx *ctx)
+{
+	if (!rela || !symtab || !strtab || rela_bytes < sizeof(Elf64_Rela)) return;
+	size_t count = rela_bytes / sizeof(Elf64_Rela);
+	for (size_t i = 0; i < count; i++) {
+		uint32_t rtype = (uint32_t)ELF64_R_TYPE(rela[i].r_info);
+		if (rtype != R_X86_64_JUMP_SLOT && rtype != R_X86_64_GLOB_DAT) continue;
+		uint32_t sym_idx = (uint32_t)ELF64_R_SYM(rela[i].r_info);
+		if (sym_idx == 0) continue;
+		const Elf64_Sym *sym = &symtab[sym_idx];
+		if (sym->st_name == 0 || (strsz > 0 && sym->st_name >= strsz)) continue;
+		const char *sname = strtab + sym->st_name;
+
+		for (size_t k = 0; k < ctx->nspecs; k++) {
+			LhuGotHookSpec *sp = &ctx->specs[k];
+			if (strcmp(sname, sp->name) != 0) continue;
+
+			if (resolve_only) {
+				if (!__atomic_load_n(sp->real_slot, __ATOMIC_ACQUIRE) &&
+				    sym->st_shndx != SHN_UNDEF && sym->st_value != 0) {
+					void *cand = (void *)(base + sym->st_value);
+					if (!aaw_is_self_addr(cand)) {
+						__atomic_store_n(sp->real_slot, cand, __ATOMIC_RELEASE);
+					}
+				}
+			} else {
+				void *real_fn = __atomic_load_n(sp->real_slot, __ATOMIC_ACQUIRE);
+				if (real_fn && real_fn != sp->hook_fn) {
+					void **slot = (void **)(base + rela[i].r_offset);
+					if (patch_got_entry(slot, sp->hook_fn)) {
+						ctx->patched++;
+					}
+				}
+			}
+			break;
+		}
+	}
+}
+
+static int lhu_phdr_cb(struct dl_phdr_info *info, size_t size, void *data)
+{
+	(void)size;
+	LhuGotWalkCtx *ctx = (LhuGotWalkCtx *)data;
+	if (!info || !info->dlpi_phdr) return 0;
+
+	const char *name = info->dlpi_name ? info->dlpi_name : "";
+	if (strstr(name, "linux-vdso") != NULL) return 0;
+	if (ctx->self_base != NULL && (void *)info->dlpi_addr == ctx->self_base) return 0;
+	if (strstr(name, "libcpaac.so") != NULL || strstr(name, "libCarPlayAppFramework.so") != NULL) {
+		return 0;
+	}
+
+	int is_lhu = (name[0] != '\0' && strstr(name, "liblinux-head-unit.so") != NULL);
+	if (ctx->pass == 1 && !is_lhu) return 0;
+
+	const Elf64_Dyn *dyn = NULL;
+	for (Elf64_Half i = 0; i < info->dlpi_phnum; i++) {
+		if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
+			dyn = (const Elf64_Dyn *)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+			break;
+		}
+	}
+	if (!dyn) return 0;
+
+	const char       *strtab   = NULL;
+	const Elf64_Sym  *symtab   = NULL;
+	size_t            strsz    = 0;
+	const Elf64_Rela *jmprel   = NULL;
+	size_t            pltrelsz = 0;
+	int64_t           pltrel   = DT_RELA;
+	const Elf64_Rela *rela     = NULL;
+	size_t            relasz   = 0;
+
+	for (const Elf64_Dyn *d = dyn; d->d_tag != DT_NULL; d++) {
+		switch (d->d_tag) {
+		case DT_STRTAB:   strtab   = (const char *)elf_dyn_ptr(info->dlpi_addr, d->d_un.d_ptr); break;
+		case DT_SYMTAB:   symtab   = (const Elf64_Sym *)elf_dyn_ptr(info->dlpi_addr, d->d_un.d_ptr); break;
+		case DT_STRSZ:    strsz    = (size_t)d->d_un.d_val; break;
+		case DT_JMPREL:   jmprel   = (const Elf64_Rela *)elf_dyn_ptr(info->dlpi_addr, d->d_un.d_ptr); break;
+		case DT_PLTRELSZ: pltrelsz = (size_t)d->d_un.d_val; break;
+		case DT_PLTREL:   pltrel   = (int64_t)d->d_un.d_val; break;
+		case DT_RELA:     rela     = (const Elf64_Rela *)elf_dyn_ptr(info->dlpi_addr, d->d_un.d_ptr); break;
+		case DT_RELASZ:   relasz   = (size_t)d->d_un.d_val; break;
+		default: break;
+		}
+	}
+	if (!strtab || !symtab) return 0;
+
+	if (ctx->pass == 1) {
+		if (jmprel && pltrelsz > 0 && pltrel == DT_RELA) {
+			scan_rela_table(info->dlpi_addr, 1, jmprel, pltrelsz, symtab, strtab, strsz, ctx);
+		}
+		if (rela && relasz > 0) {
+			scan_rela_table(info->dlpi_addr, 1, rela, relasz, symtab, strtab, strsz, ctx);
+		}
+		void *lhu_dl = dlopen(name, RTLD_LAZY | RTLD_NOLOAD);
+		if (lhu_dl) {
+			for (size_t k = 0; k < ctx->nspecs; k++) {
+				LhuGotHookSpec *sp = &ctx->specs[k];
+				if (__atomic_load_n(sp->real_slot, __ATOMIC_ACQUIRE)) continue;
+				void *cand = dlsym(lhu_dl, sp->name);
+				if (cand && !aaw_is_self_addr(cand)) {
+					__atomic_store_n(sp->real_slot, cand, __ATOMIC_RELEASE);
+				}
+			}
+			dlclose(lhu_dl);
+		}
+		return 0;
+	}
+
+	int before = ctx->patched;
+	if (jmprel && pltrelsz > 0 && pltrel == DT_RELA) {
+		scan_rela_table(info->dlpi_addr, 0, jmprel, pltrelsz, symtab, strtab, strsz, ctx);
+	}
+	if (rela && relasz > 0) {
+		scan_rela_table(info->dlpi_addr, 0, rela, relasz, symtab, strtab, strsz, ctx);
+	}
+	if (ctx->patched > before) {
+		ctx->modules_patched++;
+	}
+	return 0;
+}
+
+static void install_lhu_got_hooks(void)
+{
+	static int installed = 0;
+	if (__atomic_exchange_n(&installed, 1, __ATOMIC_ACQ_REL)) return;
+
+	LhuGotHookSpec specs[] = {
+		{ "_ZN19PeriodicPingChecker12getTimestampEv",
+		  (void *)aaw_hook_ppc_getTimestamp,
+		  (void **)&g_real_ppc_get_ts },
+		{ "_ZN5Timer9set_timerEPilPFviPvES1_",
+		  (void *)aaw_hook_lhu_set_timer,
+		  (void **)&g_real_lhu_set_timer },
+		{ "_ZN19PeriodicPingChecker12checkTimeoutEll",
+		  (void *)aaw_hook_ppc_checkTimeout,
+		  (void **)&g_real_ppc_check_timeout },
+		{ "_ZN18LinuxVideoSinkBase26addSupportedConfigurationsEiRKSt6vectorI10ScreenInfoSaIS1_EE",
+		  (void *)aaw_hook_lvs_addSupportedConfigurations,
+		  (void **)&g_real_lvs_add_cfgs },
+		{ "_ZN13DeviceManager15setByeByeReasonE12ByeByeReason",
+		  (void *)aaw_hook_dm_setByeByeReason,
+		  (void **)&g_real_dm_set_byebye },
+		{ "_ZN13TransportBase16setIOErrorStatusEb",
+		  (void *)aaw_hook_tb_setIOErrorStatus,
+		  (void **)&g_real_tb_set_io_err },
+		{ "_ZN16CAndroidAutoMain6deinitEv",
+		  (void *)aaw_hook_aam_deinit,
+		  (void **)&g_real_aam_deinit },
+	};
+
+	LhuGotWalkCtx ctx;
+	ctx.specs           = specs;
+	ctx.nspecs          = sizeof(specs) / sizeof(specs[0]);
+	ctx.self_base       = aaw_self_dso_base();
+	ctx.pass            = 1;
+	ctx.patched         = 0;
+	ctx.modules_patched = 0;
+
+	/* Pass 1: resolve real definitions inside liblinux-head-unit.so */
+	dl_iterate_phdr(lhu_phdr_cb, &ctx);
+
+	/* Pass 2: rebind GOT/PLT slots across AppProjection, liblinux-head-unit.so, libreceiver-lib.so, etc. */
+	ctx.pass = 2;
+	dl_iterate_phdr(lhu_phdr_cb, &ctx);
+
+	cpaac_log_ext("aaw: bound %d GOT slot(s) across %d module(s) for liblinux-head-unit.so (CLOCK_MONOTONIC + 15s Wi-Fi ping + VideoSink)",
+		      ctx.patched, ctx.modules_patched);
 }
 
 /* ---- AudioSink::addSupportedConfiguration PLT interposer ----
@@ -2906,6 +3276,7 @@ void aaw_init(const char *exe)
 	__atomic_store_n(&g_aaw_hooks_active, 1, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_aaw_want_capture, 1, __ATOMIC_RELEASE);
 	cpaac_log_ext("aaw: mode=%s - armed CAAPCtrl capture, TCP/VideoSink hooks, and starting controller thread", mode);
+	install_lhu_got_hooks();
 
 	pthread_t tid;
 	pthread_attr_t attr;

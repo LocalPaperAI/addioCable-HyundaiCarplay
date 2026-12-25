@@ -4,6 +4,25 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.39 — 2026-12-25 — Stop Wireless Android Auto ~2–3 Minute Spotify & Session Cuts on GPS/DAB Clock Updates (`#34`)
+
+- **Fixes Wireless Android Auto briefly dropping and reconnecting every ~2–3 minutes during Spotify / music playback (`#34`)** *(diagnosed from a `v1.2.37` Hyundai IONIQ 5 `260128` + Galaxy S25 Ultra bugreport by `@pellz0r`, and verified live on a `260128` Gen5W_L VM)*:
+  - **What was happening:** Even when the 5 GHz Wi-Fi connection remained 100% solid (zero Wi-Fi disconnects and zero Broadcom radio errors), Wireless Android Auto could briefly cut out back to the Home screen for ~2 seconds and immediately reconnect every couple of minutes, pausing Spotify mid-song.
+  - **Why it happened:** Stock `AppProjection` loads its built-in Android Auto library (`liblinux-head-unit.so`) ahead of `libCarPlayAppFramework.so` in Linux's library lookup order. Because of that load order, our monotonic-clock and 15-second Wi-Fi ping protections (and 8-frame 60 FPS video buffer) were being shadowed by `liblinux-head-unit.so`'s built-in wired-USB functions — leaving a strict **3-second wall-clock (`gettimeofday`) USB ping check** active. Whenever the car's GPS or DAB radio updated the system clock (`systemd: Time has been changed`, which occurs every ~2–3 minutes while driving) or a transient 3-second Wi-Fi scan occurred, `AppProjection` falsely declared *"USB ping lost"* (`onCBNoPingUSB`) and restarted the session.
+  - **How it is fixed:** `libcpaac.so` now explicitly rebinds `liblinux-head-unit.so`'s own runtime relocation table (`GOT/PLT`) at startup (and hooks `VideoSink` directly in `libreceiver-lib.so`), ensuring Wireless Android Auto always uses **`CLOCK_MONOTONIC`** (completely immune to GPS/DAB clock jumps), the **15-second Wi-Fi ping tolerance**, and **8-frame Wi-Fi video buffering** alongside the **16-packet audio buffer**.
+
+<details>
+<summary>Technical details</summary>
+
+- `vendor/aawireless.c` (`#34`):
+  - Root cause from `@pellz0r`'s `v1.2.37` `ioniqApp-bugreport.txt` (`IONIQ 5`, `260128`, `mode=aa`, Galaxy S25 Ultra): `dmesg` confirmed 0 Broadcom `CYW88359` `EVENT_LOG_BUF` / AMPDU TX errors and 0 `wlan0` disassociations (`HT40 ch 149l`, `ampdu_tx=0`, `manual_mode=1` completely stable), while `systemd[1]: Time has been changed` fired repeatedly (`44.9 s`, `56.9 s`, `70.9 s`, `190.9 s`, `293.8 s`) and `AppManager_info.txt` logged `requestShow AppId[APP_HOME][11] reason[30]` (`CAAPCtrl::onCBNoPingUSB()`) at `225.9 s` (`16:00:05 UTC`).
+  - In `/app/bin/AppProjection`'s ELF `DT_NEEDED` table, `liblinux-head-unit.so` is slot `#5` while `libCarPlayAppFramework.so` (`libcpaac.so`) is slot `#8` (and `libreceiver-lib.so` loads after `#8` as a child of `#5`). As a result, exported interposers for symbols defined inside `liblinux-head-unit.so` (`PeriodicPingChecker::getTimestamp`, `Timer::set_timer`, `PeriodicPingChecker::checkTimeout`, `LinuxVideoSinkBase::addSupportedConfigurations`, `DeviceManager::setByeByeReason`, `TransportBase::setIOErrorStatus`, `CAndroidAutoMain::deinit`) were shadowed by `#5` — and taking their default-visibility function pointers inside `libcpaac.so` also resolved via `R_X86_64_GLOB_DAT` back to `#5`.
+  - Moves all 7 hook bodies into `static` internal functions (`aaw_hook_*`, direct PC-relative `lea rip` addresses immune to `R_X86_64_GLOB_DAT` shadowing), adds `install_lhu_got_hooks()` (2-pass `dl_iterate_phdr()` GOT/PLT binder resolving real implementations from `liblinux-head-unit.so` in pass 1 and rebinding `R_X86_64_JUMP_SLOT` / `R_X86_64_GLOB_DAT` slots with `RELRO`-safe `mprotect` in pass 2), and adds direct `libreceiver-lib.so` PLT interposition on `_ZN9VideoSink25addSupportedConfigurationEiiiiiiii` (`VideoSink+0x20` `max_unacked: 1 -> 8`).
+  - Verified live on `260128` `gen5w-vm` (`UNECE=1`, 0 Smack denials): `AppProjection` logs `aaw: bound 7 GOT slot(s) across 1 module(s) for liblinux-head-unit.so`, calling `liblinux-head-unit.so`'s `PeriodicPingChecker::getTimestamp()@plt` (`0x1f380`) returns `CLOCK_MONOTONIC + 1e9` (`0 ms` drift), and calling `Timer::set_timer@plt` (`0x1ec50`) with `(3000, pingTimerHandler)` widens the timer inside `liblinux-head-unit.so` to `15000 ms`.
+</details>
+
+---
+
 ## v1.2.38 — 2026-12-25 — Bundle [`IONIQ Tools v2.8.12`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.12) (Per-Seat Auto-Heat Temperature Thresholds & Full-Trip Passenger Pickup)
 
 - **Bundles [`IONIQ Tools v2.8.12`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.12)** in all `IONIQ-AIO-USB-*.zip` All-in-One USB packages (`ioniqApp#20`, requested by `@blfarkas`):
