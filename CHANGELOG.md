@@ -4,6 +4,20 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.40 — 2026-12-25 — Bundle [`IONIQ Tools v2.8.13`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.13) (Instant IONIQ Control Backend Loading)
+
+- **Bundles [`IONIQ Tools v2.8.13`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.13)** in all `IONIQ-AIO-USB-*.zip` All-in-One USB packages:
+  - **Instant backend loading when opening IONIQ Control (~1–2 ms instead of 2–4 seconds):** `ioniqappd` now starts earlier during head-unit boot and maintains a pre-warmed in-memory snapshot of vehicle, CarPlay/Android Auto, Auto-Heat, and Wi-Fi status (with automatic invalidation and background refresh on any toggle), so **IONIQ Control** populates immediately on open without waiting on *"Service offline"*.
+  - **~10× faster live status refreshes & button toggles:** Eliminates ~250+ per-poll child script/helper process forks (`systemctl`, 25 `ioniq-*.sh` launches, 27 `awk` escapes, repeated `/proc/mounts` scans, `DMClient.log` scans, 40 MB CAN log `wc -l` counts, and idle USB `.mp4` probes) in `ioniqapp-ctl.sh`.
+
+<details>
+<summary>Technical details</summary>
+
+- Updates All-in-One CI packaging (`IONIQ-AIO-USB-*.zip`) to bundle [`LocalPaperAI/ioniqApp` `v2.8.13`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.13) (`ioniqappd` `MAP_SHARED` `SharedCache` with `GET /api/status?fast=1` stale-while-revalidate and post-`POST` atomic invalidation, plus in-process `build_tier12_status_json` / `fast_read_carplay_settings` in `ioniqapp-ctl.sh`).
+</details>
+
+---
+
 ## v1.2.39 — 2026-12-25 — Stop Wireless Android Auto ~2–3 Minute Spotify & Session Cuts on GPS/DAB Clock Updates (`#34`)
 
 - **Fixes Wireless Android Auto briefly dropping and reconnecting every ~2–3 minutes during Spotify / music playback (`#34`)** *(diagnosed from a `v1.2.37` Hyundai IONIQ 5 `260128` + Galaxy S25 Ultra bugreport by `@pellz0r`, and verified live on a `260128` Gen5W_L VM)*:
