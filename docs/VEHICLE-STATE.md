@@ -209,6 +209,27 @@ Two cuts were observed in the initial `cmd-all` car test of 2026-12-22 (~1 and 2
    - In `libAirPlay.so`, when keepalive times out ~8 s after an abrupt stream drop, `AirPlayReceiverSessionTearDown` (`0x1763e`) frees `MirroredRingBuffer`, `AirTunesClock`, and the event socket *before* `AirPlayReceiverSessionPlatformFinalize` runs, leaving `g_session` non-NULL while `tun_down_thread` (e.g. `EvChannel`'s 10 s `0xA101` heartbeat) could call `AirPlayReceiverSessionSendiAPMessage(g_session)`, and an older session's delayed `Finalize` could shut down listeners already opened by a reconnecting session's `SETUP`.
    - **Fix:** Interposed `AirPlayReceiverSessionTearDown` to clear `g_session` under `g_sess_mu` *before* `libAirPlay` frees session internals, scoped data-stream listeners and `g_vs_tx` sockets to their owning `session` pointer (`ds_shutdown_session`), and added `CFStringGetCString` fallback (`cfstr_read`) wherever `CFStringGetCStringPtr` can return `NULL`.
 
+## Climate controls in the Ultra and Apps styles
+
+Status: **works in the car** in the Ultra style (owner test and photos on `v1.2.42`, IONIQ 6 EU `260128`,
+2026-12-25). The Apps style is host-tested only.
+
+The full climate popover belongs to the bottom dock of the classic mode. With the Ultra theme the dock is on the
+side, `dock-bottom` has no effect (issue #32), and the Climate app shows one card per seat. In that card iOS puts
+temperature, fan and vents in three columns and pins the seat button at the place of the third one, so the seat
+button covers the first vent (seen on an IONIQ 6; the Climate app of iOS 26.1 has the same fixed position).
+
+The Apps style has the same Climate app. So in both styles, on a car with heated or ventilated seats, `iap2vs` leaves
+the vents out of the description, and the Car page offers what the card does not. The rows are always there, so that
+the permission can change during a session; without `cmd-all` a tap is refused and the switch goes back.
+
+- **Climate**: on/off, front defrost (MAX), and the car's four air directions. Switching the chosen
+  direction off gives AUTO.
+- **Seats**: the current levels, then one button per seat for heating and for ventilation (only what the seat has).
+  A tap goes 3, 2, 1, off.
+
+They use the same closed command list as the Climate app. The classic mode is unchanged.
+
 ## Bottom dock (`dock-bottom`)
 
 iOS shows the climate in the dock only when it is at the bottom, and this SDK sends no `viewAreas`.

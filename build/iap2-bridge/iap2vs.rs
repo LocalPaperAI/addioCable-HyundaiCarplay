@@ -146,6 +146,8 @@ struct Profile {
     is_2d: bool,
     rhd: bool,
     ultra: bool,
+    /// the "Apps" style: Climate and Vehicle apps without the Ultra theme
+    apps: bool,
     lang: Lang,
     seats: [u8; 2],
     cmd_all: bool,
@@ -203,6 +205,16 @@ fn detect_ultra() -> bool {
         return Path::new("/run/iap2bt/cpaac.ultra").exists();
     }
     Path::new("/rw_data/om/iap2/vs_ultra").exists()
+}
+
+fn detect_apps() -> bool {
+    if Path::new("/rw_data/om/iap2/vs_classic").exists() {
+        return false;
+    }
+    if Path::new("/run/iap2bt").is_dir() && Path::new("/run/iap2bt/cpaac.ids").exists() {
+        return Path::new("/run/iap2bt/cpaac.apps").exists();
+    }
+    Path::new("/rw_data/om/iap2/vs_apps").exists()
 }
 
 fn detect_vehicle_dark() -> Option<bool> {
@@ -481,6 +493,7 @@ impl Profile {
             is_2d,
             rhd: detect_rhd(),
             ultra: detect_ultra(),
+            apps: detect_apps(),
             lang: detect_lang(),
             seats: climate_can::seats(),
             cmd_all: allowed.allows_all(),
@@ -639,13 +652,22 @@ fn car_rows(p: &Profile) -> Vec<SettingRow> {
     rows.push(row("outside", l_outside, "thermometer.medium", sec, RowKind::Line("-".into())));
     rows.push(row("aux", l_aux, "bolt", sec, RowKind::Line("-".into())));
     rows.push(row("odometer", l_odo, "road.lanes", sec, RowKind::Line("-".into())));
-    rows.push(row(
-        "seats",
-        l_seats,
-        if p.rhd { "carseat.right" } else { "carseat.left" },
-        sec,
-        RowKind::Line("-".into()),
-    ));
+    let comfort = comfort_rows(p);
+    // the levels stand above the seat buttons, which cannot show them
+    let seat_section = comfort.last().filter(|r| r.kind == RowKind::Button).map(|r| r.section.clone());
+    let at = comfort.iter().position(|r| r.kind == RowKind::Button).unwrap_or(0);
+    let mut comfort = comfort;
+    comfort.insert(
+        at,
+        row(
+            "seats",
+            l_seats,
+            if p.rhd { "carseat.right" } else { "carseat.left" },
+            seat_section.as_deref().unwrap_or(sec),
+            RowKind::Line("-".into()),
+        ),
+    );
+    rows.extend(comfort);
 
     // Always advertise Rear window defogger (both 2D 0x038/0x15E and 3DHigh 0x4A1/0x414) and
     // Heated steering wheel (!is_2d) in CarPlay's Car Page regardless of cmd_all:
@@ -690,6 +712,199 @@ fn car_rows(p: &Profile) -> Vec<SettingRow> {
     rows
 }
 
+/// The Ultra Climate card has room for the seat button or the vents, not both: iOS pins the seat button at the
+/// place of the third column, which is the vents' (seen on an IONIQ 6; same rule in the Climate app of iOS 26.1).
+/// So with a seat button the vents leave the card and comfort_rows() offers them on the Car page.
+fn vents_on_car_page(p: &Profile) -> bool {
+    (p.ultra || p.apps) && climate_can::seats().iter().any(|o| climate_can::seat_steps(*o) != (0, 0))
+}
+
+/// The vent modes of the car (climate_can.rs) by Car page row
+const AIR_ROWS: [(&str, i64); 4] = [("air_face", 1), ("air_face_feet", 2), ("air_feet", 3), ("air_feet_glass", 4)];
+/// (row, climate key, heating or else ventilation)
+const SEAT_ROWS: [(&str, &str, bool); 4] = [
+    ("seat_heat_driver", "driverSeatHeating", true),
+    ("seat_vent_driver", "driverSeatHeating", false),
+    ("seat_heat_passenger", "passengerSeatHeating", true),
+    ("seat_vent_passenger", "passengerSeatHeating", false),
+];
+
+/// Car page rows for what the side-dock Climate card has no room for (the bottom dock's popover shows it all).
+/// The rows are there whatever the permission is, like the others: without cmd-all a tap is refused and the
+/// switch goes back. Switches follow the car; a seat button goes one level down per tap, as the car's own does: 3, 2, 1, off.
+fn comfort_rows(p: &Profile) -> Vec<SettingRow> {
+    if !(p.ultra || p.apps) {
+        return Vec::new();
+    }
+    let l: [&str; 12] = match p.lang {
+        Lang::De => [
+            "Klima",
+            "Klimaanlage an",
+            "Frontscheibe entfrosten (MAX)",
+            "Luft: Gesicht",
+            "Luft: Gesicht + Füße",
+            "Luft: Füße",
+            "Luft: Füße + Scheibe",
+            "Sitze",
+            "Sitzheizung Fahrer",
+            "Sitzbelüftung Fahrer",
+            "Sitzheizung Beifahrer",
+            "Sitzbelüftung Beifahrer",
+        ],
+        Lang::Fr => [
+            "Climatisation",
+            "Climatisation allumée",
+            "Dégivrage avant (MAX)",
+            "Air : visage",
+            "Air : visage + pieds",
+            "Air : pieds",
+            "Air : pieds + pare-brise",
+            "Sièges",
+            "Siège chauffant conducteur",
+            "Siège ventilé conducteur",
+            "Siège chauffant passager",
+            "Siège ventilé passager",
+        ],
+        Lang::It => [
+            "Climatizzazione",
+            "Clima acceso",
+            "Sbrinamento anteriore (MAX)",
+            "Aria: viso",
+            "Aria: viso + piedi",
+            "Aria: piedi",
+            "Aria: piedi + parabrezza",
+            "Sedili",
+            "Sedile riscaldato guida",
+            "Sedile ventilato guida",
+            "Sedile riscaldato passeggero",
+            "Sedile ventilato passeggero",
+        ],
+        Lang::Sv => [
+            "Klimat",
+            "Klimat på",
+            "Avfrostning fram (MAX)",
+            "Luft: ansikte",
+            "Luft: ansikte + fötter",
+            "Luft: fötter",
+            "Luft: fötter + vindruta",
+            "Säten",
+            "Stolsvärme förare",
+            "Stolsventilation förare",
+            "Stolsvärme passagerare",
+            "Stolsventilation passagerare",
+        ],
+        Lang::Tr => [
+            "Klima",
+            "Klima açık",
+            "Ön buz çözme (MAX)",
+            "Hava: yüz",
+            "Hava: yüz + ayak",
+            "Hava: ayak",
+            "Hava: ayak + ön cam",
+            "Koltuklar",
+            "Koltuk ısıtma, sürücü",
+            "Koltuk havalandırma, sürücü",
+            "Koltuk ısıtma, yolcu",
+            "Koltuk havalandırma, yolcu",
+        ],
+        Lang::En => [
+            "Climate",
+            "Climate on",
+            "Front defrost (MAX)",
+            "Air: face",
+            "Air: face + feet",
+            "Air: feet",
+            "Air: feet + windshield",
+            "Seats",
+            "Heated seat, driver",
+            "Ventilated seat, driver",
+            "Heated seat, passenger",
+            "Ventilated seat, passenger",
+        ],
+    };
+    let row = |id: &str, label: &str, symbol: &str, section: &str, kind: RowKind| SettingRow {
+        id: id.into(),
+        label: label.into(),
+        symbol: symbol.into(),
+        section: section.into(),
+        kind,
+    };
+    let switch = |id, label, symbol| row(id, label, symbol, l[0], RowKind::Switch(false));
+    let mut rows = vec![
+        switch("climate_on", l[1], "power"),
+        switch("defrost_front", l[2], "windshield.front.and.heat.waves"),
+    ];
+    if vents_on_car_page(p) {
+        let symbols = [
+            "figure.seated.side.air.upper",
+            "figure.seated.side.air.upper.and.lower",
+            "figure.seated.side.air.lower",
+            "figure.seated.side.windshield.front.and.heat.waves",
+        ];
+        for (n, (id, _)) in AIR_ROWS.iter().enumerate() {
+            rows.push(switch(id, l[3 + n], symbols[n]));
+        }
+    }
+    for (n, (id, _, heating)) in SEAT_ROWS.iter().enumerate() {
+        let (heat, vent) = climate_can::seat_steps(climate_can::seats()[n / 2]);
+        if (if *heating { heat } else { vent }) == 0 {
+            continue;
+        }
+        let symbol = match ((n < 2) != p.rhd, *heating) {
+            (true, true) => "carseat.left.and.heat.waves",
+            (true, false) => "carseat.left.fan",
+            (false, true) => "carseat.right.and.heat.waves",
+            (false, false) => "carseat.right.fan",
+        };
+        rows.push(row(id, l[8 + n], symbol, l[7], RowKind::Button));
+    }
+    rows
+}
+
+/// What the car shows for the comfort_rows() switches; only what it said
+fn comfort_switches(frames: &climate_can::Frames) -> Vec<(&'static str, &'static str, bool)> {
+    let c = frames.climate();
+    let yes = |k: &str| c.get(k).map(|v| v == &json!(true) || v.as_i64().is_some_and(|n| n > 0));
+    let mut out = Vec::new();
+    for (row, key) in [("climate_on", "on"), ("defrost_front", "maxDefrost")] {
+        if let Some(on) = yes(key) {
+            out.push((row, key, on));
+        }
+    }
+    if let Some(mode) = frames.vent_mode() {
+        let running = yes("on") == Some(true);
+        out.extend(AIR_ROWS.map(|(row, m)| (row, "ventMode", running && i64::from(mode) == m)));
+    }
+    out
+}
+
+/// A tap on a comfort_rows() row as (climate key, value) for Commands::ask
+fn comfort_wish(
+    row: &str,
+    on: bool,
+    frames: &climate_can::Frames,
+    goals: &Commands,
+) -> Option<(&'static str, Value)> {
+    if let Some((_, mode)) = AIR_ROWS.iter().find(|(r, _)| *r == row) {
+        // switching the chosen direction off leaves the choice to the car
+        return Some(if on { ("ventMode", json!(mode)) } else { ("auto", json!(true)) });
+    }
+    if let Some((_, key, heating)) = SEAT_ROWS.iter().find(|(r, _, _)| *r == row) {
+        let seat = usize::from(*key == "passengerSeatHeating");
+        let (heat, vent) = climate_can::seat_steps(frames.seat_options()[seat]?);
+        // taps faster than the car answers count from where the last one is going
+        let shown = frames.climate().get(*key).cloned();
+        let level = goals.target(key).cloned().or(shown)?.as_i64()?;
+        let (level, top, sign) = if *heating { (level, heat, 1) } else { (-level, vent, -1) };
+        return Some((key, json!(sign * if level > 0 { level - 1 } else { top })));
+    }
+    match row {
+        "climate_on" => Some(("on", json!(on))),
+        "defrost_front" => Some(("maxDefrost", json!(on))),
+        _ => None,
+    }
+}
+
 /// The description in `/info` (`cpaac.vspi`) and the `configResponse` answered here must describe the exact same car.
 fn build_car(p: &Profile) -> VehicleState {
     climate_can::set_rhd(p.rhd);
@@ -711,10 +926,14 @@ fn build_car(p: &Profile) -> VehicleState {
         panel: "Cluster_Display".into(),
         zones: [String::new(), String::new()],
     });
-    VehicleState::new(false, "0.2.3", "2026-12-23 16:00")
+    let mut car = VehicleState::new(false, "0.2.4", "2026-12-23 20:00")
         .without_radio()
         .with_variant(if p.ultra { "DBX" } else { "" })
-        .with_climate(true)
+        .with_climate(true);
+    if vents_on_car_page(p) {
+        car = car.without_vents();
+    }
+    car
         .with_cluster_content(cluster.as_ref())
         .with_engines(engines)
         .with_settings(&car_rows(p))
@@ -759,13 +978,14 @@ fn save_seats_and_info(info: &str, saved: &str, profile: &Profile) {
         std::fs::read_to_string(saved).is_ok_and(|s| s == text) || std::fs::write(saved, &text).is_ok();
     let result = write_info_plist(info, profile);
     println!(
-        "[iap2vs] {} profile {} (ev={}, 2d={}, rhd={}, ultra={}, cmd_all={}), seats driver {:?}, passenger {:?}; description {}, {}",
+        "[iap2vs] {} profile {} (ev={}, 2d={}, rhd={}, ultra={}, apps={}, cmd_all={}), seats driver {:?}, passenger {:?}; description {}, {}",
         uptime(),
         profile.vehicle_name,
         profile.is_ev,
         profile.is_2d,
         profile.rhd,
         profile.ultra,
+        profile.apps,
         profile.cmd_all,
         climate_can::seat_steps(d),
         climate_can::seat_steps(p),
@@ -1209,6 +1429,7 @@ fn run(
     let mut gauges_told = Map::new();
     let mut rear_defog_told: Option<bool> = None;
     let mut rear_defog_asked: Option<(bool, Instant)> = None;
+    let mut comfort_told: Vec<(&'static str, bool)> = Vec::new();
     let mut wheel_told: Option<bool> = None;
     let mut wheel_asked: Option<(bool, Instant)> = None;
     let mut precond_told: Option<bool> = None;
@@ -1342,13 +1563,14 @@ fn run(
                             climate_can::set_is_2d(detected.is_2d);
                             climate_can::set_rhd(detected.rhd);
                             println!(
-                                "[iap2vs] {} profile refreshed: {} (ev={}, 2d={}, rhd={}, ultra={}, cmd_all={})",
+                                "[iap2vs] {} profile refreshed: {} (ev={}, 2d={}, rhd={}, ultra={}, apps={}, cmd_all={})",
                                 uptime(),
                                 detected.vehicle_name,
                                 detected.is_ev,
                                 detected.is_2d,
                                 detected.rhd,
                                 detected.ultra,
+                                detected.apps,
                                 detected.cmd_all
                             );
                             advertised_profile = detected;
@@ -1375,6 +1597,7 @@ fn run(
                         gauges_told.clear();
                         rear_defog_told = None;
                         rear_defog_asked = None;
+                        comfort_told.clear();
                         wheel_told = None;
                         wheel_asked = None;
                         precond_told = None;
@@ -1397,6 +1620,10 @@ fn run(
                         if let Some(rd) = frames.rear_defog() {
                             let _ = state.set_setting("rear_defog", &json!(rd));
                             rear_defog_told = Some(rd);
+                        }
+                        for (row, _, on) in comfort_switches(&frames) {
+                            let _ = state.set_setting(row, &json!(on));
+                            comfort_told.push((row, on));
                         }
                         if let Some(w) = frames.wheel_heat() {
                             let _ = state.set_setting("wheel", &json!(w));
@@ -1647,6 +1874,24 @@ fn run(
                                         wheel_told = Some(actual);
                                     }
                                 }
+                                row if comfort_wish(row, on, &frames, &goals).is_some() => {
+                                    let now = Instant::now();
+                                    drag_quiet_until = Some(now + DRAG_HOLDOFF);
+                                    // the phone already shows its own tap: remember that, so that the car's
+                                    // state goes back to it when nothing comes of the command
+                                    if let Some((r, _, _)) =
+                                        comfort_switches(&frames).into_iter().find(|(r, _, _)| *r == row)
+                                    {
+                                        comfort_told.retain(|(t, _)| *t != r);
+                                        comfort_told.push((r, on));
+                                    }
+                                    if let Some((key, target)) = comfort_wish(row, on, &frames, &goals) {
+                                        let wish = Map::from_iter([(key.to_string(), target)]);
+                                        for line in goals.ask(allowed(), &[key], &wish, &frames, now) {
+                                            println!("[iap2vs] {} car page: {line}", uptime());
+                                        }
+                                    }
+                                }
                                 other => {
                                     println!("[iap2vs] {} car page: unknown row '{other}' -> {on}", uptime());
                                 }
@@ -1844,6 +2089,18 @@ fn run(
                 if precond_told != Some(runs) {
                     answers.extend(state.set_setting("precond", &json!(runs)));
                     precond_told = Some(runs);
+                }
+            }
+
+            // Reconcile the climate switches of the Car page, except those still on their way
+            if drag_quiet_until.is_none() {
+                for (row, key, on) in comfort_switches(&frames) {
+                    if goals.pending(key) || comfort_told.contains(&(row, on)) {
+                        continue;
+                    }
+                    answers.extend(state.set_setting(row, &json!(on)));
+                    comfort_told.retain(|(r, _)| *r != row);
+                    comfort_told.push((row, on));
                 }
             }
 
@@ -2115,6 +2372,7 @@ mod tests {
             is_2d: false,
             rhd: false,
             ultra: true,
+            apps: false,
             lang: Lang::En,
             seats: [6, 6],
             cmd_all: true,
@@ -2183,6 +2441,7 @@ mod tests {
 
     #[test]
     fn rhd_swaps_driver_and_passenger_layout_keys_in_climate_and_seats() {
+        climate_can::with_2d_for_test(false, || {
         fn zone_and_seat_layout(p: &Profile) -> Vec<(i64, String)> {
             let car = build_car(p);
             let (_, val) = car.info_entry();
@@ -2252,6 +2511,7 @@ mod tests {
             is_2d: false,
             rhd: false,
             ultra: true,
+            apps: false,
             lang: Lang::En,
             seats: [6, 6],
             cmd_all: true,
@@ -2280,6 +2540,7 @@ mod tests {
                 (1029, "seat_front_left".into()),
             ]
         );
+        });
     }
 
     #[test]
@@ -2340,6 +2601,7 @@ mod tests {
                 is_2d: true,
                 rhd: false,
                 ultra: true,
+                apps: false,
                 lang: Lang::En,
                 seats: [0, 0],
                 cmd_all: true,
@@ -2391,6 +2653,7 @@ mod tests {
                 is_2d: true,
                 rhd: false,
                 ultra: true,
+                apps: false,
                 lang: Lang::En,
                 seats: [0, 0],
                 cmd_all: false,
@@ -2437,6 +2700,129 @@ mod tests {
                 !updates.is_empty(),
                 "set_climate after mid-session restart must emit updateNotify for 20.0 / Lo"
             );
+        });
+    }
+
+    fn full_profile() -> Profile {
+        Profile {
+            vehicle_name: "IONIQ 6".into(),
+            is_ev: true,
+            is_2d: false,
+            rhd: false,
+            ultra: true,
+            apps: false,
+            lang: Lang::Fr,
+            seats: [6, 6],
+            cmd_all: true,
+            precond_script: Some("p".into()),
+            sli_script: Some("s".into()),
+            tools_script: Some("t".into()),
+        }
+    }
+
+    fn names(p: &Profile) -> String {
+        format!("{:?}", build_car(p).info_entry().1)
+    }
+
+    #[test]
+    fn ultra_moves_the_vents_to_the_car_page_and_drops_no_row() {
+        climate_can::with_2d_for_test(false, || {
+        climate_can::set_seats([6, 6]);
+        let p = full_profile();
+        let rows = car_rows(&p);
+        let all = names(&p);
+        for r in &rows {
+            assert!(all.contains(&format!("{:?}", r.id)), "{} was dropped", r.id);
+        }
+        for (id, _) in AIR_ROWS {
+            assert!(rows.iter().any(|r| r.id == id));
+        }
+        for (id, _, _) in SEAT_ROWS {
+            assert!(rows.iter().any(|r| r.id == id && r.kind == RowKind::Button && r.section == "Sièges"));
+        }
+        let vents = |p: &Profile| {
+            let state = build_car(p);
+            state.climate().unwrap().contains_key("ventUpper")
+        };
+        assert!(!vents(&p));
+
+        // the classic bottom dock stays as it was: vents in the popover, none of these rows
+        let classic = Profile { ultra: false, ..p.clone() };
+        // the Apps style has the same Climate and Vehicle apps
+        let apps = Profile { ultra: false, apps: true, ..p.clone() };
+        assert!(!vents(&apps));
+        assert_eq!(car_rows(&apps).len(), car_rows(&p).len());
+        assert!(vents(&classic));
+        assert!(!car_rows(&classic).iter().any(|r| r.id == "climate_on" || r.id == "air_face"));
+        // the permission can change during a session: same description
+        let read = Profile { cmd_all: false, ..p.clone() };
+        assert_eq!(names(&read), all);
+        assert_eq!(rows.iter().filter(|r| r.symbol == "windshield.rear.and.heat.waves").count(), 1);
+
+        // heating only: no ventilation button; no seat heating at all: the vents may stay in the card
+        climate_can::set_seats([2, 2]);
+        let rows = car_rows(&p);
+        assert!(rows.iter().any(|r| r.id == "seat_heat_driver"));
+        assert!(!rows.iter().any(|r| r.id == "seat_vent_driver"));
+        climate_can::set_seats([0, 0]);
+        assert!(vents(&p));
+        let rows = car_rows(&p);
+        assert!(!rows.iter().any(|r| r.id == "air_face" || r.id == "seat_heat_driver"));
+        assert!(rows.iter().any(|r| r.id == "seats"));
+        climate_can::set_seats([6, 6]);
+        });
+    }
+
+    #[test]
+    fn car_page_taps_become_the_known_commands() {
+        climate_can::with_2d_for_test(false, || {
+        let mut f = climate_can::Frames::default();
+        // running, face, by hand, seats with heating and ventilation: driver heating 1, passenger off
+        f.load("E038001#0000001010101001 E038201#0000000100080800 E038301#0000001001000000 E038401#000000010DFF0003 496#36 475#16 414#0000000000000000");
+        let c = f.climate();
+        assert_eq!((c["on"].clone(), c["driverSeatHeating"].clone()), (json!(true), json!(1)));
+        let now = Instant::now();
+        let mut goals = Commands::default();
+        let tap = |goals: &mut Commands, row: &str, on: bool| {
+            let (key, v) = comfort_wish(row, on, &f, goals).unwrap();
+            let wish = Map::from_iter([(key.to_string(), v.clone())]);
+            goals.ask(Allowed::All, &[key], &wish, &f, now);
+            (key, v)
+        };
+        assert_eq!(tap(&mut goals, "seat_heat_driver", true), ("driverSeatHeating", json!(0)));
+        // the car has not answered yet: the next tap starts from "off"
+        assert_eq!(tap(&mut goals, "seat_heat_driver", true), ("driverSeatHeating", json!(3)));
+        assert_eq!(tap(&mut goals, "seat_heat_driver", true), ("driverSeatHeating", json!(2)));
+        goals.clear();
+        assert_eq!(tap(&mut goals, "seat_vent_driver", true), ("driverSeatHeating", json!(-3)));
+        assert_eq!(tap(&mut goals, "seat_vent_driver", true), ("driverSeatHeating", json!(-2)));
+        goals.clear();
+
+        for (row, on) in [
+            ("climate_on", false),
+            ("defrost_front", true),
+            ("air_face_feet", true),
+            ("air_feet", true),
+            ("air_feet_glass", true),
+            ("air_face", false),
+            ("seat_heat_passenger", true),
+            ("seat_vent_passenger", true),
+        ] {
+            goals.clear();
+            tap(&mut goals, row, on);
+            let (sent, _) = goals.next(&f, now);
+            assert!(!sent.is_empty(), "{row} sends nothing");
+            assert!(sent.iter().all(climate_cmd::known), "{row}: {sent:?}");
+        }
+        // only the chosen direction is lit
+        let lit: Vec<_> = comfort_switches(&f).into_iter().filter(|s| s.2).map(|s| s.0).collect();
+        assert_eq!(lit, ["climate_on", "air_face"]);
+        assert!(comfort_wish("home", true, &f, &goals).is_none());
+        // read-only: refused, and nothing is pending, so the switch goes back
+        goals.clear();
+        let wish = Map::from_iter([("on".to_string(), json!(false))]);
+        goals.ask(Allowed::Nothing, &["on"], &wish, &f, now);
+        assert!(goals.is_empty() && !goals.pending("on"));
         });
     }
 }

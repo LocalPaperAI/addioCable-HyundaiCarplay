@@ -438,6 +438,10 @@ impl Commands {
     pub fn is_empty(&self) -> bool {
         self.goals.is_empty()
     }
+    /// what this key is on its way to, if anything
+    pub fn target(&self, key: &str) -> Option<&Value> {
+        self.goals.iter().find(|g| g.key == key).map(|g| &g.target)
+    }
     pub fn clear(&mut self) {
         self.goals.clear();
         self.max_under_way = false;
