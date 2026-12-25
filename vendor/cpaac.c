@@ -4713,40 +4713,6 @@ EXPORT void AudioStreamSetFormat(void *stream, const ASBD *fmt)
 	pthread_mutex_unlock(&g_pcm_ch_mu);
 }
 
-static pthread_once_t g_media_alsa_probe_once = PTHREAD_ONCE_INIT;
-static void **g_vtv_device_alsa;
-static int g_media_alsa_abi_ok;
-
-static void probe_media_alsa_abi_once(void)
-{
-	void **vtv = (void **)dlsym(RTLD_DEFAULT, "_ZTV10DeviceALSA");
-	const uint8_t *open_fn = (const uint8_t *)dlsym(RTLD_DEFAULT, "_ZN10DeviceALSA4openEv");
-	if (!vtv || !open_fn) {
-		L("alsa upmix: DeviceALSA symbols missing (vtv=%p open=%p) - ABI probe disabled", (void *)vtv, (const void *)open_fn);
-		return;
-	}
-	int found = 0;
-	for (size_t i = 0; i + 4 <= 384; i++) {
-		if (open_fn[i] == 0x48 && open_fn[i + 1] == 0x8d &&
-		    open_fn[i + 2] == 0x7a && open_fn[i + 3] == 0x08) {
-			found = 1;
-			break;
-		}
-	}
-	if (!found) {
-		L("alsa upmix: DeviceALSA::open() signature 48 8d 7a 08 not found - ABI probe disabled");
-		return;
-	}
-	g_vtv_device_alsa = vtv;
-	g_media_alsa_abi_ok = 1;
-}
-
-static int probe_media_alsa_abi(void)
-{
-	pthread_once(&g_media_alsa_probe_once, probe_media_alsa_abi_once);
-	return g_media_alsa_abi_ok;
-}
-
 EXPORT int32_t AudioStreamPrepare(void *stream)
 {
 	typedef int32_t (*PrepFn)(void *);
@@ -4757,16 +4723,17 @@ EXPORT int32_t AudioStreamPrepare(void *stream)
 	if (!real) return ERR_PARAM;
 	int32_t st = real(stream);
 	if (st != 0 || !stream || disabled()) return st;
-	if (!probe_media_alsa_abi()) return st;
 	if (!get_ctx) get_ctx = (GetCtxFn)dlsym(RTLD_DEFAULT, "AudioStreamGetContext");
 	void *ctx = get_ctx ? get_ctx(stream) : NULL;
 	if (!ctx || ((uintptr_t)ctx & 7u) != 0 || (uintptr_t)ctx < 0x10000u) return st;
 	/* AudioStreamContext layout (verified in libCarPlayMediaFramework.so 260128/260820 @ 0xaeee..0xb1c4, 0xca9d):
 	 * +0x78 = DeviceALSA *inputAlsa (capture, only when +0x28 hasInput == 1)
-	 * +0x80 = DeviceALSA *outputAlsa (playback); DeviceALSA +0x08 = snd_pcm_t *mPcmHandle (validated via vtable + g_pcm_ch). */
+	 * +0x80 = DeviceALSA *outputAlsa (playback); DeviceALSA +0x08 = snd_pcm_t *mPcmHandle.
+	 * The check is the lookup in g_pcm_ch below: only a handle our own hw_params hooks have seen is converted.
+	 * Do not require DeviceALSA's symbols here: dlsym(RTLD_DEFAULT) returns NULL for them on the unit, which
+	 * switched the conversion off for every stream in v1.2.43 (#2). */
 	void *out_alsa = *(void **)((char *)ctx + 0x80);
 	if (!out_alsa || ((uintptr_t)out_alsa & 7u) != 0 || (uintptr_t)out_alsa < 0x10000u) return st;
-	if (*(void * const *)out_alsa != (void *)(g_vtv_device_alsa + 2)) return st;
 	snd_pcm_t *pcm = *(snd_pcm_t **)((char *)out_alsa + 0x08);
 	if (!pcm) return st;
 	int noupmix = (access(NOUPMIX_FLAG, F_OK) == 0);
