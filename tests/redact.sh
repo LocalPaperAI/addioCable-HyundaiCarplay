@@ -28,6 +28,9 @@ vin KM8ABCDEFGH123456 U5YABCDEFGH123456 KMHABCDEFGH123456
 12:43:10.0001  TX   0x6e7  10 14 53 65 63 72 65 74
 12:43:10.0002  TX   0x49b  10 14 53 65 63 72 65 74
 backtrace ip=0x7f1234567890 sp=0x7fff12345678 bt_mac=0xAABBCCDDEEFF Device ID is 0x112233445566
+[[BSA][btm_acl.c:510] btm_acl_removed: ACL Removed - RemBdAddr: a1b2c3d4e5f6]
+bd_addr=0xA1B2C3D4E5F6 BdAddr a1b2c3d4e5f6
+uuid 669A0C20-0008-F4BD-E611-CB52007AE14D BdAddr: a1b2c3d4e5f60718 build_001_260812221718/x
 LOG
 cp "$om/iap2bt.log" "$om/history/prev-1/last-session/iap2bt.log"
 cp "$om/iap2bt.log" "$tmp/log_data/BT/vbt1.log"
@@ -49,6 +52,10 @@ grep -q "ssid='IONIQ6-CarPlay' passphrase 13 chars from store" "$tmp/out"
 grep -q 'backtrace ip=0x7f1234567890 sp=0x7fff12345678' "$tmp/out"
 grep -q 'bt_mac=0xAABBCCxxxxFF Device ID is 0x112233xxxx66' "$tmp/out"
 ! grep -qiE 'AABBCCDDEEFF|112233445566' "$tmp/out"
+# The Bluetooth stack logs the phone's address without separators.
+grep -q 'ACL Removed - RemBdAddr: a1b2c3xxxxf6\]$' "$tmp/out"
+grep -q '^bd_addr=0xA1B2C3xxxxF6 BdAddr a1b2c3xxxxf6$' "$tmp/out"
+grep -q 'E611-CB52007AE14D BdAddr: a1b2c3d4e5f60718 build_001_260812221718/x$' "$tmp/out"
 [ "$(wc -l < "$tmp/out")" -eq "$(wc -l < "$om/iap2bt.log")" ]
 
 # flight-box: every file on the stick is filtered, and raw packet captures stay in the car.

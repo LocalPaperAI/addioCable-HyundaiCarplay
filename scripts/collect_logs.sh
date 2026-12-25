@@ -159,7 +159,7 @@ redact_stream() {
 	}
 	function mask_hex12_macs(str,    out, m, h, low) {
 		out = ""
-		while (match(str, "(bt_mac=0x|bt_mac=|mac=0x|mac=|bssid=0x|bssid=|device_id=0x|device_id=|Device ID is 0x|ID: )" hex12_re)) {
+		while (match(str, "(bt_mac=0x|bt_mac=|mac=0x|mac=|bssid=0x|bssid=|device_id=0x|device_id=|Device ID is 0x|ID: |[Bb][Dd]_?[Aa][Dd][Dd][Rr]([Ee][Ss][Ss])?[[:space:]]*[:=]?[[:space:]]*(0x)?)" hex12_re)) {
 			m = substr(str, RSTART, RLENGTH)
 			if (substr(str, RSTART + RLENGTH, 1) ~ /[0-9A-Fa-f]/) {
 				out = out substr(str, 1, RSTART + RLENGTH - 1)
