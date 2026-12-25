@@ -840,7 +840,7 @@ pub fn write_aa_ev_snapshot(
     fixed_soc: Option<f64>,
     fixed_range: Option<u16>,
 ) {
-    *BATTERY_NOW.lock().unwrap_or_else(|e| e.into_inner()) = (tel.soc_pct, tel.battery_temp_c);
+    *BATTERY_NOW.lock().unwrap_or_else(|e| e.into_inner()) = (fixed_soc.or(tel.soc_pct), tel.battery_temp_c);
     let _ = std::fs::remove_file(AA_EV_DISABLED_PATH);
     let seq = AA_EV_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_add(1).max(1);
     let bytes = build_aa_ev_snapshot_bytes(profile, tel, fixed_soc, fixed_range, seq);
@@ -1146,6 +1146,7 @@ impl EvTelemetry {
         self.hvac_temp_shown = None;
         self.aux_w = None;
         self.battery_heater_w = 0;
+        BATTERY_NOW.lock().unwrap_or_else(|e| e.into_inner()).1 = None;
         known
     }
 

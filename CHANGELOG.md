@@ -4,6 +4,30 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.35 — 2026-12-25 — Opt-In Automatic Battery Preconditioning for Google Maps Fast Chargers on Android Auto (`#58`, `#21`)
+
+- **Automatic HV battery preconditioning on the way to a DC fast charger in Google Maps on Android Auto (`aa-precond-on`)** *(contributed & road-verified on a 2024 Hyundai IONIQ 6 `260820` driving to a 300 kW fast charger by `@Kobe-Wulteputte` in PR #58, addressing `#21`)*:
+  - **What it does:** Normally, E-GMP cars (IONIQ 5, IONIQ 6, Kia EV6) only warm the high-voltage battery automatically when navigating with the built-in Hyundai/Kia navigation. With **`aa-precond-on`** enabled, `addioCable` watches your active Android Auto Google Maps route and automatically starts [`IONIQ Tools`](https://github.com/LocalPaperAI/ioniqApp)'s battery preconditioning when your **next stop** is a DC fast charger (**`50 kW` or higher**), battery charge is **`≥ 20%`**, and the coldest battery module is **`< 20 °C`**.
+  - **Temperature-adaptive lead time (`10–45 minutes` before arrival):** Starts earlier for colder batteries (~`0.4 °C/min` warm-up rate toward `21 °C` — e.g. ~`38 min` out at `6 °C`, ~`16 min` out at `15 °C`, `10 min` out at `19 °C`), re-triggers once if a deep-winter drive needs longer than the car's 30-minute heater cycle, and automatically stops once the coldest battery module reaches **`21 °C`** or if you cancel/reroute away from the charger for more than 30 seconds.
+  - **Works seamlessly with the IONIQ Tools Preconditioning button:** Uses the exact same **IONIQ Tools** preconditioning service (`/rw_data/ioniqapp/bin/ioniq-precond.sh`), so the split-screen / status-bar Preconditioning button lights up, shows the on-screen toast, and remains in full manual control (if you turn preconditioning off with the button, `addioCable` will not turn it back on for that stop; if you started it manually, `addioCable` leaves it alone).
+  - **Opt-in by default (`aa-precond-on` / `aa-precond-off`):** Off by default. To enable it on an **IONIQ-AIO** / **IONIQ Tools** install, place an empty file named **`aa-precond-on`** on a USB stick and plug it in once (takes effect live without a reboot; **`aa-precond-off`** turns it back off).
+- **Fixes Google Maps charging-station power decoding in Android Auto navigation metadata (`#58`):**
+  - Previously, field `2` of Android Auto's `ChargingStationDetails` protobuf was misread as a connector count instead of rated station power in Watts (logging a `300 kW` charger as `max_power_kw=-1`). `iap2bt` now decodes rated charger power (`W → kW`) and per-stop arrival time (`destination_distances[0]`) accurately for the upcoming stop.
+
+<details>
+<summary>Technical details</summary>
+
+- `third_party/ioniq5-mods/iap2-bridge/src/precond.rs`, `src/ev.rs`, `src/main.rs` (PR #58):
+  - New state machine `Precond` (`Idle` / `On { since, again }` / `Done`) polled every 5 s (`25 × 200 ms` `hud_tick`) with `hud.next_charger()` and `ev::battery_now()` (`(soc_pct, battery_temp_c)`).
+  - Gated by `/rw_data/om/aa-precond` + executable `/rw_data/ioniqapp/bin/ioniq-precond.sh` presence, `kw >= 50`, `soc >= 20.0%`, `temp_c < 20.0 °C`, and `secs <= lead_secs(temp_c)` (`((21.0 - temp_c) * 2.5 + 1.0).clamp(10.0, 45.0) * 60.0`), verifying `/run/ioniqapp/precond.pid` against `/proc/<pid>/cmdline` (`ioniq-precond`) to match `ioniq-precond.sh`'s `is_running()` check and ignore stale PID files.
+- `third_party/ioniq5-mods/iap2-bridge/src/hud.rs` (PR #58):
+  - Decodes `ChargingStationDetails` field `2` as Watts (`v / 1000` kW, `> 0`) on the first destination (`stops == 1`), records `aa_next_stop_s` from `destination_distances.first().time_to_arrival_seconds`, clears `aa_next_stop_s` whenever the first stop (`aa_next_stop`) changes or `charging_station` clears so stale ETAs cannot carry across route changes before `N7` arrives, and exposes `Hud::next_charger()`.
+- `usb-control/payload.sh`, `templates/iap2_bridge.sh.in`, `install.sh`, `README.md`, `usb-control/README.md` (PR #58):
+  - Live `aa-precond-on` / `aa-precond-off` USB stick markers (`/rw_data/om/aa-precond` with `open_smack`, cleaned up on `uninstall`).
+</details>
+
+---
+
 ## v1.2.34 — 2026-12-25 — Accurate Apple Maps EV Arrival Battery % (`#57`) & Multi-Recycle Kia EV6 FastBoot Startup Tolerance (`#56`)
 
 - **Fixes Apple Maps predicting an arrival battery percentage 1–2% higher than the car's actual current battery level (`#57`)** *(diagnosed from Kia EV6 `260820` drive logs and cluster/CarPlay comparison photo by `@sjepper`)*:

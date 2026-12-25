@@ -66,11 +66,31 @@ fn due(c: Charger, soc: Option<f64>, temp_c: Option<f32>) -> bool {
     soc >= MIN_SOC && t < SKIP_C && secs <= lead_secs(t)
 }
 
+fn script_running_at(pid_path: &Path, proc_root: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(pid_path) else {
+        return false;
+    };
+    let Ok(pid) = raw.trim().parse::<u32>() else {
+        return false;
+    };
+    if pid == 0 {
+        return false;
+    }
+    if !proc_root.is_dir() {
+        return true;
+    }
+    std::fs::read(proc_root.join(pid.to_string()).join("cmdline"))
+        .map(|cmd| cmd.windows(b"ioniq-precond".len()).any(|w| w == b"ioniq-precond"))
+        .unwrap_or(false)
+}
+
 impl Precond {
     /// Called every few seconds. `soc` and `temp_c` (coldest part) are `None` while unknown.
     pub fn poll(&mut self, charger: Option<Charger>, soc: Option<f64>, temp_c: Option<f32>) {
-        let charger = charger.filter(|_| Path::new(FLAG).exists());
-        let Some(what) = self.step(Instant::now(), charger, soc, temp_c, Path::new(RUNNING).exists()) else {
+        let enabled = Path::new(FLAG).exists() && Path::new(SCRIPT).is_file();
+        let charger = charger.filter(|_| enabled);
+        let running = script_running_at(Path::new(RUNNING), Path::new("/proc"));
+        let Some(what) = self.step(Instant::now(), charger, soc, temp_c, running) else {
             return;
         };
         log!("precond: {what:?} ({charger:?}, battery {soc:?} % / {temp_c:?} C)");
@@ -196,5 +216,27 @@ mod tests {
             (60.2, NEAR, 17.0, false, None),
             (61.0, NEAR, 17.0, false, None),
         ]);
+    }
+
+    #[test]
+    fn pid_file_check_ignores_missing_or_stale_pid() {
+        let dir = std::env::temp_dir().join(format!("precond-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let proc_dir = dir.join("proc");
+        let pid_file = dir.join("precond.pid");
+        std::fs::create_dir_all(proc_dir.join("4242")).unwrap();
+        std::fs::create_dir_all(proc_dir.join("9999")).unwrap();
+        std::fs::write(proc_dir.join("4242").join("cmdline"), b"/bin/sh\0/rw_data/ioniqapp/bin/ioniq-precond.sh\0session\0").unwrap();
+        std::fs::write(proc_dir.join("9999").join("cmdline"), b"/usr/bin/wpa_supplicant\0").unwrap();
+
+        assert!(!script_running_at(&pid_file, &proc_dir));
+        std::fs::write(&pid_file, "4242\n").unwrap();
+        assert!(script_running_at(&pid_file, &proc_dir));
+        // Reused PID belonging to another process or dead PID must report false
+        std::fs::write(&pid_file, "9999\n").unwrap();
+        assert!(!script_running_at(&pid_file, &proc_dir));
+        std::fs::write(&pid_file, "7777\n").unwrap();
+        assert!(!script_running_at(&pid_file, &proc_dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

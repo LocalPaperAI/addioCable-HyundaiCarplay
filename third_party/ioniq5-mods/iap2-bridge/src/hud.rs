@@ -757,6 +757,7 @@ struct Route {
     road: Option<String>,
     dest: Option<String>,
     /// Android Auto: the next stop, `dist_remaining` and `time_remaining` are for the last one
+    aa_next_stop: Option<String>,
     aa_charging_station: Option<AaChargingStation>,
     aa_next_stop_s: Option<u64>,
     source: Option<String>,
@@ -1405,6 +1406,11 @@ impl Hud {
         if let Some(dest) = notif.destinations.last().filter(|s| !s.is_empty()) {
             self.route.dest = Some(dest.clone());
         }
+        let next_stop = notif.destinations.first().filter(|s| !s.is_empty()).cloned();
+        if next_stop != self.route.aa_next_stop || notif.charging_station.is_none() {
+            self.route.aa_next_stop_s = None;
+        }
+        self.route.aa_next_stop = next_stop;
         if let Some(cs) = notif.charging_station {
             if self.route.aa_charging_station != Some(cs) {
                 self.route.aa_charging_station = Some(cs);
@@ -4391,6 +4397,11 @@ mod tests {
         h.on_aa_nav_packet(&format!("N6\t{}\n", to_hex(&home_first)));
         assert_eq!(h.next_charger(), None);
         h.on_aa_nav_packet(&format!("N6\t{}\n", to_hex(&n6_chg)));
+        assert_eq!(
+            h.next_charger(),
+            Some(crate::precond::Charger { kw: 300, secs: None }),
+            "switching next stop must wait for matching N7 instead of reusing previous stop ETA"
+        );
         h.on_aa_nav_packet("S\t2\n");
         assert_eq!(h.next_charger(), None);
     }
