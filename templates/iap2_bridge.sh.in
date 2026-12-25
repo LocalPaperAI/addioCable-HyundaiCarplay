@@ -1096,11 +1096,14 @@ vs_info(){   # <file>: vspi.bplist, matching this car's profile, seats, Ultra/Cl
 }
 start_vs(){
   _vs=$(dirname "$0")/iap2vs; [ -s "$_vs" ] || _vs="$OM/iap2/iap2vs"
+  _want_style=classic
   if [ -f "$OM/iap2/vs_listen" ] && [ -d "$R" ]; then
     if [ -f "$OM/iap2/vs_ultra" ] && [ ! -f "$OM/iap2/vs_classic" ] && [ ! -f "$OM/iap2/vs_apps" ]; then
+      _want_style=ultra
       rm -f "$R/cpaac.apps"
       : > "$R/cpaac.ultra"; chmod 644 "$R/cpaac.ultra" 2>/dev/null; chsmack -a '*' "$R/cpaac.ultra" 2>/dev/null
     elif [ -f "$OM/iap2/vs_apps" ] && [ ! -f "$OM/iap2/vs_classic" ]; then
+      _want_style=apps
       rm -f "$R/cpaac.ultra"
       : > "$R/cpaac.apps"; chmod 644 "$R/cpaac.apps" 2>/dev/null; chsmack -a '*' "$R/cpaac.apps" 2>/dev/null
     else
@@ -1113,30 +1116,58 @@ start_vs(){
   fi
   [ -f "$R/cpaac.vspi" ] || { stop_vs; rm -f "$R/cpaac.ultra" "$R/cpaac.apps"; return 0; }
   if [ ! -s "$_vs" ]; then L "vehicle state: iap2vs missing - listening only"; return 0; fi
+  # Always stage /tmp/CANService atomically so iap2vs can issue read-only SetDATCInitialRequest /
+  # SetUSMInitialRequest even in View-only mode without hitting ETXTBSY on an in-flight call;
+  # climate/volume writes stay strictly gated on $R/vs-cmd.
+  if [ ! -x /tmp/CANService ] || ! cmp -s "$_vs" /tmp/CANService 2>/dev/null; then
+    rm -f /tmp/CANService.new
+    if cp "$_vs" /tmp/CANService.new && chmod 755 /tmp/CANService.new; then
+      chsmack -a '_' /tmp/CANService.new 2>/dev/null
+      mv -f /tmp/CANService.new /tmp/CANService
+    else
+      rm -f /tmp/CANService.new /tmp/CANService
+      L "vehicle state: cannot stage /tmp/CANService - initial CAN query & commands unavailable"
+    fi
+  fi
+  _cmd=$(sed -n 's/^[[:space:]]*\(temp\|all\)[[:space:]]*$/\1/p' "$OM/iap2/vs_cmd" 2>/dev/null | head -1)
+  # Hot-update $R/vs-cmd in place when iap2vs is already running with the same style & binary,
+  # keeping active CarPlay registerRequest subscriptions (self.followed) intact mid-session (#2).
+  _cur_vp=$(cat "$R/vs.pid" 2>/dev/null)
+  if [ -n "$_cur_vp" ] && kill -0 "$_cur_vp" 2>/dev/null &&
+     [ "$(cat "$R/vs.style" 2>/dev/null)" = "$_want_style" ] &&
+     [ -x "$B/iap2vs" ] && cmp -s "$_vs" "$B/iap2vs" 2>/dev/null &&
+     [ -p "$R/cpvs.up" ] && [ -p "$R/cpvs.down" ]; then
+    if [ -n "$_cmd" ] && [ -x /tmp/CANService ]; then
+      echo "$_cmd" > "$R/vs-cmd"
+    else
+      rm -f "$R/vs-cmd"
+      _cmd=
+    fi
+    L "iap2vs already running, pid $_cur_vp (style=$_want_style; hot-updated commands: ${_cmd:-none})"
+    return 0
+  fi
   stop_vs
   for f in cpvs.up cpvs.down vs.notice; do [ -p "$R/$f" ] || mkfifo "$R/$f" 2>/dev/null || mknod "$R/$f" p 2>/dev/null; done
   chmod 666 "$R/cpvs.up" "$R/cpvs.down" "$R/vs.notice"; chsmack -a '*' "$R/cpvs.up" "$R/cpvs.down" "$R/vs.notice" 2>/dev/null
   if [ "$_vs" != "$B/iap2vs" ]; then rm -f "$B/iap2vs"; cp "$_vs" "$B/iap2vs"; fi
   chmod 755 "$B/iap2vs"; chsmack -a '_' "$B/iap2vs" 2>/dev/null
-  rm -f "$R/vs-cmd" /tmp/CANService.new
-  # Always stage /tmp/CANService atomically so iap2vs can issue read-only SetDATCInitialRequest /
-  # SetUSMInitialRequest even in View-only mode without hitting ETXTBSY on an in-flight call;
-  # climate/volume writes stay strictly gated on $R/vs-cmd.
-  if cp "$_vs" /tmp/CANService.new && chmod 755 /tmp/CANService.new; then
-    chsmack -a '_' /tmp/CANService.new 2>/dev/null
-    mv -f /tmp/CANService.new /tmp/CANService
-  else
-    rm -f /tmp/CANService.new /tmp/CANService
-    L "vehicle state: cannot stage /tmp/CANService - initial CAN query & commands unavailable"
+  rm -f "$R/vs-cmd"
+  if [ ! -x /tmp/CANService ]; then
+    if cp "$_vs" /tmp/CANService.new && chmod 755 /tmp/CANService.new; then
+      chsmack -a '_' /tmp/CANService.new 2>/dev/null
+      mv -f /tmp/CANService.new /tmp/CANService
+    else
+      rm -f /tmp/CANService.new /tmp/CANService
+    fi
   fi
-  _cmd=$(sed -n 's/^[[:space:]]*\(temp\|all\)[[:space:]]*$/\1/p' "$OM/iap2/vs_cmd" 2>/dev/null | head -1)
   if [ -n "$_cmd" ] && [ -x /tmp/CANService ]; then
     echo "$_cmd" > "$R/vs-cmd"
   else
     _cmd=
   fi
   setsid "$B/iap2vs" run "$R/cpvs.up" "$R/cpvs.down" "$R/vs-climate" "$R/vs-cmd" /tmp/CANService "$R/cpaac.vspi" "$OM/iap2/vs_seats" "$OM/iap2/vs_kept" "$R/vs.notice" >> "$R/iap2vs.log" 2>&1 < /dev/null &
-  _vstyle=$([ -f "$R/cpaac.ultra" ] && echo ultra || { [ -f "$R/cpaac.apps" ] && echo apps || echo classic; })
+  _vstyle="$_want_style"
+  echo "$_vstyle" > "$R/vs.style"
   echo $! > "$R/vs.pid"; L "iap2vs started, pid $(cat "$R/vs.pid") (style=$_vstyle; commands: ${_cmd:-none})"
 }
 stop_vs(){
@@ -1148,7 +1179,7 @@ stop_vs(){
     _vi=$((_vi+1))
   done
   for p in $(pidof iap2vs 2>/dev/null); do kill -9 "$p" 2>/dev/null; done
-  rm -f "$R/vs.pid" "$R/vs-cmd" /tmp/CANService /tmp/CANService.new
+  rm -f "$R/vs.pid" "$R/vs.style" "$R/vs-cmd" /tmp/CANService /tmp/CANService.new
 }
 
 stop_bridge(){

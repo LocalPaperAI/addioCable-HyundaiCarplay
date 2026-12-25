@@ -380,8 +380,21 @@ impl Commands {
                 }
             }
         }
-        for (key, target) in wanted {
+        for (key, mut target) in wanted {
             let now = car.get(key).cloned().unwrap_or(Value::Null);
+            // EU Type B (2D CF_Datc_TempDisp_Sts != 0 and 3DHigh) setpoints jump directly
+            // 16.0 (LO) <-> 17.0..=27.0 <-> 28.0 (HI) with no 16.5 or 27.5 on the car: snap
+            // those two gap values in the direction of travel so 2D step pulses never bounce.
+            if TEMPERATURES.contains(&key)
+                && !frames.is_2d_type_a()
+                && let (Some(t), Some(cur)) = (target.as_f64(), now.as_f64())
+            {
+                if (t - 16.5).abs() < 0.01 {
+                    target = json!(if cur <= LO_2D { LOWEST } else { LO_2D });
+                } else if (t - 27.5).abs() < 0.01 {
+                    target = json!(if cur >= 28.0 { HIGHEST } else { 28.0 });
+                }
+            }
             let is_slider = TEMPERATURES.contains(&key)
                 || key == "fanLevel"
                 || key.ends_with("SeatHeating");
@@ -1180,6 +1193,17 @@ mod tests {
                 ("recirculation", json!(true)),
             ]
         );
+
+        //  4) Non-existent 16.5 C / 27.5 C gap values on EU Type B snap cleanly without bouncing
+        let lo_2d = car_2d("131#0100000001000000");
+        let mut c_gap_up = Commands::default();
+        c_gap_up.ask(Allowed::Temperature, &["driverTargetC"], json!({"driverTargetC": 16.5}).as_object().unwrap(), &lo_2d, t);
+        assert_eq!(goals(&c_gap_up), [("driverTargetC", json!(17.0))]);
+
+        let c17_2d = car_2d("131#0600000006000000");
+        let mut c_gap_dn = Commands::default();
+        c_gap_dn.ask(Allowed::Temperature, &["driverTargetC"], json!({"driverTargetC": 16.5}).as_object().unwrap(), &c17_2d, t);
+        assert_eq!(goals(&c_gap_dn), [("driverTargetC", json!(16.0))]);
 
         // Replay climate OFF (OpSts=2, 0x131 blanked) -> climate ON recovery from @Adrixop95's capture
         let mut c_off = Commands::default();

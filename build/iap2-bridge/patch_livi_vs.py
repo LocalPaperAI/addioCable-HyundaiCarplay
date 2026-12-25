@@ -301,6 +301,23 @@ pub(super) fn page(rows: &[SettingRow]) -> (Accessory, Vec<(i64, SettingRow)>) {
         std::mem::take(&mut self.settings_written)
     }
 
+    pub fn followed_iids(&self) -> Vec<i64> {
+        self.followed.iter().copied().collect()
+    }
+
+    pub fn restore_followed(&mut self, iids: &[i64]) -> Vec<(Lane, Vec<u8>)> {
+        let mut changed = Vec::new();
+        for &iid in iids {
+            if self.characteristic(iid).is_some() {
+                self.followed.insert(iid);
+                if let Some(v) = self.values.get(&iid) {
+                    changed.push((Value::Int(iid), v.clone()));
+                }
+            }
+        }
+        update_notify(changed).into_iter().collect()
+    }
+
     pub fn without_radio(mut self) -> Self {
         for acc in self.accessories.iter().filter(|a| a.iid == 4096 || a.iid == 4352) {
             for c in acc.services.iter().flat_map(|s| &s.characteristics) {
@@ -330,7 +347,16 @@ pub(super) fn page(rows: &[SettingRow]) -> (Accessory, Vec<(i64, SettingRow)>) {
                 changed.push((Value::Int(iid), v.clone()));
             }
         }"""
-    new_write_tail = """            let before = self.values.insert(iid, v.clone());
+    new_write_tail = """            if !self.followed.contains(&AUTO_CLIMATE)
+                && (matches!(iid, 1027 | 1031) || CLIMATE_KEYS.iter().any(|(_, ci)| *ci == iid))
+            {
+                for acc in self.accessories.iter().filter(|a| a.iid == 512 || a.iid == SEATS) {
+                    for c in acc.services.iter().flat_map(|s| &s.characteristics) {
+                        self.followed.insert(c.iid);
+                    }
+                }
+            }
+            let before = self.values.insert(iid, v.clone());
             if before.as_ref() != Some(v) && self.followed.contains(&iid) {
                 changed.push((Value::Int(iid), v.clone()));
             }
@@ -356,6 +382,11 @@ pub(super) fn page(rows: &[SettingRow]) -> (Accessory, Vec<(i64, SettingRow)>) {
     # synthetic UI rules (follow_auto / keep_zones_synced / run_max_ac), which otherwise clobber
     # autoClimateOn / fanAutoMode / zonesSynced / maxACOn when the car steps fanLevel under AUTO
     # or when partial maps (with goals.pending keys filtered out) are reconciled.
+    replace_once(
+        vs_rs,
+        'println!("[cpVehicle] LIVI set {} to {}", c.name, shown(v));',
+        'println!("[cpVehicle] CAN set {} to {} (notify={})", c.name, shown(v), self.followed.contains(iid));',
+    )
     replace_once(
         vs_rs,
         """        let written: Vec<_> = new

@@ -469,6 +469,10 @@ impl Frames {
         !self.has_3dhigh_anchor() && (self.raw[19].is_some() || self.raw[20].is_some())
     }
 
+    pub fn is_2d_type_a(&self) -> bool {
+        self.has_2d_climate_frames() && self.field(22, 0, 4, 2) == Some(0)
+    }
+
     pub fn has_climate_frames(&self) -> bool {
         self.has_3dhigh_climate_frames() || self.has_2d_climate_frames()
     }
@@ -534,6 +538,16 @@ impl Frames {
         }
         if self.has_2d_climate_frames() {
             return self.field(23, 7, 2, 2).filter(|&v| v <= 2).map(|v| v == 1);
+        }
+        None
+    }
+
+    pub fn rear_defog(&self) -> Option<bool> {
+        if self.has_3dhigh_climate_frames() {
+            return self.field(6, 7, 0, 2).filter(|&v| v <= 1).map(|v| v == 1);
+        }
+        if self.has_2d_climate_frames() {
+            return self.field(23, 7, 0, 2).filter(|&v| v <= 1).map(|v| v == 1);
         }
         None
     }

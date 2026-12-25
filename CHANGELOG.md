@@ -4,6 +4,30 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.42 — 2026-12-25 — Keep CarPlay Climate Setpoints Live Across Mode Switches & Surface Rear Window Defogger in CarPlay (`#2`)
+
+- **Fixes CarPlay Climate temperatures, fan speed, and toggles freezing / desyncing from the physical HVAC panel after switching Climate Control permissions live in IONIQ Control (`#2`)** *(diagnosed from a `v1.2.37` EU Hyundai Elantra `CN7_PE` `260820` capture + photo by `@Adrixop95`)*:
+  - **Why CarPlay showed `21.5 / 21.5` while the physical panel was at `20.0 / Lo`:** When CarPlay connected while Climate Control was in **View** (`read`) mode, iOS sent its one-time characteristic subscription list (`registerRequest`) to `iap2vs` (receiving the car's initial `21.5 / 21.5` state). Four seconds later, switching **IONIQ Control** to **Full Control** (`cmd-all`) restarted `iap2vs` mid-session while CarPlay stayed connected — leaving the new `iap2vs` instance with an empty subscription set (`self.followed = {}`). Commands still reached the car, and `iap2vs` still decoded every CAN frame (`0x131`, `0x132`, `0x134`, `0x135`), but zero `updateNotify` packets were sent back to the iPhone until CarPlay reconnected.
+  - **Two-layer fix:**
+    1. **Zero-restart live permission switching (`iap2_bridge.sh`):** Toggling between **View**, **Temp Only**, and **Full Control** in **IONIQ Control** now updates `/run/iap2bt/vs-cmd` in place without restarting `iap2vs` (and keeps `vspi.bplist` identical across all three permission levels).
+    2. **Persistent subscription recovery (`iap2vs`):** Even if `iap2vs` ever restarts mid-session, it now persists the active session's `registerRequest` subscriptions in `/run/iap2bt/vs-followed`, restores them automatically, and immediately pushes a full catch-up `updateNotify` so CarPlay's displayed temperatures, fan bar, and toggles always match the physical panel.
+  - **Clean `LO` (`16.0 °C`) / `HI` (`28.0 °C`) boundary stepping:** Snaps non-existent `16.5 °C` and `27.5 °C` CarPlay step values on EU Type B panels (`16.0 LO ↔ 17.0..27.0 ↔ 28.0 HI`) in the direction of travel so tapping `▲` from `LO` or `▼` from `HI` steps cleanly without bouncing.
+- **Surfaces a live two-way `Rear window defogger` switch in CarPlay's `Vehicle` (`Car`) app (`#2`):**
+  - Apple's CarPlay **Climate** app caps its left vertical button rail at 6 slots on `1920×720` widescreen displays (`AUTO`, `A/C`, `MAX A/C`, `Recirculation`, `SYNC`, `Front Defrost`), hiding the 7th rail button (`rearWindowHeatingLevel`).
+  - `iap2vs` now exposes a localized **`Rear window defogger`** toggle under **`Controls`** in CarPlay's **`Vehicle` (`Car`)** app on **all `2D` (`0x038` TX / `0x15E` RX) and `3DHigh` (`0x4A1` TX / `0x414` RX) vehicles** — allowing two-way Rear Defogger control from CarPlay under `Full Control` (`cmd-all`) and live dashboard-button status sync in all modes.
+
+<details>
+<summary>Technical details</summary>
+
+- `templates/iap2_bridge.sh.in` (`start_vs`, `stop_vs`): Tracks `$R/vs.style` (`classic` | `apps` | `ultra`); when `iap2vs` is already running with matching style and binary (`cmp -s "$_vs" "$B/iap2vs"`), hot-updates `$R/vs-cmd` in place without killing `iap2vs`.
+- `build/iap2-bridge/patch_livi_vs.py`, `build/iap2-bridge/iap2vs.rs`:
+  - Adds `VehicleState::followed_iids()` and `VehicleState::restore_followed()` + `/run/iap2bt/vs-followed` persistence keyed by 32-bit session tag, plus a fallback climate-subscription guard inside `VehicleState::write()` and clearer `[cpVehicle] CAN set <name> to <val> (notify=<bool>)` logging.
+  - Adds `climate_can::Frames::rear_defog()` (`0x414` on `3DHigh`, `0x15E` on `2D`) and a 6-language `"rear_defog"` (`RowKind::Switch`, `"windshield.rear.and.heat.waves"`) row in `car_rows()` driving `rearWindowHeating` (`0x038` on `2D`, `0x4A1` on `3DHigh`), while making `car_rows()` invariant with respect to `cmd_all`.
+- `build/iap2-bridge/climate_can.rs`, `build/iap2-bridge/climate_cmd.rs`: Adds `Frames::is_2d_type_a()` and snaps `16.5 °C` / `27.5 °C` EU Type B gap values in `Commands::ask()`.
+</details>
+
+---
+
 ## v1.2.41 — 2026-12-25 — Eliminate Wireless Android Auto `0.5–1.0 s` Spotify & Google Maps Stutters (`#61`)
 
 - **Fixes intermittent `0.5–1.0 s` audio & map stutters every `5–60 seconds` in Wireless Android Auto during Spotify + Google Maps navigation (`#61`)** *(diagnosed from a `v1.2.39` Hyundai IONIQ 5 `260128` + Galaxy S24 Ultra flight-recorder bundle by `@Neekaulth`, and verified live on a `260128` Gen5W_L VM)*:

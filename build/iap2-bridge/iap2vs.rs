@@ -45,6 +45,35 @@ use vehicle_state::{
 const HEADER: usize = 12;
 const MAX_MESSAGE: usize = 4 * 1024 * 1024;
 const HISTORY_MAX: usize = 10;
+const FOLLOWED_CACHE_PATH: &str = "/run/iap2bt/vs-followed";
+
+fn save_followed_for_tag(path: &str, tag: u32, iids: &[i64]) {
+    if iids.is_empty() {
+        return;
+    }
+    let mut s = format!("{tag:08x}");
+    for iid in iids {
+        s.push(' ');
+        s.push_str(&iid.to_string());
+    }
+    s.push('\n');
+    let _ = replace(path, s.as_bytes());
+}
+
+fn load_followed_for_tag(path: &str, tag: u32) -> Option<Vec<i64>> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    parse_followed_for_tag(&raw, tag)
+}
+
+fn parse_followed_for_tag(raw: &str, tag: u32) -> Option<Vec<i64>> {
+    let mut it = raw.split_whitespace();
+    let saved_tag = u32::from_str_radix(it.next()?, 16).ok()?;
+    if saved_tag != tag {
+        return None;
+    }
+    let iids: Vec<i64> = it.filter_map(|t| t.parse::<i64>().ok()).collect();
+    (!iids.is_empty()).then_some(iids)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 enum Lang {
@@ -481,6 +510,7 @@ fn car_rows(p: &Profile) -> Vec<SettingRow> {
         l_odo,
         l_seats,
         l_controls,
+        l_rear_defog,
         l_wheel,
         l_precond,
         l_sli,
@@ -496,6 +526,7 @@ fn car_rows(p: &Profile) -> Vec<SettingRow> {
             "Kilometerstand",
             "Sitze (Fahrer · Beifahrer)",
             "Steuerung",
+            "Heckscheibenheizung",
             "Lenkradheizung",
             "Batterie-Vorkonditionierung",
             "Tempolimit-Warnung stummschalten",
@@ -511,6 +542,7 @@ fn car_rows(p: &Profile) -> Vec<SettingRow> {
             "Kilométrage",
             "Sièges (conducteur · passager)",
             "Commandes",
+            "Dégivrage lunette arrière",
             "Volant chauffant",
             "Préconditionnement batterie",
             "Couper l'alerte de vitesse",
@@ -526,6 +558,7 @@ fn car_rows(p: &Profile) -> Vec<SettingRow> {
             "Contachilometri",
             "Sedili (guida · passeggero)",
             "Comandi",
+            "Sbrinatore lunotto",
             "Volante riscaldato",
             "Precondizionamento batteria",
             "Silenzia avviso limite velocità",
@@ -541,6 +574,7 @@ fn car_rows(p: &Profile) -> Vec<SettingRow> {
             "Mätarställning",
             "Säten (förare · passagerare)",
             "Kontroller",
+            "Bakrutevärme",
             "Rattvärme",
             "Batteriförkonditionering",
             "Tysta hastighetsvarning",
@@ -556,6 +590,7 @@ fn car_rows(p: &Profile) -> Vec<SettingRow> {
             "Kilometre sayacı",
             "Koltuklar (sürücü · yolcu)",
             "Kontroller",
+            "Arka cam rezistansı",
             "Direksiyon ısıtma",
             "Batarya ön ısıtma",
             "Hız sınırı uyarısını sustur",
@@ -571,6 +606,7 @@ fn car_rows(p: &Profile) -> Vec<SettingRow> {
             "Odometer",
             "Seats (driver · passenger)",
             "Controls",
+            "Rear window defogger",
             "Heated steering wheel",
             "Battery pre-conditioning",
             "Mute speed-limit warning",
@@ -611,7 +647,20 @@ fn car_rows(p: &Profile) -> Vec<SettingRow> {
         RowKind::Line("-".into()),
     ));
 
-    if p.cmd_all && !p.is_2d {
+    // Always advertise Rear window defogger (both 2D 0x038/0x15E and 3DHigh 0x4A1/0x414) and
+    // Heated steering wheel (!is_2d) in CarPlay's Car Page regardless of cmd_all:
+    //  1) Apple's 6-slot CarPlay Climate left rail hides the 7th button (`rearWindowHeatingLevel`),
+    //     so surfacing Rear window defogger here gives every 2D & 3DHigh car a real CarPlay switch.
+    //  2) Keeping `car_rows` invariant across View / Temp Only / Full Control prevents `vspi.bplist`
+    //     from changing when toggling permissions live in IONIQ Control (#2).
+    rows.push(row(
+        "rear_defog",
+        l_rear_defog,
+        "windshield.rear.and.heat.waves",
+        l_controls,
+        RowKind::Switch(false),
+    ));
+    if !p.is_2d {
         rows.push(row(
             "wheel",
             l_wheel,
@@ -1158,6 +1207,8 @@ fn run(
 
     let mut lines_told: Vec<(&'static str, String)> = Vec::new();
     let mut gauges_told = Map::new();
+    let mut rear_defog_told: Option<bool> = None;
+    let mut rear_defog_asked: Option<(bool, Instant)> = None;
     let mut wheel_told: Option<bool> = None;
     let mut wheel_asked: Option<(bool, Instant)> = None;
     let mut precond_told: Option<bool> = None;
@@ -1282,6 +1333,7 @@ fn run(
                     }
                 }
                 Event::Phone(lane, tag, message) => {
+                    let mut restored_catchup: Vec<(Lane, Vec<u8>)> = Vec::new();
                     if session != Some(tag) {
                         // Refresh advertised profile if vs_cmd, IONIQ Tools, or late-spawning HMI
                         // processes changed vehicle detection before this new connection
@@ -1321,6 +1373,8 @@ fn run(
                         vol_hold_until = None;
                         lines_told.clear();
                         gauges_told.clear();
+                        rear_defog_told = None;
+                        rear_defog_asked = None;
                         wheel_told = None;
                         wheel_asked = None;
                         precond_told = None;
@@ -1340,6 +1394,10 @@ fn run(
                         if !vol_list.is_empty() {
                             let _ = state.set_gauges(&volume::levels(&vol_list));
                         }
+                        if let Some(rd) = frames.rear_defog() {
+                            let _ = state.set_setting("rear_defog", &json!(rd));
+                            rear_defog_told = Some(rd);
+                        }
                         if let Some(w) = frames.wheel_heat() {
                             let _ = state.set_setting("wheel", &json!(w));
                             wheel_told = Some(w);
@@ -1351,6 +1409,16 @@ fn run(
                         }
                         if !notice_history.is_empty() {
                             let _ = state.set_history(notice_history.clone());
+                        }
+                        // If iap2vs restarted while the same CarPlay session tag remained active,
+                        // restore its registerRequest subscriptions so updateNotify keeps flowing (#2).
+                        if let Some(saved_iids) = load_followed_for_tag(FOLLOWED_CACHE_PATH, tag) {
+                            let count = saved_iids.len();
+                            restored_catchup = state.restore_followed(&saved_iids);
+                            println!(
+                                "[iap2vs] {} restored {count} followed characteristics for active session {tag:08x}",
+                                uptime()
+                            );
                         }
                         println!(
                             "[iap2vs] {} new phone session {tag:08x} ({}, rhd={}, ultra={})",
@@ -1367,6 +1435,9 @@ fn run(
                         for r in replies {
                             raw_answers.push((2, r));
                         }
+                        if !restored_catchup.is_empty() {
+                            answers.extend(restored_catchup);
+                        }
                         println!(
                             "[iap2vs] {} lane 2 (uiSync): {} B in, {} answer(s), {} B out",
                             uptime(),
@@ -1377,7 +1448,15 @@ fn run(
                     } else {
                         let vol_writes = volumes_written(&message);
                         let from = if lane == 1 { Lane::High } else { Lane::Normal };
+                        let prev_followed_count = state.followed_iids().len();
                         answers = state.handle(from, &message);
+                        if !restored_catchup.is_empty() {
+                            answers.extend(restored_catchup);
+                        }
+                        let cur_followed = state.followed_iids();
+                        if cur_followed.len() != prev_followed_count {
+                            save_followed_for_tag(FOLLOWED_CACHE_PATH, tag, &cur_followed);
+                        }
 
                         // Sync dismissed notification history items
                         for hidden_id in state.take_hidden_by_phone() {
@@ -1514,6 +1593,34 @@ fn run(
                                                 &mut notice_hide_at,
                                             ));
                                         }
+                                    }
+                                }
+                                "rear_defog" => {
+                                    if allowed().allows_all() && frames.has_climate_frames() {
+                                        if frames.rear_defog() != Some(on) {
+                                            let mut req = Map::new();
+                                            req.insert("rearWindowHeating".into(), json!(i32::from(on)));
+                                            let now = Instant::now();
+                                            for line in goals.ask(
+                                                allowed(),
+                                                &["rearWindowHeating"],
+                                                &req,
+                                                &frames,
+                                                now,
+                                            ) {
+                                                println!("[iap2vs] {} car page: {line}", uptime());
+                                            }
+                                            rear_defog_asked = Some((on, now));
+                                            rear_defog_told = Some(on);
+                                        }
+                                    } else {
+                                        let actual = frames.rear_defog().unwrap_or(false);
+                                        println!(
+                                            "[iap2vs] {} car page: rear_defog -> {on} refused (read-only or no climate frames), reverting to {actual}",
+                                            uptime()
+                                        );
+                                        answers.extend(state.set_setting("rear_defog", &json!(actual)));
+                                        rear_defog_told = Some(actual);
                                     }
                                 }
                                 "wheel" => {
@@ -1684,6 +1791,27 @@ fn run(
             if !g.is_empty() && g != gauges_told {
                 answers.extend(state.set_gauges(&g));
                 gauges_told = g;
+            }
+
+            // Reconcile rear window defogger switch (2D 0x15E/0x038 & 3DHigh 0x414/0x4A1, 4 s timeout)
+            if let Some((want, asked_at)) = rear_defog_asked {
+                if frames.rear_defog() == Some(want) {
+                    rear_defog_asked = None;
+                } else if now.duration_since(asked_at) >= Duration::from_secs(4) {
+                    rear_defog_asked = None;
+                    let actual = frames.rear_defog().unwrap_or(false);
+                    println!(
+                        "[iap2vs] {} car page: rear_defog did not confirm {want}, reverting switch to {actual}",
+                        uptime()
+                    );
+                    answers.extend(state.set_setting("rear_defog", &json!(actual)));
+                    rear_defog_told = Some(actual);
+                }
+            } else if let Some(actual) = frames.rear_defog()
+                && rear_defog_told != Some(actual)
+            {
+                answers.extend(state.set_setting("rear_defog", &json!(actual)));
+                rear_defog_told = Some(actual);
             }
 
             // Reconcile heated steering wheel switch (with 4 s command timeout)
@@ -2251,6 +2379,64 @@ mod tests {
             let _ = state.set_climate(&f.climate());
             assert_eq!(state.climate().unwrap()["fanLevel"], json!(8));
             assert_eq!(state.climate().unwrap()["maxAc"], json!(true));
+        });
+    }
+
+    #[test]
+    fn rear_defog_row_is_invariant_across_cmd_all_and_followed_restores_updates() {
+        climate_can::with_2d_for_test(true, || {
+            let p_read = Profile {
+                vehicle_name: "Hyundai Elantra".into(),
+                is_ev: false,
+                is_2d: true,
+                rhd: false,
+                ultra: true,
+                lang: Lang::En,
+                seats: [0, 0],
+                cmd_all: false,
+                precond_script: None,
+                sli_script: None,
+                tools_script: None,
+            };
+            let mut p_all = p_read.clone();
+            p_all.cmd_all = true;
+
+            let rows_read = car_rows(&p_read);
+            assert!(
+                rows_read
+                    .iter()
+                    .any(|r| r.id == "rear_defog" && matches!(r.kind, RowKind::Switch(false))),
+                "2D Elantra must expose Rear window defogger switch in Car Page"
+            );
+            // vspi.bplist must stay byte-for-byte identical between View (cmd_all=false) and Full Control (cmd_all=true)
+            let b_read = bplist::encode(&build_car(&p_read).info_entry().1);
+            let b_all = bplist::encode(&build_car(&p_all).info_entry().1);
+            assert_eq!(b_read, b_all, "vspi.bplist must not shift across View vs Full Control");
+
+            // Simulate mid-session iap2vs restart (Issue #2 session 01382002):
+            // without restore_followed, set_climate returns 0 updateNotify packets;
+            // with restore_followed, CAN updates (21.5/21.5 -> 20.0/16.0 LO) emit live updateNotify packets!
+            let mut f = climate_can::Frames::default();
+            f.load("131#0F0000000F000000 132#0301001000000003 134#0000000100000000 135#9000000000000000 15E#0000000000000001");
+            assert_eq!(f.rear_defog(), Some(true));
+
+            let parsed = parse_followed_for_tag("01382002 514 515 516 517 520 525 526 528 530 534 538 545\n", 0x0138_2002).unwrap();
+            assert!(parse_followed_for_tag("01382002 520\n", 0x0138_2003).is_none());
+
+            let mut restarted = build_car(&p_all);
+            let _ = restarted.set_climate(&f.climate());
+            let catchup = restarted.restore_followed(&parsed);
+            assert!(!catchup.is_empty(), "restore_followed must push immediate catch-up updateNotify");
+            assert_eq!(restarted.followed_iids().len(), parsed.len());
+
+            // Now physical panel moves to 20.0 / Lo (0x0C / 0x01) + SYNC off (0x02): updateNotify MUST fire!
+            let _ = f.take(0x131, &[0x0C, 0, 0, 0, 0x01, 0, 0, 0]);
+            let _ = f.take(0x134, &[0, 0, 0, 0x02, 0, 0, 0, 0]);
+            let updates = restarted.set_climate(&f.climate());
+            assert!(
+                !updates.is_empty(),
+                "set_climate after mid-session restart must emit updateNotify for 20.0 / Lo"
+            );
         });
     }
 }
