@@ -1653,23 +1653,33 @@ audio_bind(){
       esac
     fi
   fi
-  # CarPlay's rounded display corners (shim, opt-in, docs/CORNERS.md): masks=1 tells the phone the
-  # car handles the corners ("cornerMasks" in /info), so the picture comes square instead of with
-  # black corner triangles; viewarea=1 / feature=1 are the follow-up steps. Persistent path first,
-  # then the stick. The shim reads the file at every connection: a change needs no reboot.
+  # CarPlay's rounded display corners (shim, opt-in, docs/CORNERS.md): masks=1 + viewarea=1 tells
+  # the phone the car handles the corners ("cornerMasks" = true in /info, no safeArea in viewAreas),
+  # so the picture comes square instead of with black corner triangles. Do NOT auto-enable feature=1
+  # ("cornerMasks" in SETUP enabledFeatures): stock libAirPlay.so 320.17.6 has no /corner-masks PNG
+  # endpoint and returns HTTP 404, causing rapid teardowns (#74). Strip legacy v1.2.44-v1.2.46
+  # feature=1 automatically unless explicitly forced via $OM/iap2/corners_feature_force.
   csrc=""; [ -s "$OM/iap2/corners.conf" ] && csrc="$OM/iap2/corners.conf"
   [ -n "$csrc" ] || for m in $(usb_mounts); do [ -s "$m/iap2_corners.conf" ] && { csrc="$m/iap2_corners.conf"; break; }; done
   if [ -n "$csrc" ]; then
-    cp "$csrc" "$R/cpaac.corners"
+    if [ ! -f "$OM/iap2/corners_feature_force" ] && grep -q '^[[:space:]]*feature[[:space:]]*=[[:space:]]*1' "$csrc" 2>/dev/null; then
+      grep -v '^[[:space:]]*feature[[:space:]]*=' "$csrc" > "$R/cpaac.corners"
+      if [ "$csrc" = "$OM/iap2/corners.conf" ]; then
+        cp "$R/cpaac.corners" "$OM/iap2/corners.conf" 2>/dev/null
+        chmod 644 "$OM/iap2/corners.conf" 2>/dev/null; chsmack -a '*' "$OM/iap2/corners.conf" 2>/dev/null
+      fi
+      L "display corners: migrated legacy feature=1 out of $csrc (prevents libAirPlay 320.17.6 HTTP 404 teardowns, #74)"
+    else
+      cp "$csrc" "$R/cpaac.corners"
+    fi
     if grep -q '^[[:space:]]*masks[[:space:]]*=[[:space:]]*1' "$R/cpaac.corners" 2>/dev/null && \
-       ! grep -q '^[[:space:]]*viewarea[[:space:]]*=' "$R/cpaac.corners" 2>/dev/null && \
-       ! grep -q '^[[:space:]]*feature[[:space:]]*=' "$R/cpaac.corners" 2>/dev/null; then
-      printf '\nviewarea=1\nfeature=1\n' >> "$R/cpaac.corners"
+       ! grep -q '^[[:space:]]*viewarea[[:space:]]*=' "$R/cpaac.corners" 2>/dev/null; then
+      printf '\nviewarea=1\n' >> "$R/cpaac.corners"
     fi
     chmod 666 "$R/cpaac.corners"; chsmack -a '*' "$R/cpaac.corners" 2>/dev/null
     L "display corners from $csrc: $(tr '\r\n' '  ' < "$R/cpaac.corners")"
   else
-    L "display corners: stock (the phone's black rounded corners; corners.conf masks=1 asks for a square picture)"
+    L "display corners: stock (the phone's black rounded corners; corners.conf masks=1 viewarea=1 asks for a square picture)"
   fi
   msrc=""; [ -f "$OM/iap2/margin.conf" ] && msrc="$OM/iap2/margin.conf"
   [ -n "$msrc" ] || for m in $(usb_mounts); do [ -f "$m/iap2_margin.conf" ] && { msrc="$m/iap2_margin.conf"; break; }; done

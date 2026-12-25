@@ -4,6 +4,33 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.47 — 2026-12-26 — CarPlay Ultra + Square Corners Pairing Fix, Head-Unit Menu Freeze Loop Fix (`#74`) & Bundled `IONIQ Tools v2.8.19` (`ioniqApp#24`)
+
+- **Fixes head-unit menu buttons (`CarPlay`, `Settings`, etc.) freezing or ignoring taps in 10-second cycles when CarPlay hasn't started video yet (`#74`)** *(reported with full car & UI logs by `@MMMZZZZ` on 2021 Hyundai IONIQ 5 `260820`)*:
+  - **Why the head unit menus froze:** Right after a fresh Bluetooth pairing (while iOS is still waiting for you to unlock the iPhone or tap **"Allow / Use CarPlay"** on the phone screen), the AirPlay control session is connected in background `accessory` mode without a video stream yet. When **CarPlay** was tapped on the car's Home Screen, Hyundai's `ApplicationManager` waited 10 seconds for video (blocking all other menu switches during those 10 seconds), aborted (`rollbackTransition`), and called `RequestUI`. Because 10 seconds exceeded our 0.75-second first-tap retry timer, `libcpaac.so` re-promoted `RequestUI` into a new screen-take request 2 milliseconds after every abort — locking `ApplicationManager` in a repeating 10-second transition freeze loop!
+  - **How it is fixed:** Replaces the 0.75-second timer with a strict **one-shot screen-take guard**: `RequestUI` promotes at most once per non-video episode and automatically skips Hyundai's 10-second rollback retries, so `ApplicationManager` returns cleanly to the Home Screen and every menu icon (`Settings`, `Radio`, `Map`, `CarPlay`) responds immediately.
+- **Fixes CarPlay Ultra failing 4 times right after `startSession` and falling back to Classic when Square Corners is enabled (`#74`)**:
+  - **Why Ultra tore down in 7–16 ms with Square Corners ON:** `v1.2.44` auto-added `feature=1` (`"cornerMasks"` in RTSP `SETUP` `enabledFeatures`). Echoing `"cornerMasks"` in `SETUP` tells iOS to upload corner-mask PNGs immediately after `startSession`, which Hyundai's stock 2017 `libAirPlay.so` (`320.17.6`) rejects with HTTP `404` — causing iOS to tear the session down and falsely trip the 2-strike CarPlay Ultra fallback before the Square Corners fallback could step in.
+  - **How it is fixed:**
+    1. Uses the `/info`-only Square Corners negotiation (`masks=1` + `viewarea=1`, omitting `safeArea` on `displays[0].viewAreas[0]` so iOS never clips outer corners, and omitting `feature=1` from `SETUP` `enabledFeatures`), and **automatically migrates** any existing `v1.2.44`–`v1.2.46` `corners.conf` on boot so you don't need to reset settings manually.
+    2. Re-orders the rapid-teardown safety guard so opt-in **Square Corners** always steps down *before* **CarPlay Ultra**, preventing a display-corner tweak from ever poisoning Ultra's fallback flag.
+- **Bundles [`IONIQ Tools v2.8.19`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.19) in all `IONIQ-AIO-USB-*.zip` All-in-One packages (`LocalPaperAI/ioniqApp#24`)**:
+  - **Refined `Smart` mode for Summer Vent-Only Bluelink Climatization (`ioniqApp#24`):** Normal Bluelink Climate starts and Max Cooling now always run normal A/C cooling/heating untouched, while starting **Max Heating** over Bluelink when outside temperature is at or above your **`Seat Cool Low °C`** threshold automatically converts the session into **Vent-Only** cabin airing (cancelling Front Defrost, Rear Defogger, Heated Steering Wheel, A/C, and PTC Heater while blowing fresh air + optional Front Seat Ventilation).
+  - **CarPlay Square Corners & Rear Seat `Med °C` fixes:** Writes `masks=1 + viewarea=1` when selecting **Square** in **IONIQ Control** and fixes Rear Left/Right `Med °C` threshold saving.
+
+<details>
+<summary>Technical details</summary>
+
+- **One-shot `CarPlayAppFrameworkRequestUI` screen-take latch (`vendor/cpaac.c`, `#74`):**
+  - Verified against `AppProjection` (`0xa99d0` `CCarPlayCtrl::requestFG`, `0xb6cb0` `onCarplayRequestScreen`) and `libCarPlayAppFramework.so` (`0xc35f` `RequestUI`, `0x6fec` `updateScreenMode`, `0xe327` `ChangeModes`) paired with `AppManager_info.txt` (`23:05:03.327` → `23:05:13.399 rollbackTransition [1][11][110]` → `.405 RequestUI` → `.407 screentransition.request(110)`).
+  - Tracks `g_untake_promoted_priv`, `g_saw_screen_controller` (`*(priv + 0x1f0) == 1`), and `g_last_untake_or_requi_ms` under `g_mode_mu`. `ChangeModes(Take/Borrow)` only clears `g_untake_promoted_priv` if `cur_screen == 1` was actually reached, and `RequestUI` updates `g_last_untake_or_requi_ms` on every call while requiring `>= 15000 ms` of quiet before re-promoting — guaranteeing Hyundai's `+10000 ms` `rollbackTransition` `RequestUI` never triggers a second doomed transition.
+- **Square Corners `/info` `safeArea` omission, `feature=1` migration & circuit-breaker ordering (`vendor/cpaac.c`, `templates/iap2_bridge.sh.in`, `usb-control/payload.sh`, `docs/CORNERS.md`, `#74`):**
+  - Disassembly of `libAirPlay.so` (`0x1094d..0x10b53`, `0x1091a` HTTP `404`) and `DiPlay` PR `#596` confirm legacy `/info` square-corner mode requires `displays[0].cornerMasks = true`, `displays[0].viewAreas[0]` **without** `safeArea` (keeping `viewAreaStatusBarEdge`), and `"viewAreas"` (not `"cornerMasks"`) in `SETUP` `enabledFeatures`.
+  - `dock_info()` omits `safeArea` whenever `cornerMasks == true`; `iap2_bridge.sh` strips legacy `feature=1` from `corners.conf` unless `$OM/iap2/corners_feature_force` is set; and `end_tracked_session()` evaluates `was_corners` before `was_ultra` before `was_vs_dock`.
+</details>
+
+---
+
 ## v1.2.46 — 2026-12-26 — Faster Post-Session CarPlay Reconnect (`#2`, PR `#73`) & Separator-Free Bluetooth MAC Privacy Masking (PR `#72`)
 
 - **Faster ~4–6 second CarPlay reconnect right after a session ends (`#2`, PR `#73`)** *(contributed by `@Adrixop95`, verified against `vbtd-51` disassembly)*:

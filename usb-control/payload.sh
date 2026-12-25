@@ -660,14 +660,20 @@ fi
 # connection. corners-off wins over the others; corners-mask over corners-viewarea over corners-on.
 if has_marker corners-on || has_marker corners-maskonly || has_marker corners-viewarea || has_marker corners-mask || has_marker corners-off; then
 	mkdir -p /rw_data/om/iap2 /run/iap2bt
+	rm -f /run/iap2bt/cpaac.ultra.backoff
 	if has_marker corners-off; then
-		rm -f /rw_data/om/iap2/corners.conf /run/iap2bt/cpaac.corners
+		rm -f /rw_data/om/iap2/corners.conf /rw_data/om/iap2/corners_feature_force /run/iap2bt/cpaac.corners
 		log "corners-off: removed (run + persistent) - the phone draws its own rounded corners again; reconnect CarPlay"
 	else
-		CV="masks=1 viewarea=1 feature=1"
-		has_marker corners-maskonly && CV="masks=1"
+		CV="masks=1 viewarea=1"
+		rm -f /rw_data/om/iap2/corners_feature_force
+		has_marker corners-maskonly && CV="masks=1 viewarea=0"
 		has_marker corners-viewarea && CV="masks=1 viewarea=1"
-		has_marker corners-mask && CV="masks=1 viewarea=1 feature=1"
+		if has_marker corners-mask; then
+			CV="masks=1 viewarea=1 feature=1"
+			: > /rw_data/om/iap2/corners_feature_force
+			open_smack /rw_data/om/iap2/corners_feature_force
+		fi
 		# shellcheck disable=SC2086
 		printf '%s\n' $CV > /rw_data/om/iap2/corners.conf
 		cp /rw_data/om/iap2/corners.conf /run/iap2bt/cpaac.corners

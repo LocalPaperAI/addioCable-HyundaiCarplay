@@ -431,22 +431,22 @@ static int dock_edge(void)
  * rectangular panel that shows as four black triangles (plain to see with a light UI or bezel).
  * Apple's answer (WWDC23 session 10150, "corner clipping masks") is for the car to say it handles
  * the corners itself: the display entry in /info carries "cornerMasks" = true and the phone then
- * sends the picture unclipped, edge to edge, with a mask the car MAY blend over each corner. On a
- * rectangular screen nothing is blended: the square picture is the result wanted. The CarPlay
- * plug-in in this unit (320.17) predates the key, so AirPlayInfoArrayAddScreenDisplay never sets
- * it; we add it to the entry the SDK has just appended.
+ * sends the picture unclipped, edge to edge. On a rectangular screen nothing is blended: the square
+ * picture is the result wanted. The CarPlay plug-in in this unit (320.17.6) predates the key, so
+ * AirPlayInfoArrayAddScreenDisplay never sets it; we add it to the entry the SDK has just appended.
  *
  * Opt-in, CORNERS_CONF (read at every /info and session SETUP, so a change applies at the next
  * CarPlay connection, without a reboot):
- *   masks=1     "cornerMasks" = true on the display entry (the fix itself)
- *   viewarea=1  also describe the whole display as one view area with no safe area ("viewAreas",
- *               "initialViewArea") and accept the phone's "viewAreas" feature in the SETUP reply;
- *               receivers known to get square corners this way declare both. Only with masks=1.
- *               (When DOCK_CONF is active, dock_info adds the dock-aware view area instead while
- *               preserving cornerMasks = true.)
- *   feature=1   also accept the phone's "cornerMasks" feature in the SETUP reply (the phone then
- *               sends its mask PNG, which nothing here draws). Only with masks=1.
- * Not verified in a car yet: see docs/CORNERS.md. */
+ *   masks=1     "cornerMasks" = true on the display entry
+ *   viewarea=1  also describe the whole display as one view area with NO safeArea ("viewAreas",
+ *               "initialViewArea") and accept the phone's "viewAreas" feature in the SETUP reply
+ *               (matching DiPlay PR #596 legacy /info square-corner mode; when DOCK_CONF or Ultra is
+ *               active, dock_info adds the dock-aware view area while omitting safeArea so it never
+ *               conflicts with cornerMasks = true). Only with masks=1.
+ *   feature=1   experimental only: also accept "cornerMasks" in SETUP enabledFeatures. Off by
+ *               default because echoing "cornerMasks" in SETUP causes iOS to POST /corner-masks PNGs
+ *               right after startSession, which stock libAirPlay.so 320.17.6 rejects with HTTP 404
+ *               and triggers rapid session teardowns (#74). */
 static void corners_cfg(long *masks, long *viewarea, long *feature)
 {
 	long m = 0, v = 0, f = 0;
@@ -1215,14 +1215,17 @@ static void dock_info(void *info, int edge, int vs)
 	void *copy = c.mdcopy(NULL, 0, d), *area = cfl_dict(&c), *safe = cfl_dict(&c), *areas = cfl_arr(&c),
 	     *none = cfl_arr(&c), *out = cfl_arr(&c);
 	if (copy && area && safe && areas && none && out) {
-		void *const boxes[2] = {area, safe};
-		for (int i = 0; i < 2; i++) {
-			cfl_int(&c, boxes[i], "widthPixels", w), cfl_int(&c, boxes[i], "heightPixels", h);
-			cfl_int(&c, boxes[i], "originXPixels", 0), cfl_int(&c, boxes[i], "originYPixels", 0);
-		}
 		int has_cm = (cfl_get(&c, copy, "cornerMasks") == *c.yes);
-		cfl_set(&c, safe, "drawUIOutsideSafeArea", has_cm ? *c.yes : *c.no);
-		cfl_set(&c, area, "safeArea", safe);
+		cfl_int(&c, area, "widthPixels", w), cfl_int(&c, area, "heightPixels", h);
+		cfl_int(&c, area, "originXPixels", 0), cfl_int(&c, area, "originYPixels", 0);
+		/* Omit safeArea completely when cornerMasks = true so iOS does not clip outer corners to a
+		 * rounded safeArea inset (matching DiPlay PR #596 mainDisplayDisableSafeArea; #68, #74). */
+		if (!has_cm) {
+			cfl_int(&c, safe, "widthPixels", w), cfl_int(&c, safe, "heightPixels", h);
+			cfl_int(&c, safe, "originXPixels", 0), cfl_int(&c, safe, "originYPixels", 0);
+			cfl_set(&c, safe, "drawUIOutsideSafeArea", *c.no);
+			cfl_set(&c, area, "safeArea", safe);
+		}
 		cfl_int(&c, area, "viewAreaStatusBarEdge", eff_edge);
 		cfl_set(&c, area, "viewAreaTransitionControl", *c.no);
 		cfl_set(&c, area, "viewAreaSupportsFocusTransfer", *c.no);
@@ -1818,7 +1821,16 @@ static void end_tracked_session(void *session, const char *why)
 	if (had_setup && sstart > 0.0) {
 		double dur = mono_ms() - sstart;
 		if (dur < 8000.0) {
-			if (was_ultra && !__atomic_load_n(&g_ultra_backoff, __ATOMIC_ACQUIRE)) {
+			/* Step down opt-in display corners BEFORE CarPlay Ultra (#74): if an experimental corner
+			 * option triggers a rapid teardown on an Ultra-paired phone, back off corners first so we
+			 * never falsely trip cpaac.ultra.backoff. */
+			if (was_corners && !__atomic_load_n(&g_corners_backoff, __ATOMIC_ACQUIRE)) {
+				if (++g_corners_rapid_fails >= 2) {
+					__atomic_store_n(&g_corners_backoff, 1, __ATOMIC_RELEASE);
+					L("corners: %d rapid teardowns (<8 s, last %.0f ms) - auto-falling back to rounded corners",
+					  g_corners_rapid_fails, dur);
+				}
+			} else if (was_ultra && !__atomic_load_n(&g_ultra_backoff, __ATOMIC_ACQUIRE)) {
 				if (++g_ultra_rapid_fails >= 2) {
 					__atomic_store_n(&g_ultra_backoff, 1, __ATOMIC_RELEASE);
 					int bfd = open(ULTRA_BACKOFF_FLAG, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -1830,13 +1842,7 @@ static void end_tracked_session(void *session, const char *why)
 					L("ultra: %d rapid teardowns (<8 s, last %.0f ms) - auto-falling back to Classic vehicleStateProtocol",
 					  g_ultra_rapid_fails, dur);
 				}
-			} else if (was_corners && was_vs_dock && !__atomic_load_n(&g_corners_backoff, __ATOMIC_ACQUIRE)) {
-				if (++g_corners_rapid_fails >= 2) {
-					__atomic_store_n(&g_corners_backoff, 1, __ATOMIC_RELEASE);
-					L("corners: %d rapid teardowns (<8 s, last %.0f ms) with dock/viewAreas - auto-falling back to rounded corners",
-					  g_corners_rapid_fails, dur);
-				}
-			} else if ((was_vs_dock || was_corners) && !__atomic_load_n(&g_vs_backoff, __ATOMIC_ACQUIRE)) {
+			} else if (was_vs_dock && !__atomic_load_n(&g_vs_backoff, __ATOMIC_ACQUIRE)) {
 				if (++g_vs_rapid_fails >= 2) {
 					__atomic_store_n(&g_vs_backoff, 1, __ATOMIC_RELEASE);
 					__atomic_store_n(&g_corners_backoff, 1, __ATOMIC_RELEASE);
@@ -1949,14 +1955,18 @@ typedef int32_t (*CpChangeModesFn)(void *priv, void *changes);
 typedef int32_t (*CpRequestUIFn)(void *priv, const char *in_url);
 
 static pthread_mutex_t g_mode_mu = PTHREAD_MUTEX_INITIALIZER;
-static void *g_last_screen_untake_priv;
-static double g_last_screen_untake_ms;
+static void *g_untake_promoted_priv;
+static int g_saw_screen_controller;
+static double g_last_untake_or_requi_ms;
+static int g_requi_skip_logged;
 
 static void cpaac_reset_screen_take_state(void)
 {
 	pthread_mutex_lock(&g_mode_mu);
-	g_last_screen_untake_priv = NULL;
-	g_last_screen_untake_ms = 0.0;
+	g_untake_promoted_priv = NULL;
+	g_saw_screen_controller = 0;
+	g_last_untake_or_requi_ms = 0.0;
+	g_requi_skip_logged = 0;
 	pthread_mutex_unlock(&g_mode_mu);
 }
 
@@ -1969,17 +1979,27 @@ EXPORT int32_t _Z30CarPlayAppFrameworkChangeModesP26CarPlayAppFrameworkPrivate30
 	if (!real) return ERR_PARAM;
 	if (!disabled() && priv && changes) {
 		const CpFrameworkModeChanges *mc = (const CpFrameworkModeChanges *)changes;
+		int32_t cur_screen = *(const int32_t *)((const unsigned char *)priv + 0x1f0);
 		if (mc->screen.type == 2 || mc->screen.type == 4) {
 			/* Screen=Untake (2) or Screen=Unborrow (4): releasing screen to CarPlay (controller) */
+			double now = mono_ms();
 			pthread_mutex_lock(&g_mode_mu);
-			g_last_screen_untake_priv = priv;
-			g_last_screen_untake_ms = mono_ms();
+			if (cur_screen == 1) g_saw_screen_controller = 1;
+			g_untake_promoted_priv = priv;
+			g_last_untake_or_requi_ms = now;
 			pthread_mutex_unlock(&g_mode_mu);
 		} else if (mc->screen.type == 1 || mc->screen.type == 3) {
-			/* Screen=Take (1) or Screen=Borrow (3): Head Unit taking/borrowing screen */
+			/* Screen=Take (1) or Screen=Borrow (3): Head Unit taking/borrowing screen.
+			 * Only re-arm one-shot RequestUI promotion if CarPlay actually reached screen=controller (1)
+			 * before this Take/Borrow; a rollback Take after a 10 s ApplicationManager timeout while
+			 * cur_screen stayed 2 (e.g. phone locked / awaiting "Use CarPlay?" pairing prompt, #74)
+			 * must NOT re-arm promotion into an infinite 10.000 s rollbackTransition freeze loop. */
 			pthread_mutex_lock(&g_mode_mu);
-			if (g_last_screen_untake_priv == priv) {
-				g_last_screen_untake_ms = 0.0;
+			if (cur_screen == 1) g_saw_screen_controller = 1;
+			if (g_untake_promoted_priv == priv && g_saw_screen_controller) {
+				g_untake_promoted_priv = NULL;
+				g_saw_screen_controller = 0;
+				g_requi_skip_logged = 0;
 			}
 			pthread_mutex_unlock(&g_mode_mu);
 		}
@@ -2000,32 +2020,50 @@ EXPORT int32_t _Z28CarPlayAppFrameworkRequestUIP26CarPlayAppFrameworkPrivatePKc(
 		void *sess = *(void * const *)((const unsigned char *)priv + 0x240);
 		int32_t scr_borrow_cnt = *(const int32_t *)((const unsigned char *)priv + 0x1e8);
 		int32_t cur_screen = *(const int32_t *)((const unsigned char *)priv + 0x1f0);
-		if (sess != NULL && session_is_wireless(sess) && cur_screen != 1 && scr_borrow_cnt <= 0) {
-			double now = mono_ms();
-			int need_untake = 0;
-			pthread_mutex_lock(&g_mode_mu);
-			if (g_last_screen_untake_priv != priv || g_last_screen_untake_ms <= 0.0 ||
-			    (now - g_last_screen_untake_ms) >= 750.0) {
-				g_last_screen_untake_priv = priv;
-				g_last_screen_untake_ms = now;
+		double now = mono_ms();
+		int need_untake = 0, log_skip = 0;
+		double since_ms = 0.0;
+		pthread_mutex_lock(&g_mode_mu);
+		double prev_ms = g_last_untake_or_requi_ms;
+		g_last_untake_or_requi_ms = now;
+		if (cur_screen == 1) {
+			g_saw_screen_controller = 1;
+			g_untake_promoted_priv = NULL;
+			g_requi_skip_logged = 0;
+		} else if (sess != NULL && session_is_wireless(sess) && scr_borrow_cnt <= 0) {
+			since_ms = (prev_ms > 0.0 && now >= prev_ms) ? (now - prev_ms) : 0.0;
+			/* Promote at most ONCE per non-controller episode unless >= 15 s of quiet have elapsed
+			 * without any Untake or rollback RequestUI (ApplicationManager's transition timeout rolls
+			 * back at +10.000 s and calls RequestUI; updating g_last_untake_or_requi_ms above ensures
+			 * the +10.0 s rollback sees since_ms ~10000 ms < 15000 ms and breaks the loop immediately, #74). */
+			if (g_untake_promoted_priv != priv || (prev_ms > 0.0 && since_ms >= 15000.0)) {
+				g_untake_promoted_priv = priv;
+				g_saw_screen_controller = 0;
+				g_requi_skip_logged = 0;
 				need_untake = 1;
+			} else if (!g_requi_skip_logged) {
+				g_requi_skip_logged = 1;
+				log_skip = 1;
 			}
-			pthread_mutex_unlock(&g_mode_mu);
+		}
+		pthread_mutex_unlock(&g_mode_mu);
 
-			if (need_untake) {
-				if (!real_cm)
-					real_cm = (CpChangeModesFn)next("_Z30CarPlayAppFrameworkChangeModesP26CarPlayAppFrameworkPrivate30CarPlayAppFrameworkModeChanges");
-				if (real_cm) {
-					CpFrameworkModeChanges mc;
-					memset(&mc, 0, sizeof mc);
-					mc.screen.type = 2; /* kAirPlayTransferType_Untake (release screen to CarPlay) */
-					mc.screen.borrow_id._M_p = mc.screen.borrow_id._M_local_buf;
-					mc.main_audio.borrow_id._M_p = mc.main_audio.borrow_id._M_local_buf;
-					int32_t cm_rc = real_cm(priv, &mc);
-					L("requestUI: screen mode=%d (not controller, borrows=%d) - promoted with ChangeModes(Screen=Untake) -> %d",
-					  (int)cur_screen, (int)scr_borrow_cnt, (int)cm_rc);
-				}
+		if (need_untake) {
+			if (!real_cm)
+				real_cm = (CpChangeModesFn)next("_Z30CarPlayAppFrameworkChangeModesP26CarPlayAppFrameworkPrivate30CarPlayAppFrameworkModeChanges");
+			if (real_cm) {
+				CpFrameworkModeChanges mc;
+				memset(&mc, 0, sizeof mc);
+				mc.screen.type = 2; /* kAirPlayTransferType_Untake (release screen to CarPlay) */
+				mc.screen.borrow_id._M_p = mc.screen.borrow_id._M_local_buf;
+				mc.main_audio.borrow_id._M_p = mc.main_audio.borrow_id._M_local_buf;
+				int32_t cm_rc = real_cm(priv, &mc);
+				L("requestUI: screen mode=%d (not controller, borrows=%d) - promoted with ChangeModes(Screen=Untake) -> %d",
+				  (int)cur_screen, (int)scr_borrow_cnt, (int)cm_rc);
 			}
+		} else if (log_skip) {
+			L("requestUI: screen mode=%d (not controller) - skipped repeat Untake promotion (%.0f ms since last attempt; avoiding rollbackTransition loop)",
+			  (int)cur_screen, since_ms);
 		}
 	}
 	return real(priv, in_url);
