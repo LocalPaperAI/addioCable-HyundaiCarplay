@@ -61,6 +61,40 @@ usb_mounts() {
 	awk '$2 ~ "^/media/usb" || $2 ~ "^/run/media" || $2 ~ "^/mnt/usb" { print $2 }' /proc/mounts 2>/dev/null
 }
 
+# Broadcom bcmdhd SoftAP returns -23 (BCME_UNSUPPORTED) on `iw dev wlan0 station dump` (#61).
+is_bcmdhd_ap() {
+	[ ! -d "$R/usb-wifi" ] && [ -d /sys/module/bcmdhd ]
+}
+
+count_est_tcp() {
+	# NB: never use `awk -v` (BusyBox 1.23.2 awk aborts with SIGABRT on -v).
+	# Pure in-shell /proc/net/tcp{,6} parse: 0 child forks per poll (#61).
+	_hex_port=$1
+	_cnt=0
+	for _tf in /proc/net/tcp /proc/net/tcp6; do
+		[ -r "$_tf" ] || continue
+		while read -r _sl _loc _rem _st _rest; do
+			[ "$_st" = "01" ] || continue
+			case "$_loc" in
+				*":$_hex_port") ;;
+				*) continue ;;
+			esac
+			case "$_rem" in
+				0100007F:*|0100007f:*|00000000000000000000000001000000:*) continue ;;
+			esac
+			_cnt=$((_cnt + 1))
+		done < "$_tf"
+	done
+	echo "$_cnt"
+}
+
+is_proj_streaming() {
+	[ -f "$R/aa.active" ] && return 0
+	[ "${cur_tcp:-0}" -gt 0 ] && return 0
+	[ "${cur_aa_tcp:-0}" -gt 0 ] && return 0
+	return 1
+}
+
 wl_bin() {
 	for b in "$OM/b/iap2bt" "$OM/iap2/b/iap2bt" "$OM/iap2/iap2bt"; do
 		[ -x "$b" ] && { echo "$b"; return 0; }
@@ -252,13 +286,19 @@ record_event() {
 		free 2>/dev/null | sed 's/^/  /'
 		echo "-- Wi-Fi (wlan0) & RF --"
 		wpa_cli -p "$WPA_CTRL" -i wlan0 status 2>/dev/null | grep -E '^(wpa_state|freq|ssid|bssid|ip_address)=' | tr '\n' ' '; echo ""
-		echo "  chanspec=$(wl_q chanspec) chanim_mode=$(wl_q chanim_mode) mpc=$(wl_q mpc) wme_apsd=$(wl_q wme_apsd) scansuppress=$(wl_q scansuppress)"
-		command -v wl >/dev/null 2>&1 && wl -i wlan0 chanim_stats 2>/dev/null | head -n 5 | sed 's/^/  /'
+		if ! is_proj_streaming; then
+			echo "  chanspec=$(wl_q chanspec) chanim_mode=$(wl_q chanim_mode) mpc=$(wl_q mpc) wme_apsd=$(wl_q wme_apsd) scansuppress=$(wl_q scansuppress)"
+			command -v wl >/dev/null 2>&1 && wl -i wlan0 chanim_stats 2>/dev/null | head -n 5 | sed 's/^/  /'
+		else
+			echo "  (live wl RF ioctls skipped while projection stream is active)"
+		fi
 		ip addr show dev wlan0 2>/dev/null | sed 's/^/  /'
-		iw dev wlan0 station dump 2>/dev/null | grep -E 'Station|signal:|signal avg:|tx bitrate:|rx bitrate:|tx retries:|tx failed:|rx drop|connected time:|inactive time:' | sed 's/^/  /'
-		echo "-- AirPlay sockets (:7000 TCP + ALSA PCM state) --"
+		if ! is_bcmdhd_ap && ! is_proj_streaming; then
+			iw dev wlan0 station dump 2>/dev/null | grep -E 'Station|signal:|signal avg:|tx bitrate:|rx bitrate:|tx retries:|tx failed:|rx drop|connected time:|inactive time:' | sed 's/^/  /'
+		fi
+		echo "-- Projection sockets (:7000 AirPlay + :5288 AA TCP + ALSA PCM state) --"
 		for tf in /proc/net/tcp /proc/net/tcp6; do
-			awk 'NR>1 && ($2 ~ ":1B58$" || $3 ~ ":1B58$") { print "  " $2 " <-> " $3 " st=" $4 " tx_rx_q=" $5 }' "$tf" 2>/dev/null
+			awk 'NR>1 && ($2 ~ /:(1B58|14A8)$/ || $3 ~ /:(1B58|14A8)$/) { print "  " $2 " <-> " $3 " st=" $4 " tx_rx_q=" $5 }' "$tf" 2>/dev/null
 		done
 		for as in /proc/asound/card*/pcm*p/sub0/status; do
 			[ -r "$as" ] || continue
@@ -277,7 +317,7 @@ record_event() {
 		echo "-- vbt.log SPP/BT tail --"
 		newest_vbt=$(ls -1t /log_data/BT/vbt*.log 2>/dev/null | head -n 1)
 		if [ -n "$newest_vbt" ] && [ -r "$newest_vbt" ]; then
-			grep -aE 'BrcmSpp|ListenSPP|ConnectSPP|DisconnectSPP|BSA_DG_|Tx Flow|Authentication|RejectPairing|ACL' "$newest_vbt" 2>/dev/null | tail -n 12 | sed 's/^/  /'
+			tail -c 32768 "$newest_vbt" 2>/dev/null | grep -aE 'BrcmSpp|ListenSPP|ConnectSPP|DisconnectSPP|BSA_DG_|Tx Flow|Authentication|RejectPairing|ACL' 2>/dev/null | tail -n 12 | sed 's/^/  /'
 		fi
 		if [ -s "$DBUS_LOG" ]; then
 			echo "-- D-Bus tap tail --"
@@ -323,19 +363,25 @@ prev_wpa=$(wpa_cli -p "$WPA_CTRL" -i wlan0 status 2>/dev/null)
 prev_wpa_state=$(printf '%s\n' "$prev_wpa" | sed -n 's/^wpa_state=//p' | head -n 1)
 prev_freq=$(printf '%s\n' "$prev_wpa" | sed -n 's/^freq=//p' | head -n 1)
 prev_ll6=$(ip -6 addr show dev wlan0 2>/dev/null | grep -c 'scope link' || true)
-prev_sta=$(iw dev wlan0 station dump 2>/dev/null | awk '/^Station /{print $2}' | tr '\n' ' ')
+if is_bcmdhd_ap; then
+	prev_sta=""
+else
+	prev_sta=$(iw dev wlan0 station dump 2>/dev/null | awk '/^Station /{print $2}' | tr '\n' ' ')
+fi
 prev_sig=""
 prev_rate=""
 weak_rssi_logged=0
-prev_tcp=$(for tf in /proc/net/tcp /proc/net/tcp6; do awk 'NR>1 && $2 ~ ":1B58$" && $4 == "01" && $3 !~ "^0100007F:" && $3 !~ "^00000000000000000000000001000000:" { print $3 }' "$tf" 2>/dev/null; done | wc -l | tr -d ' ')
+cur_tcp=$(count_est_tcp 1B58)
+cur_aa_tcp=$(count_est_tcp 14A8)
+prev_tcp=$cur_tcp
 prev_bt_cnt=$(ls -1 /log_data/backtrace 2>/dev/null | wc -l | tr -d ' ')
 prev_kline=$(dmesg 2>/dev/null | grep -iE 'WLC_E_|ch_switch|segfault|oom-killer|Out of memory|Killed process|gpuHang' | tail -n 1)
-prev_smack=$(dmesg 2>/dev/null | grep -i 'Smack' | tail -n 1)
+prev_smack=$(dmesg 2>/dev/null | grep -E 'lsm=SMACK.*action=denied' | tail -n 1)
 prev_glitch=$(grep 'glitches +' "$R/cpaac.log" 2>/dev/null | grep -v 'glitches +0 ' | tail -n 1)
 prev_hud_own=0; [ -f /run/om_hud_own ] && prev_hud_own=1
 newest_vbt=$(ls -1t /log_data/BT/vbt*.log 2>/dev/null | head -n 1)
 prev_vbt_alert=""
-[ -n "$newest_vbt" ] && prev_vbt_alert=$(grep -aE 'UIPC Tx Flow On|Authentication Failure|RejectPairingProjection' "$newest_vbt" 2>/dev/null | tail -n 1)
+[ -n "$newest_vbt" ] && prev_vbt_alert=$(tail -c 16384 "$newest_vbt" 2>/dev/null | grep -aE 'UIPC Tx Flow On|Authentication Failure|RejectPairingProjection' 2>/dev/null | tail -n 1)
 
 fw_ver=$(cat /etc/version.txt 2>/dev/null | tr '\n' ' ')
 record_event "WATCH_START" "flight_watch omni-logger active (pid $$, fw=${fw_ver:-?}, ap=${prev_ap_pid:-none}, iap2bt=${prev_bt_pid:-none}, freq=${prev_freq:-none}, state=${prev_state:-none})"
@@ -428,74 +474,84 @@ while :; do
 
 	cur_hud_own=0; [ -f /run/om_hud_own ] && cur_hud_own=1
 	if [ "$cur_hud_own" != "$prev_hud_own" ]; then
-		if [ "$cur_hud_own" -eq 1 ]; then
-			record_event "HUD_GUIDANCE_START" "CarPlay route guidance active (/run/om_hud_own set)"
-		else
-			record_event "HUD_GUIDANCE_END" "CarPlay route guidance ended (/run/om_hud_own cleared)"
-		fi
+		# Do NOT trigger heavy record_event (which runs wl ioctls + disk writes) during active
+		# navigation/rerouting transitions (#61); telemetry.tsv already records hud_own every 9 s.
 		prev_hud_own=$cur_hud_own
 	fi
 
-	# 5. Wi-Fi AP, autonomous channel switch, IPv6 link-local, and iPhone station RF link
-	wpa=$(wpa_cli -p "$WPA_CTRL" -i wlan0 status 2>/dev/null)
-	wpa_state=$(printf '%s\n' "$wpa" | sed -n 's/^wpa_state=//p' | head -n 1)
-	freq=$(printf '%s\n' "$wpa" | sed -n 's/^freq=//p' | head -n 1)
-	if [ "$wpa_state" != "$prev_wpa_state" ]; then
-		if [ "$prev_wpa_state" = "COMPLETED" ] || [ "$prev_wpa_state" = "ENABLED" ]; then
-			if [ "$wpa_state" != "COMPLETED" ] && [ "$wpa_state" != "ENABLED" ]; then
-				save_session_logs
-				record_event "WIFI_AP_DOWN" "wlan0 AP left $prev_wpa_state -> ${wpa_state:-DOWN} (was freq=${prev_freq:-?})"
-			fi
-		elif [ "$wpa_state" = "COMPLETED" ] || [ "$wpa_state" = "ENABLED" ]; then
-			[ -n "$prev_wpa_state" ] && record_event "WIFI_AP_UP" "wlan0 AP back $wpa_state on freq=${freq:-?}"
-		fi
-		prev_wpa_state=$wpa_state
-	fi
-	if [ -n "$prev_freq" ] && [ -n "$freq" ] && [ "$freq" != "$prev_freq" ]; then
-		save_session_logs
-		record_event "WIFI_FREQ_CHANGED" "AP frequency shifted $prev_freq -> $freq MHz (Broadcom channel switch)"
-	fi
-	[ -n "$freq" ] && prev_freq=$freq
+	# 5. AirPlay (:7000) and Wireless AA (:5288) TCP socket counts from /proc (zero radio ioctls)
+	cur_tcp=$(count_est_tcp 1B58)
+	cur_aa_tcp=$(count_est_tcp 14A8)
 
-	ll6=$(ip -6 addr show dev wlan0 2>/dev/null | grep -c 'scope link' || true)
-	if [ "${prev_ll6:-0}" -gt 0 ] && [ "${ll6:-0}" -eq 0 ]; then
-		record_event "WLAN0_LL6_LOST" "wlan0 lost IPv6 link-local fe80:: address"
-	fi
-	prev_ll6=$ll6
-
-	sdump=$(iw dev wlan0 station dump 2>/dev/null)
-	cur_sta=$(printf '%s\n' "$sdump" | awk '/^Station /{print $2}' | tr '\n' ' ')
-	if [ -n "$cur_sta" ]; then
-		sig=$(printf '%s\n' "$sdump" | sed -n 's/^[[:space:]]*signal:[[:space:]]*\(.*\)/\1/p' | head -n 1)
-		rate=$(printf '%s\n' "$sdump" | sed -n 's/^[[:space:]]*tx bitrate:[[:space:]]*\(.*\)/\1/p' | head -n 1)
-		[ -n "$sig" ] && prev_sig=$sig
-		[ -n "$rate" ] && prev_rate=$rate
-		sig_num=$(printf '%s' "${sig:-0}" | awk '{print $1}')
-		case "$sig_num" in
-			-[0-9]*)
-				if [ "$sig_num" -le -78 ] && [ "$weak_rssi_logged" -eq 0 ]; then
-					weak_rssi_logged=1
-					record_event "WIFI_RSSI_WEAK" "iPhone Wi-Fi RSSI dropped to ${sig_num} dBm (tx='${rate:-?}')"
-				elif [ "$sig_num" -ge -72 ]; then
-					weak_rssi_logged=0
-				fi
-				;;
-		esac
+	# 6. Wi-Fi AP, autonomous channel switch, IPv6 link-local, and station RF link
+	# While audio/video projection is actively streaming and wlan0 operstate is UP, skip periodic
+	# wpa_cli / iw / ip subprocesses so we never stall bcmdhd's PCIe control ring mid-stream (#61).
+	wlan_oper=$(cat /sys/class/net/wlan0/operstate 2>/dev/null || echo down)
+	sdump=""
+	if is_proj_streaming && [ "$wlan_oper" = "up" ] && [ $((ticks % 20)) -ne 0 ]; then
+		wpa_state=${prev_wpa_state:-COMPLETED}
+		freq=${prev_freq:-0}
 	else
-		weak_rssi_logged=0
-	fi
-	if [ "$cur_sta" != "$prev_sta" ]; then
-		if [ -n "$prev_sta" ] && [ -z "$cur_sta" ]; then
-			save_session_logs
-			record_event "WIFI_STA_DISASSOC" "iPhone Wi-Fi disassociated (${prev_sta% }) last_signal='${prev_sig:-?}' last_tx='${prev_rate:-?}'"
-		elif [ -z "$prev_sta" ] && [ -n "$cur_sta" ]; then
-			record_event "WIFI_STA_ASSOC" "iPhone Wi-Fi associated (${cur_sta% }) signal='${prev_sig:-?}'"
+		wpa=$(wpa_cli -p "$WPA_CTRL" -i wlan0 status 2>/dev/null)
+		wpa_state=$(printf '%s\n' "$wpa" | sed -n 's/^wpa_state=//p' | head -n 1)
+		freq=$(printf '%s\n' "$wpa" | sed -n 's/^freq=//p' | head -n 1)
+		if [ "$wpa_state" != "$prev_wpa_state" ]; then
+			if [ "$prev_wpa_state" = "COMPLETED" ] || [ "$prev_wpa_state" = "ENABLED" ]; then
+				if [ "$wpa_state" != "COMPLETED" ] && [ "$wpa_state" != "ENABLED" ]; then
+					save_session_logs
+					record_event "WIFI_AP_DOWN" "wlan0 AP left $prev_wpa_state -> ${wpa_state:-DOWN} (was freq=${prev_freq:-?})"
+				fi
+			elif [ "$wpa_state" = "COMPLETED" ] || [ "$wpa_state" = "ENABLED" ]; then
+				[ -n "$prev_wpa_state" ] && record_event "WIFI_AP_UP" "wlan0 AP back $wpa_state on freq=${freq:-?}"
+			fi
+			prev_wpa_state=$wpa_state
 		fi
-		prev_sta=$cur_sta
+		if [ -n "$prev_freq" ] && [ -n "$freq" ] && [ "$freq" != "$prev_freq" ]; then
+			save_session_logs
+			record_event "WIFI_FREQ_CHANGED" "AP frequency shifted $prev_freq -> $freq MHz (Broadcom channel switch)"
+		fi
+		[ -n "$freq" ] && prev_freq=$freq
+
+		ll6=$(ip -6 addr show dev wlan0 2>/dev/null | grep -c 'scope link' || true)
+		if [ "${prev_ll6:-0}" -gt 0 ] && [ "${ll6:-0}" -eq 0 ]; then
+			record_event "WLAN0_LL6_LOST" "wlan0 lost IPv6 link-local fe80:: address"
+		fi
+		prev_ll6=$ll6
 	fi
 
-	# 6. AirPlay TCP :7000 established sessions (excluding loopback /info probes)
-	cur_tcp=$(for tf in /proc/net/tcp /proc/net/tcp6; do awk 'NR>1 && $2 ~ ":1B58$" && $4 == "01" && $3 !~ "^0100007F:" && $3 !~ "^00000000000000000000000001000000:" { print $3 }' "$tf" 2>/dev/null; done | wc -l | tr -d ' ')
+	if ! is_bcmdhd_ap && ! is_proj_streaming; then
+		sdump=$(iw dev wlan0 station dump 2>/dev/null)
+		cur_sta=$(printf '%s\n' "$sdump" | awk '/^Station /{print $2}' | tr '\n' ' ')
+		if [ -n "$cur_sta" ]; then
+			sig=$(printf '%s\n' "$sdump" | sed -n 's/^[[:space:]]*signal:[[:space:]]*\(.*\)/\1/p' | head -n 1)
+			rate=$(printf '%s\n' "$sdump" | sed -n 's/^[[:space:]]*tx bitrate:[[:space:]]*\(.*\)/\1/p' | head -n 1)
+			[ -n "$sig" ] && prev_sig=$sig
+			[ -n "$rate" ] && prev_rate=$rate
+			sig_num=$(printf '%s' "${sig:-0}" | awk '{print $1}')
+			case "$sig_num" in
+				-[0-9]*)
+					if [ "$sig_num" -le -78 ] && [ "$weak_rssi_logged" -eq 0 ]; then
+						weak_rssi_logged=1
+						record_event "WIFI_RSSI_WEAK" "Wi-Fi RSSI dropped to ${sig_num} dBm (tx='${rate:-?}')"
+					elif [ "$sig_num" -ge -72 ]; then
+						weak_rssi_logged=0
+					fi
+					;;
+			esac
+		else
+			weak_rssi_logged=0
+		fi
+		if [ "$cur_sta" != "$prev_sta" ]; then
+			if [ -n "$prev_sta" ] && [ -z "$cur_sta" ]; then
+				save_session_logs
+				record_event "WIFI_STA_DISASSOC" "Wi-Fi disassociated (${prev_sta% }) last_signal='${prev_sig:-?}' last_tx='${prev_rate:-?}'"
+			elif [ -z "$prev_sta" ] && [ -n "$cur_sta" ]; then
+				record_event "WIFI_STA_ASSOC" "Wi-Fi associated (${cur_sta% }) signal='${prev_sig:-?}'"
+			fi
+			prev_sta=$cur_sta
+		fi
+	fi
+
 	if [ "${prev_tcp:-0}" -gt 0 ] && [ "${cur_tcp:-0}" -eq 0 ]; then
 		save_session_logs
 		record_event "AIRPLAY_TCP_CLOSED" "All established TCP :7000 AirPlay connections closed (was $prev_tcp)"
@@ -519,7 +575,7 @@ while :; do
 
 		newest_vbt=$(ls -1t /log_data/BT/vbt*.log 2>/dev/null | head -n 1)
 		if [ -n "$newest_vbt" ] && [ -r "$newest_vbt" ]; then
-			vbt_al=$(grep -aE 'UIPC Tx Flow On|Authentication Failure|RejectPairingProjection' "$newest_vbt" 2>/dev/null | tail -n 1)
+			vbt_al=$(tail -c 16384 "$newest_vbt" 2>/dev/null | grep -aE 'UIPC Tx Flow On|Authentication Failure|RejectPairingProjection' 2>/dev/null | tail -n 1)
 			if [ -n "$vbt_al" ] && [ "$vbt_al" != "$prev_vbt_alert" ]; then
 				record_event "BT_SPP_ALERT" "$vbt_al"
 				prev_vbt_alert=$vbt_al
@@ -539,15 +595,15 @@ while :; do
 			prev_kline=$kline
 		fi
 
-		smline=$(dmesg 2>/dev/null | grep -i 'Smack' | tail -n 1)
+		smline=$(dmesg 2>/dev/null | grep -E 'lsm=SMACK.*action=denied' | tail -n 1)
 		if [ -n "$smline" ] && [ "$smline" != "$prev_smack" ]; then
 			record_event "SMACK_DENIAL" "$smline"
 			prev_smack=$smline
 		fi
 	fi
 
-	# 8. Every 10 minutes (200 * 3 s) while CarPlay TCP is active: persist tmpfs session logs across ignition-off
-	if [ $((ticks % 200)) -eq 0 ] && [ "${cur_tcp:-0}" -gt 0 ]; then
+	# 8. Every 10 minutes (200 * 3 s) while CarPlay or Wireless AA TCP is active: persist tmpfs session logs across ignition-off
+	if [ $((ticks % 200)) -eq 0 ] && is_proj_streaming; then
 		save_session_logs
 	fi
 done

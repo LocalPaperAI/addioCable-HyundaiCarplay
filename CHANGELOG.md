@@ -4,6 +4,42 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.41 — 2026-12-25 — Eliminate Wireless Android Auto `0.5–1.0 s` Spotify & Google Maps Stutters (`#61`)
+
+- **Fixes intermittent `0.5–1.0 s` audio & map stutters every `5–60 seconds` in Wireless Android Auto during Spotify + Google Maps navigation (`#61`)** *(diagnosed from a `v1.2.39` Hyundai IONIQ 5 `260128` + Galaxy S24 Ultra flight-recorder bundle by `@Neekaulth`, and verified live on a `260128` Gen5W_L VM)*:
+  - **What was happening:** While **`v1.2.39`** eliminated full Wireless Android Auto session drops, Spotify audio and Google Maps video could still briefly stutter or cut out together for half a second to a second every `5–60 seconds` while navigating and streaming music.
+  - **Why it happened (two head-unit bottlenecks):**
+    1. **Wired-USB audio buffer traps inside stock `libAAPMediaFramework.so`:** Stock `AppProjection` was tuned exclusively for a steady wired USB cable:
+       - It started playing audio after buffering only **4 packets (`~60 ms`)**, leaving almost no cushion whenever an Android phone briefly paused 5 GHz Wi-Fi TX for a background scan or Bluetooth coexistence slot.
+       - Worse, whenever the Wi-Fi burst that followed delivered more than **40 queued audio packets (`~0.5–0.8 s`)**, stock `AudioPlayer::dequeueAudioFrame()` treated the burst as an overflow and **deleted the entire queued audio list at once**, creating an instant `0.5–0.9 s` silence gap.
+       - In addition, `AudioPlayer::queueMediaFrame()` was missing a guard around `m_bIsGSTPlayStartCalled`, causing it to repeatedly re-issue synchronous GStreamer `GST_STATE_PLAYING` state transitions on Android Auto's **single shared Video + Audio TCP reader thread** — momentarily stalling both Google Maps video and Spotify audio together.
+    2. **Background Wi-Fi radio polling & telemetry overhead while streaming:** While projection was active, background health checks were querying the Broadcom Wi-Fi driver ~136 times per minute (`wl assoclist`, `wpa_cli`, and `iw station dump` returning `-23 BCME_UNSUPPORTED` over PCIe), triggering RF/log snapshots on routine turn-by-turn guidance updates, and hitting a BusyBox 1.23.2 `awk -v` crash inside `flight_watch.sh`'s 3-second TCP socket counter.
+  - **How it is fixed:**
+    - **Wi-Fi-ready Android Auto media pipeline (`libcpaac.so`):** Pre-buffers **10 audio frames (`~150 ms`)** before starting playback, raises the burst-drop ceiling from **40 → 127 frames (`~2.0 s`)** so post-scan Wi-Fi bursts play smoothly instead of being wiped, widens GStreamer `appsrc` (`200 KB → 1 MB`) and `videoqueue` (`1 MB → 4 MB`), and deduplicates redundant `GST_STATE_PLAYING` calls off the shared Video + Audio reader thread (while keeping ultra-short `< 10`-frame notification chimes crisp on EOS).
+    - **Zero background Wi-Fi driver polling during active streaming (`iap2bt`, `iap2_bridge.sh`, `flight_watch.sh`):** Uses a zero-ioctl kernel `TCP_INFO` receive heartbeat (`/run/iap2bt/aa.rx_seq`) and pure `/proc` + `/sys` link checks so `wl assoclist`, `iw station dump`, and `wpa_cli` polls drop to **0/min** during active streaming, skips heavy RF snapshots on routine HUD turn-by-turn transitions, and replaces `flight_watch.sh`'s `awk -v` TCP counter with a zero-fork pure POSIX shell reader.
+
+<details>
+<summary>Technical details</summary>
+
+- `vendor/aawireless.c` (`#61`):
+  - Publishes `/run/iap2bt/aa.rx_seq` (8-byte monotonic `u64` via `pwrite` once per second from kernel `getsockopt(TCP_INFO)` while `tcpi_state == TCP_ESTABLISHED && tcpi_retransmits == 0 && tcpi_backoff == 0 && tcpi_last_data_recv < 2800 ms`; unlinked on session teardown).
+  - Extends `install_lhu_got_hooks()` (`def_dso` + `patch_dso` aware across `liblinux-head-unit.so` and `libAAPMediaFramework.so`, opt-out `/run/iap2bt/aa.stock_gst`) to hook:
+    - `_ZN11AudioPlayer13startPipelineEv`: widens `appsrc` (`[self+0xf8]`) `"max-bytes"` from `200,000` → `1,048,576` (`1 MB`) and tracks `AudioPlayer` pipeline `[self+0xf0]` in `g_aap_audio_pipes[4]`.
+    - `_ZN11VideoPlayer13startPipelineEv`: widens `videoqueue` (`[self+0x88]`) `"max-size-bytes"` from `1,000,000` → `4,194,304` (`4 MB`).
+    - `gst_element_set_state` (patched strictly in `libAAPMediaFramework.so`'s GOT): suppresses redundant `GST_STATE_PLAYING -> GST_STATE_PLAYING` calls on tracked `AudioPlayer` pipelines already in `PLAYING`, preventing `AudioPlayer::queueMediaFrame` (`0xd581`, which checks `m_bIsPlayStartCalled` `[rbx+0x169]` without checking `!m_bIsGSTPlayStartCalled` `[rbx+0x168]`) from blocking GAL's shared `:5288` TCP reader thread on GStreamer's pipeline state lock.
+    - `_ZN23MediaFrameworkInterface13queueEOSFrameEil`: starts `GST_STATE_PLAYING` before `queueEOSFrame` when `m_bIsPlayStartCalled && !m_bIsGSTPlayStartCalled && qlen > 0` so `< 10`-frame chimes never discard queued frames at `0xf8c1`.
+  - Adds `install_aap_audio_patches()` (verifying full 27-byte and 17-byte x86-64 instruction signatures before `mprotect` patching; fails closed on any byte mismatch):
+    - `AudioPlayer::queueMediaFrame + 0x145` (`0xd581`): startup pre-buffer `cmp $0x3, %rax` (`4` frames) → `cmp $0x9, %rax` (`10` frames).
+    - `AudioPlayer::dequeueAudioFrame + 0xdd` (`0xe08a`): `_M_clear()` queue-wipe threshold `cmp $0x28, %rax` (`40` frames) → `cmp $0x7f, %rax` (`127` frames).
+- `third_party/ioniq5-mods/iap2-bridge/src/aa.rs`, `src/main.rs` (`#61`):
+  - Adds `aa::read_aa_rx_seq()` and `aa::AaRxHeartbeat`; gates the 1 Hz `:5288` orphan-station check while `aa.rx_seq` advances (4 s freshness window, 3 s poll interval only when RX goes silent), offloads `ap_has_no_stations()` onto `tokio::task::spawn_blocking`, and skips `iw dev <iface> station dump` on Broadcom `bcmdhd` (`!usb_wifi_active && /sys/module/bcmdhd`).
+- `templates/iap2_bridge.sh.in`, `scripts/flight_watch.sh` (`#61`):
+  - Adds zero-ioctl, zero-fork pure POSIX shell `/proc/net/tcp{,6}` checks (`proj_streaming`, `ap_link_fast_ok`, `count_est_tcp` — also fixing BusyBox 1.23.2 `awk -v` `SIGABRT` in `flight_watch.sh`), stops calling `iw dev wlan0 station dump` on Broadcom `bcmdhd`, suppresses `wpa_cli` / `wl` RF ioctls during active streaming, skips `record_event` RF dumps on routine `HUD_GUIDANCE_START`/`END`, tightens Smack denial detection to `lsm=SMACK.*action=denied`, and bounds `/log_data/BT/vbt.log` scans with `tail -c`.
+- Verified live on `260128` `gen5w-vm` (`UNECE=1`, 0 Smack denials, Silvermont ISA clean, 122/122 Rust unit tests green): `AppProjection` logs `aaw: bound 11 GOT slot(s) across 2 module(s) for LHU + AAPMediaFramework` and `aaw-gst: AudioPlayer Wi-Fi buffer tuning prebuf_4_to_10=1 drop_cap_40_to_127=1`, and `flight_watch.sh` records clean telemetry rows with 0 `awk` errors.
+</details>
+
+---
+
 ## v1.2.40 — 2026-12-25 — Bundle [`IONIQ Tools v2.8.13`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.13) (Instant IONIQ Control Backend Loading)
 
 - **Bundles [`IONIQ Tools v2.8.13`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.13)** in all `IONIQ-AIO-USB-*.zip` All-in-One USB packages:

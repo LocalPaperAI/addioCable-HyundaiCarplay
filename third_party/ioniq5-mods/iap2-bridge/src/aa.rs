@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, RwLock as StdRwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant as StdInstant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -437,6 +437,49 @@ pub fn aa_active(active_file: &str) -> bool {
     Path::new(active_file).exists() && aa_tcp_established()
 }
 
+/// Read the 8-byte monotonic `:5288` TCP RX sequence counter (`aa.rx_seq`) maintained in tmpfs by
+/// `aawireless.c` via `getsockopt(TCP_INFO)` once per second while Wi-Fi frames are flowing (#61).
+pub fn read_aa_rx_seq(active_file: &str) -> Option<u64> {
+    use std::io::Read;
+    let dir = Path::new(active_file)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("/run/iap2bt"));
+    let mut f = std::fs::File::open(dir.join("aa.rx_seq")).ok()?;
+    let mut buf = [0u8; 8];
+    f.read_exact(&mut buf).ok()?;
+    Some(u64::from_le_bytes(buf))
+}
+
+/// Monotonic `:5288` RX liveness gate: keeps `iap2bt` from spawning `wl -i wlan0 assoclist`
+/// (60 PCIe firmware ioctls/min) while Wireless Android Auto is actively receiving frames (#61).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AaRxHeartbeat {
+    last_seq: Option<u64>,
+    last_advance_at: Option<StdInstant>,
+}
+
+impl AaRxHeartbeat {
+    pub fn reset(&mut self) {
+        self.last_seq = None;
+        self.last_advance_at = None;
+    }
+
+    pub fn is_fresh(&mut self, cur_seq: Option<u64>, now: StdInstant, max_idle: Duration) -> bool {
+        let Some(seq) = cur_seq.filter(|&s| s != 0) else {
+            self.reset();
+            return false;
+        };
+        if self.last_seq != Some(seq) {
+            self.last_seq = Some(seq);
+            self.last_advance_at = Some(now);
+            return true;
+        }
+        self.last_advance_at
+            .is_some_and(|at| now.saturating_duration_since(at) < max_idle)
+    }
+}
+
 const AA_TCP_PORT: u16 = 5288;
 
 fn aa_tcp_established() -> bool {
@@ -756,6 +799,30 @@ mod tests {
         // A tcp6 line for the same connection.
         let est6 = "   0: 0000000000000000FFFF000001002A0A:14A8 0000000000000000FFFF000064002A0A:B3C2 01 00000000:00000000 00:00000000 00000000     0        0 4104 1\n";
         assert!(tcp_table_has_established(&format!("{hdr}{est6}"), 5288));
+    }
+
+    #[test]
+    fn aa_rx_heartbeat_suppresses_station_polls_while_seq_advances() {
+        let mut hb = AaRxHeartbeat::default();
+        let t0 = StdInstant::now();
+        let max_idle = Duration::from_secs(4);
+
+        // No heartbeat file yet -> not fresh (fall back to station check).
+        assert!(!hb.is_fresh(None, t0, max_idle));
+        assert!(!hb.is_fresh(Some(0), t0, max_idle));
+
+        // Sequence 1 arrives -> fresh across the 4 s grace window even between 1 s updates.
+        assert!(hb.is_fresh(Some(1), t0, max_idle));
+        assert!(hb.is_fresh(Some(1), t0 + Duration::from_millis(2500), max_idle));
+
+        // Stale after >= 4 s without sequence advance -> triggers orphan station check.
+        assert!(!hb.is_fresh(Some(1), t0 + Duration::from_secs(4), max_idle));
+
+        // Advancing sequence immediately restores freshness; unlinking aa.rx_seq (None) clears it immediately.
+        assert!(hb.is_fresh(Some(2), t0 + Duration::from_secs(5), max_idle));
+        assert!(!hb.is_fresh(None, t0 + Duration::from_secs(5) + Duration::from_millis(200), max_idle));
+        hb.reset();
+        assert!(!hb.is_fresh(None, t0 + Duration::from_secs(6), max_idle));
     }
 
     #[test]

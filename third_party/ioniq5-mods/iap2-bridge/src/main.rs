@@ -161,18 +161,27 @@ fn parse_ap_no_stations(wl_out: Option<(bool, &str)>, iw_out: Option<(bool, &str
 
 /// True only when the active Wi-Fi SoftAP driver positively reports zero associated stations
 /// (`wl -i <iface> assoclist` on Broadcom `bcmdhd`, falling back to `iw dev <iface> station dump`
-/// on `cfg80211` USB Wi-Fi adapters when `wl` exits non-zero).
+/// ONLY on non-Broadcom `cfg80211` USB Wi-Fi adapters where `/sys/module/bcmdhd` is absent or
+/// `/run/iap2bt/usb-wifi` is active — calling `iw station dump` on `bcmdhd` SoftAP returns empty
+/// stdout with `dhd_prot_ioctl: status ret value is -23` `BCME_UNSUPPORTED`, #61).
 fn ap_has_no_stations(iface: &str) -> bool {
     if iface.is_empty() {
         return false;
     }
-    if let Ok(out) = std::process::Command::new(tool("wl"))
-        .args(["-i", iface, "assoclist"])
-        .output()
-        && out.status.success()
-    {
-        let s = String::from_utf8_lossy(&out.stdout);
-        return parse_ap_no_stations(Some((true, &s)), None);
+    let usb_wifi_active = std::path::Path::new("/run/iap2bt/usb-wifi").is_dir();
+    let is_bcmdhd = !usb_wifi_active && std::path::Path::new("/sys/module/bcmdhd").exists();
+    if !usb_wifi_active {
+        if let Ok(out) = std::process::Command::new(tool("wl"))
+            .args(["-i", iface, "assoclist"])
+            .output()
+            && out.status.success()
+        {
+            let s = String::from_utf8_lossy(&out.stdout);
+            return parse_ap_no_stations(Some((true, &s)), None);
+        }
+        if is_bcmdhd {
+            return false;
+        }
     }
     let Ok(out) = std::process::Command::new(tool("iw"))
         .args(["dev", iface, "station", "dump"])
@@ -182,6 +191,16 @@ fn ap_has_no_stations(iface: &str) -> bool {
     };
     let s = String::from_utf8_lossy(&out.stdout);
     parse_ap_no_stations(None, Some((out.status.success(), &s)))
+}
+
+async fn ap_has_no_stations_async(iface: &str) -> bool {
+    if iface.is_empty() {
+        return false;
+    }
+    let iface_owned = iface.to_string();
+    tokio::task::spawn_blocking(move || ap_has_no_stations(&iface_owned))
+        .await
+        .unwrap_or(false)
 }
 
 const ULTRA_THEME_SPEC: &str = "44C9FA31EC:985:19.0";
@@ -1641,6 +1660,8 @@ async fn run(mut c: conf::Conf) {
     let mut bt_guard_ticks = 0u8;
     let mut aa_no_sta_ticks = 0u8;
     let mut aa_sta_seen = false;
+    let mut aa_rx_hb = aa::AaRxHeartbeat::default();
+    let mut aa_idle_sta_polls = 0u8;
     let mut aa_verify_probed_ms = 0u64;
     let mut last_outbound: Option<(aa::SppProto, Option<String>, Instant)> = None;
     let mut active_bt_mac: Option<String> = None;
@@ -2779,7 +2800,7 @@ async fn run(mut c: conf::Conf) {
                         if active {
                             if let Some((vch, vat, _)) = aa_same_peer_verify.as_ref() {
                                 let v_ms = vat.elapsed().as_millis() as u64;
-                                if ap_has_no_stations(&c.wifi_iface) {
+                                if ap_has_no_stations_async(&c.wifi_iface).await {
                                     log!(
                                         "AA RFCOMM ch={vch} opened while 0 Wi-Fi stations remain on {} - tearing down zombie :5288 session immediately",
                                         c.wifi_iface
@@ -2797,35 +2818,62 @@ async fn run(mut c: conf::Conf) {
                                     }
                                 }
                             } else if aa_was_active && aa_poll_ticks % 5 == 0 {
-                                if !ap_has_no_stations(&c.wifi_iface) {
+                                // Fast path (#61): while aawireless.c's zero-ioctl TCP_INFO heartbeat
+                                // confirms :5288 received Wi-Fi packets within the last 4 s, do NOT
+                                // spawn `wl -i wlan0 assoclist` (eliminating 60 PCIe firmware ioctls/min).
+                                let rx_fresh = aa_rx_hb.is_fresh(
+                                    aa::read_aa_rx_seq(&c.aa_active_file),
+                                    Instant::now(),
+                                    Duration::from_secs(4),
+                                );
+                                if rx_fresh {
                                     aa_sta_seen = true;
                                     aa_no_sta_ticks = 0;
-                                } else if aa_sta_seen {
-                                    aa_no_sta_ticks = aa_no_sta_ticks.saturating_add(1);
-                                    if aa_no_sta_ticks >= 2 {
-                                        log!(
-                                            "Wireless AA :5288 still listed in /proc/net/tcp after {}s with 0 Wi-Fi stations on {} - tearing down orphaned session",
-                                            aa_no_sta_ticks,
-                                            c.wifi_iface
-                                        );
-                                        let _ = aa::request_ctrl_disconnect(
-                                            &c.aa_ctrl_sock,
-                                            "Android Auto (Wi-Fi client left AP)",
-                                        )
-                                        .await;
-                                        aa_no_sta_ticks = 0;
-                                        aa_sta_seen = false;
-                                        active = aa::aa_active(&c.aa_active_file);
+                                    aa_idle_sta_polls = 0;
+                                } else {
+                                    aa_idle_sta_polls = aa_idle_sta_polls.wrapping_add(1);
+                                    // Poll SoftAP assoclist at most once every 3 s while :5288 RX is silent
+                                    if aa_idle_sta_polls % 3 == 1 {
+                                        if !ap_has_no_stations_async(&c.wifi_iface).await {
+                                            aa_sta_seen = true;
+                                            aa_no_sta_ticks = 0;
+                                        } else if aa_sta_seen {
+                                            aa_no_sta_ticks = aa_no_sta_ticks.saturating_add(1);
+                                            if aa_no_sta_ticks >= 2 {
+                                                log!(
+                                                    "Wireless AA :5288 silent >=4s and 0 Wi-Fi stations on {} ({} checks) - tearing down orphaned session",
+                                                    c.wifi_iface,
+                                                    aa_no_sta_ticks
+                                                );
+                                                let _ = aa::request_ctrl_disconnect(
+                                                    &c.aa_ctrl_sock,
+                                                    "Android Auto (Wi-Fi client left AP)",
+                                                )
+                                                .await;
+                                                aa_no_sta_ticks = 0;
+                                                aa_sta_seen = false;
+                                                aa_rx_hb.reset();
+                                                active = aa::aa_active(&c.aa_active_file);
+                                            }
+                                        }
                                     }
                                 }
                             }
                         } else {
                             aa_no_sta_ticks = 0;
                             aa_sta_seen = false;
+                            aa_idle_sta_polls = 0;
+                            aa_rx_hb.reset();
                         }
                         if active && !aa_was_active {
                             aa_no_sta_ticks = 0;
-                            aa_sta_seen = !ap_has_no_stations(&c.wifi_iface);
+                            aa_idle_sta_polls = 0;
+                            let _ = aa_rx_hb.is_fresh(
+                                aa::read_aa_rx_seq(&c.aa_active_file),
+                                Instant::now(),
+                                Duration::from_secs(4),
+                            );
+                            aa_sta_seen = true;
                             log!("Android Auto wireless projection active (:5288)");
                             state("aa_projection_active");
                             bt_watch.on_tunnel_start();

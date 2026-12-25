@@ -42,6 +42,7 @@
 #define AAW_SOCK_PATH   CPAAC_RUNDIR "/aa_spp.sock"
 #define AAW_READY_FILE  CPAAC_RUNDIR "/aa.ready"
 #define AAW_ACTIVE_FILE CPAAC_RUNDIR "/aa.active"
+#define AAW_RX_SEQ_FILE CPAAC_RUNDIR "/aa.rx_seq"
 #define AAW_HANDOVER_FILE    CPAAC_RUNDIR "/aa.handover"
 #define AAW_NO_AUTOFG_FLAG   CPAAC_RUNDIR "/aa.no_autofg"
 #define AAW_NO_EV_FLAG       CPAAC_RUNDIR "/aa.no_ev"
@@ -894,6 +895,7 @@ static void teardown_pty(const AawSyms *syms, void *aa_main,
 	pty_to_bt->off = pty_to_bt->len = 0;
 	bt_to_pty->off = bt_to_pty->len = 0;
 	unlink(AAW_ACTIVE_FILE);
+	unlink(AAW_RX_SEQ_FILE);
 	unlink(AAW_HANDOVER_FILE);
 }
 
@@ -910,6 +912,7 @@ static int force_teardown_aa(const AawSyms *syms, void *aa_main,
 	int have_dlm_id = (cid && cid->ptr && cid->len > 0);
 	if (!est && !*was_established && *pty_m < 0 && *rfcomm_fd < 0 && tracked_fd < 0 && !have_dlm_id) {
 		unlink(AAW_ACTIVE_FILE);
+		unlink(AAW_RX_SEQ_FILE);
 		unlink(AAW_HANDOVER_FILE);
 		return 0;
 	}
@@ -943,7 +946,53 @@ static int force_teardown_aa(const AawSyms *syms, void *aa_main,
 		syms->set_dev_type(dm, AA_DEV_TYPE_NONE);
 	}
 	unlink(AAW_ACTIVE_FILE);
+	unlink(AAW_RX_SEQ_FILE);
 	return 1;
+}
+
+static void write_aa_rx_seq(int *rx_fd, uint64_t *rx_seq)
+{
+	if (*rx_fd < 0) {
+		int fd = open(AAW_RX_SEQ_FILE, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+		if (fd < 0) return;
+		(void)chmod(AAW_RX_SEQ_FILE, 0644);
+		(void)setxattr(AAW_RX_SEQ_FILE, "security.SMACK64", "*", 1, 0);
+		*rx_fd = fd;
+	}
+	uint64_t next = ++(*rx_seq);
+	(void)!pwrite(*rx_fd, &next, sizeof(next), 0);
+}
+
+static void close_aa_rx_seq(int *rx_fd)
+{
+	if (*rx_fd >= 0) {
+		close(*rx_fd);
+		*rx_fd = -1;
+	}
+	unlink(AAW_RX_SEQ_FILE);
+}
+
+/* Zero-ioctl kernel TCP_INFO heartbeat for iap2bt: advances /run/iap2bt/aa.rx_seq once per second
+ * while :5288 is actively receiving Wi-Fi frames with 0 TCP retransmits, so iap2bt never needs to
+ * spawn `wl -i wlan0 assoclist` (PCIe dongle ioctl) every second during active streaming (#61). */
+static void poll_aa_rx_heartbeat(int *rx_fd, uint64_t *rx_seq)
+{
+	int tfd = __atomic_load_n(&g_aa_tcp_fd, __ATOMIC_ACQUIRE);
+	if (tfd < 0) return;
+#ifdef TCP_INFO
+	struct tcp_info ti;
+	memset(&ti, 0, sizeof(ti));
+	socklen_t tilen = sizeof(ti);
+	if (getsockopt(tfd, IPPROTO_TCP, TCP_INFO, &ti, &tilen) == 0 &&
+	    tilen >= offsetof(struct tcp_info, tcpi_last_ack_recv) + sizeof(uint32_t)) {
+		if (ti.tcpi_state == TCP_ESTABLISHED &&
+		    ti.tcpi_retransmits == 0 &&
+		    ti.tcpi_backoff == 0 &&
+		    ti.tcpi_last_data_recv < 2800) {
+			write_aa_rx_seq(rx_fd, rx_seq);
+		}
+	}
+#endif
 }
 
 /* Non-destructive TCP liveness probe for an active :5288 Wireless AA socket (`PROBE\n` on
@@ -1543,9 +1592,224 @@ int _ZN9VideoSink25addSupportedConfigurationEiiiiiiii(
 	return fn(video_sink, a1, a2, a3, a4, a5, a6, a7, a8);
 }
 
-/* ---- ELF GOT binder for liblinux-head-unit.so (DT_NEEDED #5 < libcpaac.so #8) ---- */
+/* ---- ELF GOT binder for liblinux-head-unit.so & libAAPMediaFramework.so ---- */
+typedef int  (*ApStartPipeFn)(void *);
+typedef int  (*VpStartPipeFn)(void *);
+typedef int  (*GstSetStateFn)(void *, int);
+typedef void (*MfiQueueEosFn)(void *, int, long);
+typedef void (*GObjectSetFn)(void *, const char *, ...);
+
+static ApStartPipeFn g_real_ap_start_pipe  = NULL;
+static VpStartPipeFn g_real_vp_start_pipe  = NULL;
+static GstSetStateFn g_real_gst_set_state  = NULL;
+static MfiQueueEosFn g_real_mfi_queue_eos  = NULL;
+static GObjectSetFn  g_real_g_object_set   = NULL;
+
+typedef struct {
+	void *pipe;
+	int   playing;
+} AapPipeSlot;
+
+static pthread_mutex_t g_aap_gst_mu = PTHREAD_MUTEX_INITIALIZER;
+static AapPipeSlot g_aap_audio_pipes[4];
+
+static int aaw_gst_fix_enabled(void)
+{
+	return __atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE) &&
+	       access(AAW_OFF_FLAG, F_OK) != 0 &&
+	       access(CPAAC_RUNDIR "/aa.stock_gst", F_OK) != 0;
+}
+
+static GObjectSetFn aaw_get_g_object_set(void)
+{
+	GObjectSetFn fn = __atomic_load_n(&g_real_g_object_set, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (GObjectSetFn)dlsym(RTLD_DEFAULT, "g_object_set");
+		if (fn) __atomic_store_n(&g_real_g_object_set, fn, __ATOMIC_RELEASE);
+	}
+	return fn;
+}
+
+static void aap_track_audio_pipe(void *pipe)
+{
+	if (!pipe) return;
+	pthread_mutex_lock(&g_aap_gst_mu);
+	int empty = -1;
+	for (int i = 0; i < 4; i++) {
+		if (g_aap_audio_pipes[i].pipe == pipe) {
+			g_aap_audio_pipes[i].playing = 0;
+			pthread_mutex_unlock(&g_aap_gst_mu);
+			return;
+		}
+		if (empty < 0 && g_aap_audio_pipes[i].pipe == NULL) {
+			empty = i;
+		}
+	}
+	int slot = (empty >= 0) ? empty : 0;
+	g_aap_audio_pipes[slot].pipe = pipe;
+	g_aap_audio_pipes[slot].playing = 0;
+	pthread_mutex_unlock(&g_aap_gst_mu);
+}
+
+/* Stock AudioPlayer::startPipeline (libAAPMediaFramework.so 0xb38d) caps appsrc `max-bytes` at
+ * 200,000 B (~1.04 s of 48 kHz 16-bit stereo PCM). Over Wi-Fi with AudioSink maxUnacked=16, appsrc
+ * prematurely hits `enough-data` -> `stopFeed`, backing incoming frames up in `AudioPlayer::m_frameList`
+ * where > 3 frames triggers redundant `gst_element_set_state(PLAYING)` lock stalls on the shared
+ * :5288 Video+Audio reader thread and > 40 frames triggers `_M_clear()` (0.5-1.0 s audio dropout, #61).
+ * Widen appsrc `max-bytes` to 1,048,576 B (~5.4 s) so `pushFrame` drains bursts immediately. */
+static int aaw_hook_ap_startPipeline(void *self)
+{
+	ApStartPipeFn fn = __atomic_load_n(&g_real_ap_start_pipe, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (ApStartPipeFn)dlsym(RTLD_DEFAULT, "_ZN11AudioPlayer13startPipelineEv");
+		if (fn && !aaw_is_self_addr((const void *)fn)) {
+			__atomic_store_n(&g_real_ap_start_pipe, fn, __ATOMIC_RELEASE);
+		}
+	}
+	if (!fn || aaw_is_self_addr((const void *)fn)) return -1;
+
+	int rc = fn(self);
+	if (self != NULL) {
+		void *pipe = *(void * const *)((const char *)self + 0xf0);
+		aap_track_audio_pipe(pipe);
+		if (aaw_gst_fix_enabled()) {
+			void *appsrc = *(void * const *)((const char *)self + 0xf8);
+			GObjectSetFn gset = aaw_get_g_object_set();
+			if (appsrc != NULL && gset != NULL) {
+				gset(appsrc, "max-bytes", (uint64_t)1048576ULL, (const char *)NULL);
+				static int logged = 0;
+				if (!__atomic_exchange_n(&logged, 1, __ATOMIC_ACQ_REL)) {
+					cpaac_log_ext("aaw-gst: widened AudioPlayer appsrc max-bytes 200000 -> 1048576 B");
+				}
+			}
+		}
+	}
+	return rc;
+}
+
+static int aaw_hook_vp_startPipeline(void *self)
+{
+	VpStartPipeFn fn = __atomic_load_n(&g_real_vp_start_pipe, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (VpStartPipeFn)dlsym(RTLD_DEFAULT, "_ZN11VideoPlayer13startPipelineEv");
+		if (fn && !aaw_is_self_addr((const void *)fn)) {
+			__atomic_store_n(&g_real_vp_start_pipe, fn, __ATOMIC_RELEASE);
+		}
+	}
+	if (!fn || aaw_is_self_addr((const void *)fn)) return 0;
+
+	int rc = fn(self);
+	if (self != NULL && aaw_gst_fix_enabled()) {
+		void *vqueue = *(void * const *)((const char *)self + 0x88);
+		GObjectSetFn gset = aaw_get_g_object_set();
+		if (vqueue != NULL && gset != NULL) {
+			gset(vqueue, "max-size-bytes", (unsigned int)4194304U, (const char *)NULL);
+			static int logged = 0;
+			if (!__atomic_exchange_n(&logged, 1, __ATOMIC_ACQ_REL)) {
+				cpaac_log_ext("aaw-gst: widened VideoPlayer videoqueue max-size-bytes 1000000 -> 4194304 B");
+			}
+		}
+	}
+	return rc;
+}
+
+/* Bound ONLY in libAAPMediaFramework.so's GOT: stock AudioPlayer::queueMediaFrame (0xd581) forgets
+ * to check `!m_bIsGSTPlayStartCalled` ([rbx+0x168]), so whenever `m_frameList.size() > threshold`
+ * during a Wi-Fi burst it re-invokes `gst_element_set_state(pipeline, GST_STATE_PLAYING)` on GAL's
+ * shared :5288 Video+Audio TCP reader thread. Deduplicate redundant PLAYING->PLAYING transitions
+ * for tracked AudioPlayer pipelines while passing NULL/PAUSED/READY and VideoPlayer straight through. */
+static int aaw_hook_gst_element_set_state(void *element, int state)
+{
+	GstSetStateFn fn = __atomic_load_n(&g_real_gst_set_state, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (GstSetStateFn)dlsym(RTLD_DEFAULT, "gst_element_set_state");
+		if (fn && !aaw_is_self_addr((const void *)fn)) {
+			__atomic_store_n(&g_real_gst_set_state, fn, __ATOMIC_RELEASE);
+		}
+	}
+	if (!fn || aaw_is_self_addr((const void *)fn)) return 0;
+
+	if (element != NULL) {
+		int is_audio_pipe = 0;
+		int already_playing = 0;
+		pthread_mutex_lock(&g_aap_gst_mu);
+		for (int i = 0; i < 4; i++) {
+			if (g_aap_audio_pipes[i].pipe == element) {
+				is_audio_pipe = 1;
+				if (state != 4 /* GST_STATE_PLAYING */) {
+					g_aap_audio_pipes[i].playing = 0;
+				} else if (g_aap_audio_pipes[i].playing) {
+					already_playing = 1;
+				}
+				break;
+			}
+		}
+		pthread_mutex_unlock(&g_aap_gst_mu);
+
+		if (is_audio_pipe && state == 4 && aaw_gst_fix_enabled()) {
+			if (already_playing) {
+				return 1; /* GST_STATE_CHANGE_SUCCESS */
+			}
+			int rc = fn(element, state);
+			if (rc != 0 /* != GST_STATE_CHANGE_FAILURE */) {
+				pthread_mutex_lock(&g_aap_gst_mu);
+				for (int i = 0; i < 4; i++) {
+					if (g_aap_audio_pipes[i].pipe == element) {
+						g_aap_audio_pipes[i].playing = 1;
+						break;
+					}
+				}
+				pthread_mutex_unlock(&g_aap_gst_mu);
+			}
+			return rc;
+		}
+	}
+	return fn(element, state);
+}
+
+/* Flush ultra-short (< 10-frame) guidance/notification chimes immediately on EOS so widening
+ * AudioPlayer::queueMediaFrame's pre-buffer threshold from 4 -> 10 frames never drops a short beep
+ * at AudioPlayer::queueEOSFrame's `if (!m_bIsGSTPlayStartCalled) onEndOfStream()` check (0xf8c1). */
+static void aaw_hook_mfi_queueEOSFrame(void *mfi, int session_id, long ts)
+{
+	MfiQueueEosFn fn = __atomic_load_n(&g_real_mfi_queue_eos, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (MfiQueueEosFn)dlsym(RTLD_DEFAULT, "_ZN23MediaFrameworkInterface13queueEOSFrameEil");
+		if (fn && !aaw_is_self_addr((const void *)fn)) {
+			__atomic_store_n(&g_real_mfi_queue_eos, fn, __ATOMIC_RELEASE);
+		}
+	}
+	if (!fn || aaw_is_self_addr((const void *)fn)) return;
+
+	if (mfi != NULL && aaw_gst_fix_enabled()) {
+		static void **vtv_ap = NULL;
+		static int vtv_looked_up = 0;
+		void **vt = __atomic_load_n(&vtv_ap, __ATOMIC_ACQUIRE);
+		if (!vt && !__atomic_load_n(&vtv_looked_up, __ATOMIC_ACQUIRE)) {
+			vt = (void **)dlsym(RTLD_DEFAULT, "_ZTV11AudioPlayer");
+			__atomic_store_n(&vtv_ap, vt, __ATOMIC_RELEASE);
+			__atomic_store_n(&vtv_looked_up, 1, __ATOMIC_RELEASE);
+		}
+		void *player = *(void * const *)mfi;
+		if (player != NULL && vt != NULL && *(void * const *)player == (void *)(vt + 2)) {
+			uint8_t play_called = *(const uint8_t *)((const char *)player + 0xea);
+			uint8_t gst_started = *(const uint8_t *)((const char *)player + 0x168);
+			size_t qlen         = *(const size_t *)((const char *)player + 0x80);
+			void *pipe          = *(void * const *)((const char *)player + 0xf0);
+			if (play_called != 0 && gst_started == 0 && qlen > 0 && pipe != NULL) {
+				(void)aaw_hook_gst_element_set_state(pipe, 4 /* GST_STATE_PLAYING */);
+				*(uint8_t *)((char *)player + 0x168) = 1;
+				*(uint8_t *)((char *)player + 0x174) = 1;
+			}
+		}
+	}
+	fn(mfi, session_id, ts);
+}
+
 typedef struct {
 	const char *name;
+	const char *def_dso;
+	const char *patch_dso;
 	void       *hook_fn;
 	void      **real_slot;
 } LhuGotHookSpec;
@@ -1606,6 +1870,7 @@ typedef struct {
 	LhuGotHookSpec *specs;
 	size_t          nspecs;
 	void           *self_base;
+	const char     *cur_dso_name;
 	int             pass;
 	int             patched;
 	int             modules_patched;
@@ -1632,6 +1897,9 @@ static void scan_rela_table(Elf64_Addr base, int resolve_only,
 			if (strcmp(sname, sp->name) != 0) continue;
 
 			if (resolve_only) {
+				if (sp->def_dso != NULL && strstr(ctx->cur_dso_name, sp->def_dso) == NULL) {
+					break;
+				}
 				if (!__atomic_load_n(sp->real_slot, __ATOMIC_ACQUIRE) &&
 				    sym->st_shndx != SHN_UNDEF && sym->st_value != 0) {
 					void *cand = (void *)(base + sym->st_value);
@@ -1640,6 +1908,9 @@ static void scan_rela_table(Elf64_Addr base, int resolve_only,
 					}
 				}
 			} else {
+				if (sp->patch_dso != NULL && strstr(ctx->cur_dso_name, sp->patch_dso) == NULL) {
+					break;
+				}
 				void *real_fn = __atomic_load_n(sp->real_slot, __ATOMIC_ACQUIRE);
 				if (real_fn && real_fn != sp->hook_fn) {
 					void **slot = (void **)(base + rela[i].r_offset);
@@ -1660,14 +1931,18 @@ static int lhu_phdr_cb(struct dl_phdr_info *info, size_t size, void *data)
 	if (!info || !info->dlpi_phdr) return 0;
 
 	const char *name = info->dlpi_name ? info->dlpi_name : "";
+	ctx->cur_dso_name = name;
 	if (strstr(name, "linux-vdso") != NULL) return 0;
 	if (ctx->self_base != NULL && (void *)info->dlpi_addr == ctx->self_base) return 0;
 	if (strstr(name, "libcpaac.so") != NULL || strstr(name, "libCarPlayAppFramework.so") != NULL) {
 		return 0;
 	}
 
-	int is_lhu = (name[0] != '\0' && strstr(name, "liblinux-head-unit.so") != NULL);
-	if (ctx->pass == 1 && !is_lhu) return 0;
+	int is_def_mod = (name[0] != '\0' &&
+			  (strstr(name, "liblinux-head-unit.so") != NULL ||
+			   strstr(name, "libAAPMediaFramework.so") != NULL ||
+			   strstr(name, "libgstreamer-1.0.so") != NULL));
+	if (ctx->pass == 1 && !is_def_mod) return 0;
 
 	const Elf64_Dyn *dyn = NULL;
 	for (Elf64_Half i = 0; i < info->dlpi_phnum; i++) {
@@ -1713,6 +1988,7 @@ static int lhu_phdr_cb(struct dl_phdr_info *info, size_t size, void *data)
 		if (lhu_dl) {
 			for (size_t k = 0; k < ctx->nspecs; k++) {
 				LhuGotHookSpec *sp = &ctx->specs[k];
+				if (sp->def_dso != NULL && strstr(name, sp->def_dso) == NULL) continue;
 				if (__atomic_load_n(sp->real_slot, __ATOMIC_ACQUIRE)) continue;
 				void *cand = dlsym(lhu_dl, sp->name);
 				if (cand && !aaw_is_self_addr(cand)) {
@@ -1737,6 +2013,71 @@ static int lhu_phdr_cb(struct dl_phdr_info *info, size_t size, void *data)
 	return 0;
 }
 
+/* Self-verified in-memory threshold tuning for libAAPMediaFramework.so (#61):
+ *   1. AudioPlayer::queueMediaFrame (+0x145): widen startup pre-buffer from > 3 (4 frames = ~42-80 ms,
+ *      starves on normal 100-200 ms 5 GHz Wi-Fi scans) -> > 9 (10 frames = ~110-210 ms cushion).
+ *   2. AudioPlayer::dequeueAudioFrame (+0xdd): widen `_M_clear()` queue-wipe threshold from > 40
+ *      (0x28 = ~0.42-0.85 s, causing 0.5-1.0 s Spotify/Google Maps cutouts on Wi-Fi bursts) -> > 127
+ *      (0x7f = ~1.35-2.70 s).
+ * Fails closed without touching memory if surrounding instruction bytes differ on any unit. */
+static int patch_verified_text_u8(uint8_t *site, size_t len, const uint8_t *expect,
+				  size_t imm_off, uint8_t new_imm)
+{
+	if (!site || !expect || imm_off >= len) return 0;
+	for (size_t i = 0; i < len; i++) {
+		if (i == imm_off) {
+			if (site[i] != expect[i] && site[i] != new_imm) return 0;
+		} else if (site[i] != expect[i]) {
+			return 0;
+		}
+	}
+	if (site[imm_off] == new_imm) return 1;
+
+	long psize = sysconf(_SC_PAGESIZE);
+	if (psize <= 0) psize = 4096;
+	uintptr_t page = (uintptr_t)(site + imm_off) & ~(uintptr_t)(psize - 1);
+	int orig_prot = get_vma_prot((uintptr_t)(site + imm_off));
+	if (orig_prot < 0) orig_prot = PROT_READ | PROT_EXEC;
+	if (mprotect((void *)page, (size_t)psize, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+		if (mprotect((void *)page, (size_t)psize, PROT_READ | PROT_WRITE) != 0) {
+			return 0;
+		}
+	}
+	__atomic_store_n(site + imm_off, new_imm, __ATOMIC_RELEASE);
+	(void)mprotect((void *)page, (size_t)psize, orig_prot);
+	return 1;
+}
+
+static void install_aap_audio_patches(void)
+{
+	if (!aaw_gst_fix_enabled()) return;
+
+	static const uint8_t qmf_sig[27] = {
+		0x80, 0xbb, 0xea, 0x00, 0x00, 0x00, 0x00,
+		0x0f, 0x84, 0x9f, 0x02, 0x00, 0x00,
+		0x48, 0x83, 0xbb, 0x80, 0x00, 0x00, 0x00, 0x03,
+		0x0f, 0x86, 0x91, 0x02, 0x00, 0x00
+	};
+	static const uint8_t daf_sig[17] = {
+		0x48, 0x8b, 0x83, 0x80, 0x00, 0x00, 0x00,
+		0x48, 0x89, 0x04, 0x24,
+		0x48, 0x83, 0xf8, 0x28,
+		0x76, 0x39
+	};
+
+	uint8_t *qmf = (uint8_t *)dlsym(RTLD_DEFAULT, "_ZN11AudioPlayer15queueMediaFrameEimPhml");
+	uint8_t *daf = (uint8_t *)dlsym(RTLD_DEFAULT, "_ZN11AudioPlayer17dequeueAudioFrameEP10AudioFrame");
+	int ok_prebuf = 0, ok_cap = 0;
+	if (qmf && !aaw_is_self_addr(qmf)) {
+		ok_prebuf = patch_verified_text_u8(qmf + 0x131, sizeof(qmf_sig), qmf_sig, 20, 0x09);
+	}
+	if (daf && !aaw_is_self_addr(daf)) {
+		ok_cap = patch_verified_text_u8(daf + 0xcf, sizeof(daf_sig), daf_sig, 14, 0x7f);
+	}
+	cpaac_log_ext("aaw-gst: AudioPlayer Wi-Fi buffer tuning prebuf_4_to_10=%d drop_cap_40_to_127=%d",
+		      ok_prebuf, ok_cap);
+}
+
 static void install_lhu_got_hooks(void)
 {
 	static int installed = 0;
@@ -1744,45 +2085,76 @@ static void install_lhu_got_hooks(void)
 
 	LhuGotHookSpec specs[] = {
 		{ "_ZN19PeriodicPingChecker12getTimestampEv",
+		  "liblinux-head-unit.so", NULL,
 		  (void *)aaw_hook_ppc_getTimestamp,
 		  (void **)&g_real_ppc_get_ts },
 		{ "_ZN5Timer9set_timerEPilPFviPvES1_",
+		  "liblinux-head-unit.so", NULL,
 		  (void *)aaw_hook_lhu_set_timer,
 		  (void **)&g_real_lhu_set_timer },
 		{ "_ZN19PeriodicPingChecker12checkTimeoutEll",
+		  "liblinux-head-unit.so", NULL,
 		  (void *)aaw_hook_ppc_checkTimeout,
 		  (void **)&g_real_ppc_check_timeout },
 		{ "_ZN18LinuxVideoSinkBase26addSupportedConfigurationsEiRKSt6vectorI10ScreenInfoSaIS1_EE",
+		  "liblinux-head-unit.so", NULL,
 		  (void *)aaw_hook_lvs_addSupportedConfigurations,
 		  (void **)&g_real_lvs_add_cfgs },
 		{ "_ZN13DeviceManager15setByeByeReasonE12ByeByeReason",
+		  "liblinux-head-unit.so", NULL,
 		  (void *)aaw_hook_dm_setByeByeReason,
 		  (void **)&g_real_dm_set_byebye },
 		{ "_ZN13TransportBase16setIOErrorStatusEb",
+		  "liblinux-head-unit.so", NULL,
 		  (void *)aaw_hook_tb_setIOErrorStatus,
 		  (void **)&g_real_tb_set_io_err },
 		{ "_ZN16CAndroidAutoMain6deinitEv",
+		  "liblinux-head-unit.so", NULL,
 		  (void *)aaw_hook_aam_deinit,
 		  (void **)&g_real_aam_deinit },
+		{ "_ZN11AudioPlayer13startPipelineEv",
+		  "libAAPMediaFramework.so", NULL,
+		  (void *)aaw_hook_ap_startPipeline,
+		  (void **)&g_real_ap_start_pipe },
+		{ "_ZN11VideoPlayer13startPipelineEv",
+		  "libAAPMediaFramework.so", NULL,
+		  (void *)aaw_hook_vp_startPipeline,
+		  (void **)&g_real_vp_start_pipe },
+		{ "gst_element_set_state",
+		  "libgstreamer-1.0.so", "libAAPMediaFramework.so",
+		  (void *)aaw_hook_gst_element_set_state,
+		  (void **)&g_real_gst_set_state },
+		{ "_ZN23MediaFrameworkInterface13queueEOSFrameEil",
+		  "libAAPMediaFramework.so", NULL,
+		  (void *)aaw_hook_mfi_queueEOSFrame,
+		  (void **)&g_real_mfi_queue_eos },
 	};
 
 	LhuGotWalkCtx ctx;
 	ctx.specs           = specs;
 	ctx.nspecs          = sizeof(specs) / sizeof(specs[0]);
 	ctx.self_base       = aaw_self_dso_base();
+	ctx.cur_dso_name    = "";
 	ctx.pass            = 1;
 	ctx.patched         = 0;
 	ctx.modules_patched = 0;
 
-	/* Pass 1: resolve real definitions inside liblinux-head-unit.so */
+	/* Pass 1: resolve real definitions inside target DSOs */
 	dl_iterate_phdr(lhu_phdr_cb, &ctx);
+	if (!__atomic_load_n(&g_real_gst_set_state, __ATOMIC_ACQUIRE)) {
+		void * gs = dlsym(RTLD_DEFAULT, "gst_element_set_state");
+		if (gs && !aaw_is_self_addr(gs)) {
+			__atomic_store_n(&g_real_gst_set_state, (GstSetStateFn)gs, __ATOMIC_RELEASE);
+		}
+	}
 
-	/* Pass 2: rebind GOT/PLT slots across AppProjection, liblinux-head-unit.so, libreceiver-lib.so, etc. */
+	/* Pass 2: rebind GOT/PLT slots across AppProjection, liblinux-head-unit.so, libAAPMediaFramework.so, etc. */
 	ctx.pass = 2;
 	dl_iterate_phdr(lhu_phdr_cb, &ctx);
 
-	cpaac_log_ext("aaw: bound %d GOT slot(s) across %d module(s) for liblinux-head-unit.so (CLOCK_MONOTONIC + 15s Wi-Fi ping + VideoSink)",
+	cpaac_log_ext("aaw: bound %d GOT slot(s) across %d module(s) for LHU + AAPMediaFramework (CLOCK_MONOTONIC + 15s Wi-Fi ping + VideoSink + GStreamer buffers)",
 		      ctx.patched, ctx.modules_patched);
+	install_aap_audio_patches();
 }
 
 /* ---- AudioSink::addSupportedConfiguration PLT interposer ----
@@ -2915,6 +3287,9 @@ static void *aaw_thread(void *arg)
 
 	int rfcomm_fd = -1;
 	int pty_m = -1;
+	int rx_seq_fd = -1;
+	uint64_t rx_seq = 0;
+	double last_rx_seq_ms = 0.0;
 	char pty_path[128] = "";
 	int was_established = 0;
 	int fg_retry_done = 0;
@@ -3184,6 +3559,9 @@ static void *aaw_thread(void *arg)
 
 		/* 5. Periodic session state check */
 		aaw_np_poll_refresh(aaw_mono_ms());
+		if (pty_m < 0 && rx_seq_fd >= 0) {
+			close_aa_rx_seq(&rx_seq_fd);
+		}
 		if (pty_m >= 0) {
 			int est = syms.is_aap_est ? (syms.is_aap_est(aa_main) != 0) : 0;
 			double now_ms = aaw_mono_ms();
@@ -3197,24 +3575,35 @@ static void *aaw_thread(void *arg)
 				handover_deadline_ms = 0.0;
 				unlink(AAW_HANDOVER_FILE);
 				write_status_file(AAW_ACTIVE_FILE, "1\n");
+				write_aa_rx_seq(&rx_seq_fd, &rx_seq);
+				last_rx_seq_ms = now_ms;
 				cpaac_log_ext("aaw: wireless Android Auto session ESTABLISHED (:5288)");
 				request_aa_foreground_if_ready(&syms, "established");
-			} else if (est && was_established && !fg_retry_done &&
-				   established_at_ms > 0.0 && (now_ms - established_at_ms) >= 1800.0) {
-				fg_retry_done = 1;
-				request_aa_foreground_if_ready(&syms, "video-settle");
+			} else if (est && was_established) {
+				if ((now_ms - last_rx_seq_ms) >= 1000.0) {
+					last_rx_seq_ms = now_ms;
+					poll_aa_rx_heartbeat(&rx_seq_fd, &rx_seq);
+				}
+				if (!fg_retry_done && established_at_ms > 0.0 &&
+				    (now_ms - established_at_ms) >= 1800.0) {
+					fg_retry_done = 1;
+					request_aa_foreground_if_ready(&syms, "video-settle");
+				}
 			} else if (!est && was_established) {
 				cpaac_log_ext("aaw: wireless Android Auto session ENDED - resetting PTY");
+				close_aa_rx_seq(&rx_seq_fd);
 				teardown_pty(&syms, aa_main, &rfcomm_fd, &pty_m, pty_path, sizeof(pty_path),
 					     &was_established, &handover_deadline_ms, &pty_to_bt, &bt_to_pty);
 			} else if (!est && !was_established && cur_accept_gen != session_accept_gen &&
 				   cur_accept_ms > 0 && (now_ms - (double)cur_accept_ms) > 8000.0) {
 				cpaac_log_ext("aaw: :5288 client accepted but AAP not established after 8 s - resetting wedged DeviceManager state");
+				close_aa_rx_seq(&rx_seq_fd);
 				teardown_pty(&syms, aa_main, &rfcomm_fd, &pty_m, pty_path, sizeof(pty_path),
 					     &was_established, &handover_deadline_ms, &pty_to_bt, &bt_to_pty);
 			} else if (!est && rfcomm_fd < 0 && handover_deadline_ms > 0.0 &&
 				   now_ms > handover_deadline_ms) {
 				cpaac_log_ext("aaw: TCP :5288 handover timed out (45 s) - resetting PTY");
+				close_aa_rx_seq(&rx_seq_fd);
 				teardown_pty(&syms, aa_main, &rfcomm_fd, &pty_m, pty_path, sizeof(pty_path),
 					     &was_established, &handover_deadline_ms, &pty_to_bt, &bt_to_pty);
 			}

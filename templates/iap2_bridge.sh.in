@@ -727,14 +727,37 @@ chan_mon(){
   [ ! -d "$USB_WIFI" ] || return 0
   : > "$CHANMON"
   while :; do
-    a=$(wl_ chanspec); c=$(wl_ chanim_mode)
-    dump=$(iw dev wlan0 station dump 2>/dev/null)
-    s=$(printf '%s\n' "$dump" | sed -n 's/^[[:space:]]*signal:[[:space:]]*\(.*\)/\1/p' | head -1)
-    r=$(printf '%s\n' "$dump" | sed -n 's/^[[:space:]]*tx bitrate:[[:space:]]*\(.*\)/\1/p' | head -1)
-    echo "up $(cut -d' ' -f1 /proc/uptime) $(date '+%H:%M:%S' 2>/dev/null) chanspec=$a chanim_mode=$c apch=$(ap_chan) signal=${s:-?} rate=${r:-?}" >> "$CHANMON" 2>/dev/null
-    [ "$(wc -c < "$CHANMON" 2>/dev/null || echo 0)" -gt 262144 ] && sed -i '1,1000d' "$CHANMON" 2>/dev/null
+    if ! proj_streaming; then
+      a=$(wl_ chanspec); c=$(wl_ chanim_mode)
+      echo "up $(cut -d' ' -f1 /proc/uptime) $(date '+%H:%M:%S' 2>/dev/null) chanspec=$a chanim_mode=$c apch=$(ap_chan)" >> "$CHANMON" 2>/dev/null
+      [ "$(wc -c < "$CHANMON" 2>/dev/null || echo 0)" -gt 262144 ] && sed -i '1,1000d' "$CHANMON" 2>/dev/null
+    fi
     sleep 5
   done
+}
+
+# Zero-ioctl, zero-fork check: true when Wireless Android Auto (:5288 / aa.active) or Wireless
+# CarPlay (:7000) is actively streaming so ap_keeper avoids periodic wpa_cli / bcmdhd ioctls (#61).
+proj_streaming(){
+  [ -f "$R/aa.active" ] && return 0
+  for _tf in /proc/net/tcp /proc/net/tcp6; do
+    [ -r "$_tf" ] || continue
+    while read -r _sl _loc _rem _st _rest; do
+      [ "$_st" = "01" ] || continue
+      case "$_loc" in
+        *:1B58|*:1b58|*:14A8|*:14a8) ;;
+        *) continue ;;
+      esac
+      case "$_rem" in
+        0100007F:*|0100007f:*|00000000000000000000000001000000:*) continue ;;
+      esac
+      return 0
+    done < "$_tf"
+  done
+  return 1
+}
+ap_link_fast_ok(){
+  [ "$(cat /sys/class/net/wlan0/operstate 2>/dev/null)" = "up" ] && [ -n "$(ap_pids)" ]
 }
 
 # Background keeper (its own mode): every 5 s, if wlan0 is not an AP on air, evict + restart.
@@ -749,18 +772,29 @@ ap_keeper(){
       return 1
     fi
     [ -d "$USB_WIFI" ] || { [ -n "$(sta_pids)" ] && { L "station wpa_supplicant back (pids $(sta_pids | tr '\n' ' ')) - evicting"; evict_oem_wifi; }; }
-    # Devices associated with the AP, logged when the count changes: shows whether a phone ever joined.
-    st_now=$(iw dev wlan0 station dump 2>/dev/null | grep -c '^Station')
-    [ "${st_now:-0}" -gt 0 ] 2>/dev/null && st_ever=1
-    [ "$st_now" = "$st_seen" ] || { L "stations on the AP: $st_now"; st_seen=$st_now; }
-    if [ -d "$USB_WIFI" ] && [ "$st_ever" = 0 ] && [ ! -e "$R/usb-failed-popup" ] && grep -q 'aa_wifi_join_failed' "$R/state" 2>/dev/null; then
-      L "USB Wi-Fi: phone reported Wi-Fi join failed with 0 stations ever seen on wlan0 (silent RF)"
-      usb_wifi_failed
+    # Note: Broadcom bcmdhd SoftAP does not support nl80211 station dump (returns -23 BCME_UNSUPPORTED
+    # over PCIe, #61); only query `iw station dump` on external cfg80211 USB Wi-Fi adapters when idle.
+    if [ -d "$USB_WIFI" ] && ! proj_streaming; then
+      st_now=$(iw dev wlan0 station dump 2>/dev/null | grep -c '^Station')
+      [ "${st_now:-0}" -gt 0 ] 2>/dev/null && st_ever=1
+      [ "$st_now" = "$st_seen" ] || { L "stations on the AP: $st_now"; st_seen=$st_now; }
+      if [ "$st_ever" = 0 ] && [ ! -e "$R/usb-failed-popup" ] && grep -q 'aa_wifi_join_failed' "$R/state" 2>/dev/null; then
+        L "USB Wi-Fi: phone reported Wi-Fi join failed with 0 stations ever seen on wlan0 (silent RF)"
+        usb_wifi_failed
+      fi
+    elif proj_streaming; then
+      st_ever=1
     fi
-    if ! ap_on_air; then
+    _on_air=0
+    if proj_streaming && ap_link_fast_ok; then
+      _on_air=1
+    elif ap_on_air; then
+      _on_air=1
+    fi
+    if [ "$_on_air" -eq 0 ]; then
       n=$((n+1)); L "AP not on air ($(ap_brief)) - restart #$n"
       evict_oem_wifi; ap_start >> "$LOG" 2>&1
-      if wait_ap 10; then L "AP back: $(ap_brief)"; chanim_apply; ap_creds; write_aa_env; fails=0
+      if wait_ap 10; then L "AP back: $(ap_brief)"; chanim_apply; ap_creds; write_aa_env; fails=0; _on_air=1
       else
         fails=$((fails+1)); L "AP still down: $(ap_brief)"
         case "$(cat "$R/ap_conf" 2>/dev/null)" in *5g-*)
@@ -768,7 +802,7 @@ ap_keeper(){
         esac
       fi
     fi
-    if [ ! -f "$R/bootrun.pid" ] && [ -s "$CONF" ] && ap_on_air && ! dhcp_listening; then
+    if [ ! -f "$R/bootrun.pid" ] && [ -s "$CONF" ] && [ "$_on_air" -eq 1 ] && ! dhcp_listening; then
       if [ "$dhcp_restarts" -lt 10 ]; then
         dhcp_restarts=$((dhcp_restarts+1))
         L "dhcpd not listening on UDP 67 - watchdog start #$dhcp_restarts"
