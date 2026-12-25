@@ -4,6 +4,26 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.45 — 2026-12-26 — Keep CarPlay Ultra Connected When Leaving the CarPlay Screen (`#2`, PR `#70`) & CI Test Isolation
+
+- **Fixes CarPlay Ultra disconnecting ~30 seconds after switching back to the car's native Home / menus (`#2`, PR `#70`)** *(root-caused and contributed by `@Adrixop95`, verified against `libAirPlay.so` disassembly)*:
+  - **Why CarPlay Ultra dropped 30.7 seconds after pressing `"Car home screen"`:** Because `libcpaac.so` handles CarPlay Ultra's virtual `Cluster_Display` stream (`type 111`) directly outside stock `libAirPlay.so` (`320.17.6`), `libAirPlay.so` considers the session completely idle whenever the main CarPlay screen stream pauses (`tearDownStreams`) and starts its 30-second UDP `keepAlivePort` timer (`[AirPlay] Keep alive thread timeout`) — while the iPhone does not send idle UDP keepalives because its `Cluster_Display` video stream is still active.
+  - **How it is fixed:** While the iPhone's `Cluster_Display` (`type 111`) TCP stream is connected, `libcpaac.so` sends a 5-second local UDP heartbeat (`8` zero bytes, verified safe against `libAirPlay.so` `_IdleStateKeepAliveReceiveBeacon` `0x13c85..0x13cca`) to `keepAlivePort` across both IPv6 (`::1`, `/proc/net/udp6`) and IPv4 (`127.0.0.1`, `/proc/net/udp`), with TCP keepalive (`5 s + 3×5 s`) on `type 111` so genuine phone disconnects still time out normally (opt-out: `/run/iap2bt/cpaac.noaltka`; diagnostic log: `cpaac-ultra.log`).
+- **Pre-`startSession` teardown safety & `iap2vs` parallel CI test isolation (`#2`, PR `#71`):**
+  - Guards `Up::SetupFailed` (`tun_send(4)`) on `g_session == NULL` under `g_sess_mu` so a late `Finalize` from an earlier failed setup never disturbs an already-started session, and isolates `SEATS` and `IS_RHD` into thread-local storage under `#[cfg(test)]` in `climate_can.rs` so parallel `cargo test` runs are 100% deterministic.
+
+<details>
+<summary>Technical details</summary>
+
+- **CarPlay Ultra idle keepalive (`vendor/cpaac.c`, `tests/ultra-keepalive.sh`, `scripts/collect_logs.sh`, `scripts/flight_collect.sh`, `usb-control/payload.sh`, PR `#70` by `@Adrixop95`):**
+  - Disassembly of `libAirPlay.so` confirms `_IdleStateKeepAliveInitialize` (`0x19b92..0x19bd2`) opens an unconnected `SOCK_DGRAM` socket (`[session+0x1950]`) in `inSession->peerAddr.sa_family` (`AF_INET6` or `AF_INET`), and `_IdleStateKeepAliveThread` (`0x13a50..0x13cca`) resets its `30.0 s` `select()` timeout on any datagram where `!((buf[0] >> 6) == 0 && (buf[0] & 0x20) != 0)`.
+  - `alt_ka_socket()` detects whether `keepAlivePort` is bound in `/proc/net/udp6` (`AF_INET6` -> `::1`) or `/proc/net/udp` (`AF_INET` -> `127.0.0.1`), `alt_tcp_keepalive()` enables `SO_KEEPALIVE` (`idle=5, intvl=5, cnt=3`) on `type 111`, and `tests/ultra-keepalive.sh` verifies both IPv6 and IPv4 listeners in CI.
+- **Test & session teardown hardening (`vendor/cpaac.c`, `build/iap2-bridge/climate_can.rs`):**
+  - Incorporates PR `#71`'s `never_started = had_setup && !ended && g_session == NULL` check under `g_sess_mu`, and adds `SEATS_TLS` + `IS_RHD_TLS` under `#[cfg(test)]`.
+</details>
+
+---
+
 ## v1.2.44 — 2026-12-26 — Navigation Prompt Stereo Audio Fix (`#2`, `#69`), Smooth 60-Second Wi-Fi 6E/7 Scan Streaming in Wireless AA (`#61`), CarPlay Split-Screen Dock & Square Corners Fix (`#68`), Fast Ultra Fallback (`#2`), Custom Bluetooth Vehicle Name (`ioniqApp#25`) & Bundled `IONIQ Tools v2.8.17`
 
 - **Fixes high-pitched / silent navigation voice prompts & alert chimes introduced in `v1.2.43` (`#2`, PR `#69`)** *(diagnosed and contributed by `@Adrixop95` on EU Hyundai Elantra `CN7_PE` `260820`)*:

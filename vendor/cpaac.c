@@ -1780,7 +1780,7 @@ static int teardown_has_streams(const void *request)
 
 static void end_tracked_session(void *session, const char *why)
 {
-	int ended = 0, had_setup = 0, rel_pairing = 0;
+	int ended = 0, had_setup = 0, rel_pairing = 0, never_started = 0;
 	int is_finalize = (why && strcmp(why, "Finalize") == 0);
 	double sstart = 0.0;
 	int was_ultra = 0, was_corners = 0, was_vs_dock = 0;
@@ -1806,6 +1806,7 @@ static void end_tracked_session(void *session, const char *why)
 	if ((ended || had_setup || is_finalize) && g_session == NULL) {
 		rel_pairing = 1;
 	}
+	never_started = had_setup && !ended && g_session == NULL;
 	pthread_mutex_unlock(&g_sess_mu);
 	if (ended || is_finalize) {
 		__atomic_store_n(&g_playout_reset, 1, __ATOMIC_RELEASE);
@@ -1853,7 +1854,7 @@ static void end_tracked_session(void *session, const char *why)
 		cpaac_reset_screen_take_state();
 		tun_send(3, NULL, 0);
 		L("tunnel: session ended via %s (%lu in, %lu out, %lu failed)", why, g_tun_in, g_tun_out, g_tun_fail);
-	} else if (had_setup) {
+	} else if (never_started) {
 		tun_send(4, NULL, 0);
 		L("tunnel: session torn down during SETUP before startSession via %s", why);
 	}
@@ -2830,9 +2831,10 @@ static void alt_log(const char *f, ...)
 	close(fd);
 }
 
-/* What the kernel says about the UDP socket on port: bytes nobody has read yet and drops. Unread bytes that
- * grow with every keepalive mean the SDK is not reading them. */
-static void alt_ka_socket(int port, char *out, size_t cap)
+/* What the kernel says about the UDP socket on port: bytes nobody has read yet, drops, and whether
+ * libAirPlay's _IdleStateKeepAliveInitialize (0x19b92..0x19bd2) opened keepAliveSock in AF_INET6 (udp6,
+ * when the iPhone connected over IPv6 fe80::) or AF_INET (udp, when the iPhone connected over IPv4 10.42.0.x). */
+static void alt_ka_socket(int port, char *out, size_t cap, int *family_out)
 {
 	static const char *const tab[2] = {"/proc/net/udp6", "/proc/net/udp"};
 	snprintf(out, cap, "no UDP socket on port %d", port);
@@ -2844,6 +2846,7 @@ static void alt_ka_socket(int port, char *out, size_t cap)
 			unsigned long drops;
 			if (sscanf(line, " %*d: %*[0-9A-Fa-f]:%x %*[0-9A-Fa-f]:%*x %*x %*x:%x %*x:%*x %*x %*u %*u %*u %*d %*s %lu",
 				   &lport, &unread, &drops) != 3 || (int)lport != port) continue;
+			if (family_out) *family_out = (t == 0) ? AF_INET6 : AF_INET;
 			snprintf(out, cap, "SDK socket (%s): %u bytes unread, %lu drops", tab[t] + 10, unread, drops);
 			fclose(f);
 			return;
@@ -2852,9 +2855,11 @@ static void alt_ka_socket(int port, char *out, size_t cap)
 	}
 }
 
-struct alt_ka { int ufd; double next, since, last_data; unsigned long sent, failed; unsigned long long bytes; };
+struct alt_ka { int ufd, fam, port; double next, since, last_data; unsigned long sent, failed; unsigned long long bytes; };
 
-/* one datagram to the SDK's keepalive socket; a closed port shows as ECONNREFUSED on the next one */
+/* one datagram to the SDK's keepalive socket; verified in libAirPlay _IdleStateKeepAliveThread (0x13a50..0x13cca):
+ * keepAliveSock ([session+0x1950]) is unconnected and resets select()'s 30 s timer on any datagram whose first byte
+ * does not carry bit 0x20 (low-power sleep beacon). */
 static void alt_keepalive(struct alt_ka *k)
 {
 	static const unsigned char beat[8];
@@ -2868,17 +2873,33 @@ static void alt_keepalive(struct alt_ka *k)
 	}
 	if (disabled() || access(NOALTKA_FLAG, F_OK) == 0) return;
 	char sock[96];
-	alt_ka_socket(port, sock, sizeof sock);	/* before sending: what is left of the previous ones */
+	int fam = k->fam ? k->fam : AF_INET6;
+	alt_ka_socket(port, sock, sizeof sock, &fam);	/* before sending: family + what is left of previous ones */
+	if (k->ufd >= 0 && (k->fam != fam || k->port != port)) {
+		close(k->ufd);
+		k->ufd = -1;
+	}
 	if (k->ufd < 0) {
-		struct sockaddr_in6 to = {.sin6_family = AF_INET6, .sin6_port = htons((uint16_t)port), .sin6_addr = IN6ADDR_LOOPBACK_INIT};
-		k->ufd = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-		if (k->ufd >= 0 && connect(k->ufd, (struct sockaddr *)&to, sizeof to) != 0) close(k->ufd), k->ufd = -1;
+		k->ufd = socket(fam, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+		if (k->ufd >= 0) {
+			int rc;
+			if (fam == AF_INET) {
+				struct sockaddr_in to4 = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
+				to4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+				rc = connect(k->ufd, (struct sockaddr *)&to4, sizeof to4);
+			} else {
+				struct sockaddr_in6 to6 = {.sin6_family = AF_INET6, .sin6_port = htons((uint16_t)port), .sin6_addr = IN6ADDR_LOOPBACK_INIT};
+				rc = connect(k->ufd, (struct sockaddr *)&to6, sizeof to6);
+			}
+			if (rc != 0) close(k->ufd), k->ufd = -1;
+			else k->fam = fam, k->port = port;
+		}
 	}
 	int ok = k->ufd >= 0 && write(k->ufd, beat, sizeof beat) == (ssize_t)sizeof beat, err = ok ? 0 : errno;
 	if (ok) k->sent++;
 	else k->failed++;
-	alt_log("keepalive %lu to port %d: %s (errno %d) | %s | phone's cluster stream: %llu bytes, last %.1f s ago",
-		k->sent + k->failed, port, ok ? "sent" : "FAILED", err, sock, k->bytes, (now - k->last_data) / 1e3);
+	alt_log("keepalive %lu to port %d (%s): %s (errno %d) | %s | phone's cluster stream: %llu bytes, last %.1f s ago",
+		k->sent + k->failed, port, fam == AF_INET ? "v4" : "v6", ok ? "sent" : "FAILED", err, sock, k->bytes, (now - k->last_data) / 1e3);
 }
 
 static void *alt_screen_thread(void *arg)

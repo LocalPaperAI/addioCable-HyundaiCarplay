@@ -36,14 +36,18 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 /// What each front seat has (driver, passenger): the car's SeatOptSta, numbered as the stock climate screen's
 /// E_REAT_SEAT_OPTION. Not heard yet: heating only, so that no car is offered a ventilation it does not have.
 const UNKNOWN: u8 = 7;
+#[cfg(not(test))]
 static SEATS: [AtomicU8; 2] = [AtomicU8::new(UNKNOWN), AtomicU8::new(UNKNOWN)];
 #[cfg(not(test))]
 static IS_2D: AtomicBool = AtomicBool::new(false);
+#[cfg(not(test))]
+static IS_RHD: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 thread_local! {
+    static SEATS_TLS: std::cell::Cell<[u8; 2]> = const { std::cell::Cell::new([UNKNOWN, UNKNOWN]) };
     static IS_2D_TLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static IS_RHD_TLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
-static IS_RHD: AtomicBool = AtomicBool::new(false);
 
 pub fn set_is_2d(on: bool) {
     #[cfg(not(test))]
@@ -73,11 +77,21 @@ pub fn with_2d_for_test<R>(on: bool, f: impl FnOnce() -> R) -> R {
 }
 
 pub fn set_rhd(on: bool) {
+    #[cfg(not(test))]
     IS_RHD.store(on, Ordering::Relaxed);
+    #[cfg(test)]
+    IS_RHD_TLS.with(|c| c.set(on));
 }
 
 pub fn is_rhd() -> bool {
-    IS_RHD.load(Ordering::Relaxed)
+    #[cfg(not(test))]
+    {
+        IS_RHD.load(Ordering::Relaxed)
+    }
+    #[cfg(test)]
+    {
+        IS_RHD_TLS.with(|c| c.get())
+    }
 }
 
 /// On right-hand-drive vehicles (`AppProjection` sets `/info["rightHandDrive"] = true`),
@@ -114,13 +128,27 @@ pub fn seat_steps(option: u8) -> (i64, i64) {
     }
 }
 pub fn seats() -> [u8; 2] {
-    [SEATS[0].load(Ordering::Relaxed), SEATS[1].load(Ordering::Relaxed)]
+    #[cfg(not(test))]
+    {
+        [SEATS[0].load(Ordering::Relaxed), SEATS[1].load(Ordering::Relaxed)]
+    }
+    #[cfg(test)]
+    {
+        SEATS_TLS.with(|c| c.get())
+    }
 }
 /// true when this is news
 pub fn set_seats(options: [u8; 2]) -> bool {
     let news = seats() != options;
-    SEATS[0].store(options[0], Ordering::Relaxed);
-    SEATS[1].store(options[1], Ordering::Relaxed);
+    #[cfg(not(test))]
+    {
+        SEATS[0].store(options[0], Ordering::Relaxed);
+        SEATS[1].store(options[1], Ordering::Relaxed);
+    }
+    #[cfg(test)]
+    {
+        SEATS_TLS.with(|c| c.set(options));
+    }
     news
 }
 /// for LIVI's seat services (gen_vspi.sh): 1025 driver, 1029 passenger

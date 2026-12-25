@@ -56,6 +56,16 @@ static int udp_bind(int *port)
 	*port = ntohs(a.sin6_port);
 	return fd;
 }
+static int udp4_bind(int *port)
+{
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	struct sockaddr_in a = {.sin_family = AF_INET};
+	a.sin_addr.s_addr = htonl(INADDR_ANY);
+	socklen_t n = sizeof a;
+	if (bind(fd, (struct sockaddr *)&a, n) || getsockname(fd, (struct sockaddr *)&a, &n)) exit(1);
+	*port = ntohs(a.sin_port);
+	return fd;
+}
 static int phone(int port)
 {
 	int fd = socket(AF_INET6, SOCK_STREAM, 0);
@@ -125,6 +135,17 @@ int main(void)
 	ph = phone(port);
 	check(beats(sdk, 2500) == 0, "none if the SDK gave no keepAlivePort");
 	close(ph);
+	close(sdk);
+	if (access("/proc/net/udp", R_OK) == 0) {
+		int kport4 = 0;
+		int sdk4 = udp4_bind(&kport4);
+		g_keepalive_port = kport4;
+		if (alt_screen_listen(&session, &port)) return 1;
+		ph = phone(port);
+		check(beats(sdk4, 2500) >= 2, "IPv4 keepAlivePort (/proc/net/udp) receives 127.0.0.1 keepalives too");
+		close(ph);
+		close(sdk4);
+	}
 	return failed;
 }
 EOF2
