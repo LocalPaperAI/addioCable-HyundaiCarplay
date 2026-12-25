@@ -856,6 +856,11 @@ async fn set_vbtd_aa_projection_state(
 
 const BT_AUTOPAUSE_MARKER: &str = "/run/iap2bt/bt_autoconnect_paused";
 
+fn redial_disabled() -> bool {
+    std::path::Path::new("/run/iap2bt/no_redial").exists()
+        || std::path::Path::new("/rw_data/om/iap2/no_redial").exists()
+}
+
 fn bt_autopause_disabled() -> bool {
     std::path::Path::new("/run/iap2bt/no_bt_autopause").exists()
         || std::path::Path::new("/rw_data/om/iap2/no_bt_autopause").exists()
@@ -2597,6 +2602,9 @@ async fn run(mut c: conf::Conf) {
                             .await;
                         }
                         bt_watch.on_tunnel_end(Instant::now());
+                        if !redial_disabled() {
+                            bt_watch.arm_redial(active_bt_mac.clone());
+                        }
                     }
                 }
                 tunnel::Up::SetupFailed => {
@@ -3399,10 +3407,15 @@ async fn run(mut c: conf::Conf) {
                 }
                 let now = Instant::now();
                 if let Some((fire_at, d)) = bt_watch.observe(now, bt_idle, sid + aid, tun_n, &states) {
-                    let n = fire_at.saturating_duration_since(now).as_secs();
-                    log!("phone Bluetooth connected ({}) {:.1} s after ListenSPP - car-side ConnectSPP in {n} s unless it opens SPP first",
-                         d.path, listened.elapsed().as_secs_f32());
-                    state("phone_bt_connected");
+                    if bt_watch.redialing(&d.path) {
+                        log!("redial: {} is not back on Bluetooth after the CarPlay session - ConnectSPP now, once", d.path);
+                        state("redial");
+                    } else {
+                        let n = fire_at.saturating_duration_since(now).as_secs();
+                        log!("phone Bluetooth connected ({}) {:.1} s after ListenSPP - car-side ConnectSPP in {n} s unless it opens SPP first",
+                             d.path, listened.elapsed().as_secs_f32());
+                        state("phone_bt_connected");
+                    }
                 }
             }
             _ = tokio::time::sleep_until(bt_due.map(tokio::time::Instant::from_std).unwrap_or_else(tokio::time::Instant::now)), if bt_due.is_some() => {
@@ -3429,6 +3442,7 @@ async fn run(mut c: conf::Conf) {
                         )
                         .await;
                         match outcome {
+                            DialOutcome::NotReady if bt_watch.redialing(&d.path) => bt_watch.clear_redial(),
                             DialOutcome::NotReady => {
                                 bt_watch.defer(now, d);
                             }
@@ -3581,6 +3595,13 @@ struct BtReconnectWatch {
     attempts: HashMap<String, (u8, Instant)>,
     pending: Option<(Instant, vbtd::Obj)>,
     preferred_path: Option<(String, Instant)>,
+    /// MAC of the phone whose CarPlay session just ended: dial it once after the cooldown.
+    redial_mac: Option<String>,
+    /// The device being redialed, until it connects or a new session starts.
+    redial_path: Option<String>,
+    /// The only device last seen connected over Bluetooth. The bridge's session MAC can be an
+    /// earlier phone's, so a redial needs both to agree.
+    last_seen: Option<String>,
 }
 
 impl BtReconnectWatch {
@@ -3591,6 +3612,9 @@ impl BtReconnectWatch {
             attempts: HashMap::new(),
             pending: None,
             preferred_path: None,
+            redial_mac: None,
+            redial_path: None,
+            last_seen: None,
         }
     }
 
@@ -3610,7 +3634,25 @@ impl BtReconnectWatch {
         self.pending = None;
     }
 
+    /// After a CarPlay session vbtd waits 5 s before it reconnects the phone's Bluetooth, and the
+    /// bridge dials only after that. Dial the same phone ourselves, once per session end: if it is
+    /// gone, vbtd's own reconnect goes on as before. Opt-out: no_redial. Call after on_tunnel_end.
+    fn arm_redial(&mut self, mac: Option<String>) {
+        self.redial_mac = mac;
+        self.redial_path = None;
+    }
+
+    fn redialing(&self, path: &str) -> bool {
+        self.redial_path.as_deref() == Some(path)
+    }
+
+    fn clear_redial(&mut self) {
+        self.redial_mac = None;
+        self.redial_path = None;
+    }
+
     fn set_preferred(&mut self, path: String, now: Instant) {
+        self.clear_redial();
         self.pending = None;
         self.cooldown_until = None;
         self.attempts.clear();
@@ -3618,6 +3660,7 @@ impl BtReconnectWatch {
     }
 
     fn on_tunnel_start(&mut self) {
+        self.clear_redial();
         self.pending = None;
         self.cooldown_until = None;
         self.attempts.clear();
@@ -3661,6 +3704,10 @@ impl BtReconnectWatch {
             self.pending = None;
             return None;
         }
+        let mut connected = states.iter().filter(|(_, c)| *c == Some(true));
+        if let Some((dev, _)) = connected.next() {
+            self.last_seen = connected.next().is_none().then(|| dev.path.clone());
+        }
         if self.pending.is_some() {
             return None;
         }
@@ -3673,6 +3720,22 @@ impl BtReconnectWatch {
             return None;
         }
         self.cooldown_until = None;
+
+        if states.iter().any(|(_, connected)| *connected == Some(true)) {
+            // A phone is back by itself or answered the redial: the normal path takes over.
+            self.clear_redial();
+        } else if let Some(mac) = self.redial_mac.take() {
+            let target = states.iter().find(|(d, connected)| {
+                *connected == Some(false)
+                    && self.last_seen.as_deref() == Some(d.path.as_str())
+                    && aa::extract_mac(&d.path).is_some_and(|m| mac_eq(&m, &mac))
+            });
+            if let Some((dev, _)) = target {
+                self.redial_path = Some(dev.path.clone());
+                self.pending = Some((now, (*dev).clone()));
+                return self.pending.clone();
+            }
+        }
 
         if self.preferred_path.as_ref().is_some_and(|(_, until)| now >= *until) {
             self.preferred_path = None;
@@ -3705,7 +3768,12 @@ impl BtReconnectWatch {
                     }
                 }
                 Some(false) | None => {
-                    self.attempts.remove(&dev.path);
+                    // Keep the redial's attempt: its retry interval stops a second dial while the
+                    // phone is still opening the channel.
+                    let waiting = self.attempts.get(&dev.path).is_some_and(|(_, next_at)| now < *next_at);
+                    if !(waiting && self.redialing(&dev.path)) {
+                        self.attempts.remove(&dev.path);
+                    }
                 }
             }
         }
@@ -3970,6 +4038,57 @@ mod tests {
             assert!(watch.observe(t0 + Duration::from_secs(dt), true, 0, 0, &[(&phone, Some(true))]).is_none());
             assert!(watch.pending_at().is_none());
         }
+    }
+
+    #[test]
+    fn redial_dials_the_session_phone_once_after_the_cooldown() {
+        let phone = dev("/dev_02_00_00_00_00_0A");
+        let other = dev("/dev_02_00_00_00_00_0B");
+        let s = Duration::from_secs;
+        let t0 = Instant::now();
+        let ended = |mac: Option<&str>| {
+            let mut w = BtReconnectWatch::new(Some(1));
+            w.observe(t0 - s(60), true, 0, 0, &[(&other, Some(false)), (&phone, Some(true))]);
+            w.on_tunnel_start();
+            w.on_tunnel_end(t0);
+            w.arm_redial(mac.map(str::to_string));
+            w
+        };
+        let gone = [(&other, Some(false)), (&phone, Some(false))];
+        let back = [(&other, Some(false)), (&phone, Some(true))];
+
+        let mut w = ended(Some("02:00:00:00:00:0A"));
+        assert!(w.observe(t0 + s(2), true, 1, 1, &gone).is_none(), "not during the cooldown");
+        let (at, d) = w.observe(t0 + s(3), true, 1, 1, &gone).expect("redial after the cooldown");
+        assert_eq!((at, d.path.as_str()), (t0 + s(3), phone.path.as_str()));
+        assert!(w.redialing(&phone.path));
+        assert!(w.take_due(t0 + s(3), true).is_some());
+        for n in 4..60 {
+            assert!(w.observe(t0 + s(n), true, 1, 1, &gone).is_none(), "only once per session end");
+        }
+        // Back much later: the usual delay and all retries.
+        assert_eq!(w.observe(t0 + s(300), true, 1, 1, &back).unwrap().0, t0 + s(301));
+
+        // It answers: no second dial while the channel opens, then the usual retries.
+        let mut w = ended(Some("02:00:00:00:00:0A"));
+        w.observe(t0 + s(3), true, 1, 1, &gone).unwrap();
+        w.take_due(t0 + s(3), true).unwrap();
+        assert!(w.observe(t0 + s(4), true, 1, 1, &gone).is_none());
+        assert!(w.observe(t0 + s(5), true, 1, 1, &back).is_none());
+        assert!(!w.redialing(&phone.path));
+        assert!(w.observe(t0 + s(8), true, 1, 1, &back).is_some());
+
+        // Already back, unknown phone, not readable (or not paired any more), new session: no redial.
+        let mut w = ended(Some("02:00:00:00:00:0A"));
+        assert_eq!(w.observe(t0 + s(3), true, 1, 1, &back).unwrap().0, t0 + s(4), "the normal 1 s delay");
+        assert!(!w.redialing(&phone.path));
+        assert!(ended(None).observe(t0 + s(3), true, 1, 1, &gone).is_none());
+        assert!(ended(Some("02:00:00:00:00:0B")).observe(t0 + s(3), true, 1, 1, &gone).is_none(), "an earlier phone's MAC");
+        assert!(ended(Some("02:00:00:00:00:0C")).observe(t0 + s(3), true, 1, 1, &gone).is_none());
+        assert!(ended(Some("02:00:00:00:00:0A")).observe(t0 + s(3), true, 1, 1, &[(&phone, None)]).is_none());
+        let mut w = ended(Some("02:00:00:00:00:0A"));
+        w.on_tunnel_start();
+        assert!(w.observe(t0 + s(3), true, 2, 2, &gone).is_none());
     }
 
     #[test]
