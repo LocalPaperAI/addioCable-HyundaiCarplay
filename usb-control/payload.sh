@@ -850,28 +850,32 @@ if ( has_marker deploy || has_marker deploy-all ) && [ -d "$usb_root/iap2" ]; th
 		log "deploy: REFUSED - missing sha256sum on unit (fail-closed)"
 		exit 1
 	fi
-	if [ -f "$usb_root/iap2/SHA256SUMS" ]; then
-		if ! ( cd "$usb_root/iap2" && sha256sum -c SHA256SUMS >> "$usb_root/INSTALL.log" 2>&1 ); then
+	_iap2_bom=$(printf '\357\273\277')
+	if [ -s "$usb_root/iap2/SHA256SUMS" ]; then
+		tr -d '\r' < "$usb_root/iap2/SHA256SUMS" 2>/dev/null | sed "1s/^$_iap2_bom//" > /tmp/iap2.sums.$$ 2>/dev/null || true
+		if ! ( cd "$usb_root/iap2" && sha256sum -c /tmp/iap2.sums.$$ >> "$usb_root/INSTALL.log" 2>&1 ); then
+			rm -f /tmp/iap2.sums.$$
 			log "deploy: iap2/SHA256SUMS verification FAILED - unit untouched (see INSTALL.log)"
 			exit 1
 		fi
+		rm -f /tmp/iap2.sums.$$
 		log "deploy: iap2/SHA256SUMS verified"
-	elif [ -f "$usb_root/SHA256SUMS" ]; then
-		grep ' iap2/' "$usb_root/SHA256SUMS" > /tmp/iap2.sums 2>/dev/null || true
-		if [ ! -s /tmp/iap2.sums ]; then
-			rm -f /tmp/iap2.sums
+	elif [ -s "$usb_root/SHA256SUMS" ]; then
+		tr -d '\r' < "$usb_root/SHA256SUMS" 2>/dev/null | sed "1s/^$_iap2_bom//" | grep ' iap2/' > /tmp/iap2.sums.$$ 2>/dev/null || true
+		if [ ! -s /tmp/iap2.sums.$$ ]; then
+			rm -f /tmp/iap2.sums.$$
 			log "deploy: REFUSED - no iap2/ entries in SHA256SUMS (fail-closed)"
 			exit 1
 		fi
-		if ! ( cd "$usb_root" && sha256sum -c /tmp/iap2.sums >> "$usb_root/INSTALL.log" 2>&1 ); then
-			rm -f /tmp/iap2.sums
+		if ! ( cd "$usb_root" && sha256sum -c /tmp/iap2.sums.$$ >> "$usb_root/INSTALL.log" 2>&1 ); then
+			rm -f /tmp/iap2.sums.$$
 			log "deploy: SHA256SUMS verification FAILED - unit untouched (see INSTALL.log)"
 			exit 1
 		fi
-		rm -f /tmp/iap2.sums
-		log "deploy: SHA256SUMS verified"
+		rm -f /tmp/iap2.sums.$$
+		log "deploy: SHA256SUMS verified (root fallback)"
 	else
-		log "deploy: REFUSED - missing iap2/SHA256SUMS and SHA256SUMS on the stick (fail-closed)"
+		log "deploy: REFUSED - missing or empty iap2/SHA256SUMS and SHA256SUMS on the stick (fail-closed)"
 		exit 1
 	fi
 

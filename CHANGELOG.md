@@ -4,6 +4,27 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.61 — 2026-12-26 — Hotfix: Restore Wi-Fi Hotspot Startup (`wpa_supplicant 2.5`) & Bundle `IONIQ Tools v2.8.32` (`#94`, `ioniqApp#24`, `ioniqApp#40`)
+
+- **Urgent Wi-Fi hotspot startup fix (`#94`, found on Elantra CN7 `260820` & fixed by `@Adrixop95`):**
+  - **What happened:** `v1.2.60` placed `ap_max_inactivity=86400` at the top of the generated `wpa_supplicant` AP configuration files. In `wpa_supplicant 2.5` (the version shipped on Gen5W_L head units), `ap_max_inactivity` is only valid *inside* the `network={ ... }` block, causing `wpa_supplicant` to reject the configuration file and preventing the Wi-Fi hotspot from starting. (`v1.2.60` was immediately demoted to `Pre-release` so users downloading `Latest` stayed on `v1.2.59`.)
+  - **How it is fixed:** Moves `ap_max_inactivity=86400` inside `network={ ... }` across the 5 GHz, 2.4 GHz fallback, and saved fast-boot AP configurations (and automatically migrates any `boot-ap.conf` written by `v1.2.60`), widens `wpa_supplicant` startup failure log capture so configuration errors are visible in `iap2-bridge-boot.log`, and adds automated CI tests validating all 16 hotspot configuration permutations against `wpa_supplicant 2.5`.
+- **Resilient USB checksum fallback on FAT32/exFAT sticks (`ioniqApp#40`):**
+  - Both `addioCable` and `IONIQ Tools` USB installers now strip Windows `CRLF` / UTF-8 BOM line endings and automatically fall back to the root `SHA256SUMS` manifest if `iap2/SHA256SUMS` or `ioniqapp/SHA256SUMS` was left `0`-byte by an un-ejected USB copy (while remaining 100% fail-closed).
+- **Bundles [`IONIQ Tools v2.8.32`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.32)** in all `IONIQ-AIO-USB-*.zip` All-in-One packages:
+  - Continuous 30-second live CAN `0x382` **`AUTO OFF` / `A/C OFF` / `HEAT OFF`** watchdog throughout active **Summer Vent-Only Mode (`BETA`)** sessions (`ioniqApp#24`) and on-screen `"USB Copy Incomplete"` notifications + `IONIQAPP-INSTALL-FAILED.txt` diagnostics when a USB stick has missing or corrupted files (`ioniqApp#40`).
+
+<details>
+<summary>Technical details</summary>
+
+- `templates/iap2_bridge.sh.in`, `tests/ap-conf.sh`, `tests/carplay-ie.sh`, `.github/workflows/{ci,release}.yml` (`#94`):
+  - Adds `ap_idle_opt()` returning `ap_max_inactivity=86400` inside `network={}` for `conf_24()`, `conf_5()`, and `ap_up_saved()`, strips any legacy top-level `ap_max_inactivity=` line from `/rw_data/om/iap2/boot-ap.conf` while ensuring `ap_max_inactivity=86400` is present inside its `network={}` block, widens `ap_start()` failure output from `tail -2` to `tail -8`, and verifies all 16 `{5 GHz, 2.4 GHz, saved, owner} × {CarPlay/Both, AA} × {IEs on, no_cpie}` permutations in `tests/ap-conf.sh`.
+- `usb-control/payload.sh`, `IONIQAPP_REF` (`6f8347d916a0750000753b8d5d245fcbcf3fbfd4` = `v2.8.32`):
+  - Checks `[ -s "$usb_root/iap2/SHA256SUMS" ]` (instead of `-f`) before falling back to `[ -s "$usb_root/SHA256SUMS" ]` and strips `\r` + UTF-8 BOM into `/tmp/iap2.sums.$$`.
+</details>
+
+---
+
 ## v1.2.60 — 2026-12-26 — Fix CarPlay `Apps` Mode Black Screen with Square Corners, Self-Healing Wireless Android Auto Audio Cushion, Bridge & Climate Hardening, and `IONIQ Tools v2.8.31` (`#90`, `#61`, `#86`, `#87`, `#88`, `#89`, `ioniqApp#37`, `ioniqApp#36`, `ioniqApp#24`)
 
 - **Fixes CarPlay screen staying black when CarPlay Style is set to `Apps` ("Ultra Light") while Square Corners is enabled (`#90`, reported with diagnostic logs by `@MMMZZZZ`):**
