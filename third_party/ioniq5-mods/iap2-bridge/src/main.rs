@@ -1284,7 +1284,8 @@ async fn dial_device_projection(
     chan_tx: &watch::Sender<Option<u16>>,
     known_ports: &mut Vec<String>,
 ) -> DialOutcome {
-    let ap_up = ap_on_air().is_some() && ap_ready_marker_ok(c);
+    // the marker first: until it exists there is no need to run wpa_cli/iw on a unit busy booting
+    let ap_up = ap_ready_marker_ok(c) && ap_on_air().is_some();
     let cp_ready = c.mode.has_carplay()
         && ap_up
         && iface_has_ll6(&c.wifi_iface)
@@ -3119,7 +3120,7 @@ async fn run(mut c: conf::Conf) {
                         }
                     }
                 }
-                if bt_guard_ticks % 25 == 0 && (tun.is_some() || aa_was_active) {
+                if bt_guard_ticks % BT_PAUSE_GUARD_TICKS == 0 && (tun.is_some() || aa_was_active) {
                     ensure_vbtd_autoconnect_paused(
                         &conn,
                         &adapters,
@@ -3491,7 +3492,7 @@ async fn run(mut c: conf::Conf) {
                 // only while the phone has opened nothing at all: no session, no channel
                 if sid == 0 && aid == 0 && chan_rx.borrow().is_none() {
                     if adapter_is_discoverable(&conn, &adapters).await {
-                        early[0] = tokio::time::Instant::now() + Duration::from_secs(BT_DEFER_SECS);
+                        early[0] = tokio::time::Instant::now() + Duration::from_millis(BT_DEFER_MS);
                         continue;
                     }
                     let mut dialed_ok = false;
@@ -3543,8 +3544,8 @@ async fn run(mut c: conf::Conf) {
                              listened.elapsed().as_secs());
                         state("connect_early");
                     } else if listened.elapsed() < Duration::from_secs(EARLY_MAX_WINDOW_SECS) {
-                        let retry_secs = if any_attempted { 3 } else { BT_DEFER_SECS };
-                        early[0] = tokio::time::Instant::now() + Duration::from_secs(retry_secs);
+                        let retry_ms = if any_attempted { 3000 } else { BT_DEFER_MS };
+                        early[0] = tokio::time::Instant::now() + Duration::from_millis(retry_ms);
                     } else {
                         early.remove(0);
                         log!("connect_early window ({EARLY_MAX_WINDOW_SECS} s) expired without active BT peer - handing off to bt_watch/connect_tick");
@@ -3610,7 +3611,11 @@ const BT_BRINGUP_TIMEOUT_SECS: u64 = 45;
 const BT_POST_START_TIMEOUT_SECS: u64 = 20;
 const BT_RETRY_MAX: u8 = 4;
 const BT_RETRY_INTERVAL_SECS: u64 = 5;
-const BT_DEFER_SECS: u64 = 1;
+const BT_DEFER_MS: u64 = 500;
+/// How often (in 200 ms ticks) an active session checks that `BluetoothHMI` has not switched vbtd's
+/// auto-connect back on. Until it is paused again vbtd may page absent phones, and each page takes
+/// the shared Wi-Fi/Bluetooth radio away from the audio (#34), so the gap is kept to about 1 s.
+const BT_PAUSE_GUARD_TICKS: u8 = 5;
 const BT_PREFERRED_SECS: u64 = 30;
 const PENDING_PROTO_WAIT_MS: u64 = 400;
 const EARLY_MAX_WINDOW_SECS: u64 = 45;
@@ -3857,7 +3862,7 @@ impl BtReconnectWatch {
                 entry.0 -= 1;
             }
         }
-        self.pending = Some((now + Duration::from_secs(BT_DEFER_SECS), dev));
+        self.pending = Some((now + Duration::from_millis(BT_DEFER_MS), dev));
     }
 }
 
@@ -4246,10 +4251,10 @@ mod tests {
         let (fire1, _) = watch.observe(t0, true, 0, 0, &[(&phone, Some(true))]).expect("attempt 1");
         let d1 = watch.take_due(fire1, true).expect("due 1");
 
-        // Wi-Fi AP not ready yet -> defer by 1 s without consuming attempt #1
+        // Wi-Fi AP not ready yet -> defer by BT_DEFER_MS without consuming attempt #1
         watch.defer(fire1, d1);
-        let fire1_deferred = fire1 + Duration::from_secs(BT_DEFER_SECS);
-        assert!(watch.take_due(fire1 + Duration::from_millis(500), true).is_none());
+        let fire1_deferred = fire1 + Duration::from_millis(BT_DEFER_MS);
+        assert!(watch.take_due(fire1 + Duration::from_millis(BT_DEFER_MS / 2), true).is_none());
         assert!(watch.take_due(fire1_deferred, true).is_some(), "attempt 1 fires after defer");
 
         // Before 5 s retry interval -> no spam

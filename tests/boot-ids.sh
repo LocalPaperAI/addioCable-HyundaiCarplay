@@ -1,0 +1,89 @@
+#!/bin/sh
+# tests/boot-ids.sh - the receiver files in /run/iap2bt that iap2bt, iap2vs and the shim read live
+# (cpaac.vspi, cpaac.ultra, cpaac.ids, ...) must never disappear while write_ids refreshes them, and
+# ap.ready must not wait for that refresh when the early boot part has staged the same IDs.
+# On 2026-12-26 an iAP2 session started inside the old gap: the phone was told there was no Ultra
+# theme (identification 477 bytes, not 492) and closed the session after 130 ms.
+# Runs the shipped functions from the template against a fake $R/$OM.
+set -eu
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+SRC=${1:-$ROOT/templates/iap2_bridge.sh.in}
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+fail() { echo "FAIL: $*"; exit 1; }
+
+OM=$TMP/om; R=$TMP/run; B=$TMP/b; USB_WIFI=$TMP/none; CHANMON=$TMP/chanmon; LOG=$TMP/log
+mkdir -p "$OM/iap2" "$R" "$B" "$TMP/net" "$TMP/nosys/net/ipv6/conf/wlan0" "$TMP/nosys/net/core"
+echo '{"Device Address": "AA:BB:CC:DD:EE:FE"}' > "$TMP/VBTConfig.json"
+echo "aa:bb:cc:dd:ee:ff" > "$TMP/net/address"
+echo "bplist00 description" > "$OM/iap2/vspi.bplist"
+: > "$OM/iap2/vs_listen"; : > "$OM/iap2/vs_ultra"
+
+for f in ids_commit ids_ready write_ids ap_finish; do
+	awk -v n="$f" 'index($0, n "(){") == 1 { on = 1 } on { print } on && /^}/ { exit }' "$SRC"
+done | sed "s|/sys/class/net/wlan0/|$TMP/net/|g; s|/app/data/vbt/|$TMP/|g; s|/proc/sys/|$TMP/nosys/|g" > "$TMP/fns.sh"
+grep -q '^write_ids' "$TMP/fns.sh" || fail "write_ids not found in $SRC"
+grep -q '^ap_finish' "$TMP/fns.sh" || fail "ap_finish not found in $SRC"
+
+STICK=""
+L() { echo "$*" >> "$LOG"; }
+R_() { :; }
+usb_mounts() { [ -z "$STICK" ] || echo "$STICK"; }
+chsmack() { :; }
+refresh_vbt_name() { _vbt_name=Elantra; _vbt_custom=""; }
+# `iap2vs describe` takes over a second on a booting unit: that is what made the gap wide
+vs_info() { sleep 1; cp "$OM/iap2/vspi.bplist" "$1"; }
+. "$TMP/fns.sh"
+
+# --- 1. first staging ---
+write_ids
+for f in cpaac.vspi cpaac.ultra cpaac.dock cpaac.ids; do [ -f "$R/$f" ] || fail "$f not staged"; done
+grep -qx 'enabledFeatures=iAPChannel,vehicleStateProtocol,altScreen,uiSync' "$R/cpaac.ids" || fail "enabledFeatures: $(cat "$R/cpaac.ids")"
+grep -qx 'deviceID=AA:BB:CC:DD:EE:FF' "$R/cpaac.ids" || fail "deviceID"
+grep -qx 'bluetoothID=AA:BB:CC:DD:EE:FE' "$R/cpaac.ids" || fail "bluetoothID"
+
+# --- 2. a refresh leaves no gap ---
+: > "$TMP/watching"
+( while [ -f "$TMP/watching" ]; do
+	for f in cpaac.vspi cpaac.ultra cpaac.dock cpaac.ids; do [ -s "$R/$f" ] || [ "$f" = cpaac.ultra ] && [ -f "$R/$f" ] || echo "$f" >> "$TMP/gaps"; done
+  done ) &
+w=$!
+write_ids
+rm -f "$TMP/watching"; wait "$w"
+[ ! -s "$TMP/gaps" ] || fail "missing during a refresh: $(sort "$TMP/gaps" | uniq -c | tr '\n' ' ')"
+[ -z "$(ls -d "$R"/ids.stage.* 2>/dev/null)" ] || fail "staging directory left behind"
+
+# --- 3. what is switched off goes away; the fallback flag is cleared as before ---
+: > "$R/cpaac.ultra.backoff"; : > "$OM/iap2/vs_apps"
+write_ids
+[ ! -e "$R/cpaac.ultra" ] && [ -f "$R/cpaac.apps" ] || fail "Ultra -> Apps switch"
+[ ! -e "$R/cpaac.ultra.backoff" ] || fail "cpaac.ultra.backoff kept"
+rm -f "$OM/iap2/vs_apps" "$OM/iap2/vs_listen"
+write_ids
+for f in cpaac.vspi cpaac.ultra cpaac.apps cpaac.dock; do [ ! -e "$R/$f" ] || fail "$f kept with vehicle state off"; done
+grep -qx 'enabledFeatures=iAPChannel' "$R/cpaac.ids" || fail "enabledFeatures with vehicle state off"
+
+# --- 4. stick marker iap2_noids: no IDs, the audio markers still apply ---
+STICK=$TMP/stick; mkdir -p "$STICK"; : > "$STICK/iap2_noids"; : > "$STICK/iap2_opus48"
+write_ids
+[ ! -e "$R/cpaac.ids" ] && [ -f "$R/cpaac.opus48" ] || fail "iap2_noids / iap2_opus48"
+STICK=""; : > "$OM/iap2/vs_listen"
+
+# --- 5. ap_finish: ready first when the IDs are already right, after write_ids otherwise ---
+for f in ap_fw_up ensure_ll6 dhcp_up ap_creds write_aa_env power_save_off chanim_apply kill_pidfile start_ap_keeper wpa_st iw ip; do eval "$f() { :; }"; done
+diag_wanted() { return 1; }
+ap_ready_set() { echo ready >> "$TMP/order"; }
+write_ids() { echo ids >> "$TMP/order"; }
+order() { : > "$TMP/order"; ap_finish; tr '\n' ' ' < "$TMP/order"; }
+ids() { printf 'deviceID=%s\nenabledFeatures=iAPChannel,vehicleStateProtocol\n' "$1" > "$R/cpaac.ids"; }
+rm -f "$R/cpaac.ids"
+[ "$(order)" = "ids ready " ] || fail "no IDs staged: ready before write_ids"
+ids AA:BB:CC:DD:EE:FF; echo x > "$R/cpaac.vspi"
+[ "$(order)" = "ready ids " ] || fail "same IDs staged: ap.ready still waits for write_ids"
+ids 11:22:33:44:55:66
+[ "$(order)" = "ids ready " ] || fail "another adapter's MAC staged: ready before write_ids"
+ids AA:BB:CC:DD:EE:FF; rm -f "$R/cpaac.vspi"
+[ "$(order)" = "ids ready " ] || fail "no vehicle description: ready before write_ids"
+
+echo "boot-ids: receiver files never missing, ap.ready order right"

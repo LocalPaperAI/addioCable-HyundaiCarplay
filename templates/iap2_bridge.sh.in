@@ -1134,8 +1134,10 @@ ap_finish(){
   dhcp_up
   ap_creds
   write_aa_env
-  write_ids
-  ap_ready_set
+  # iap2bt dials the phone once ap.ready exists. write_ids takes 4-5 s on a booting unit, so when the
+  # early boot part has already staged the same IDs, open the gate first and only refresh them after.
+  if ids_ready; then ap_ready_set; write_ids
+  else write_ids; ap_ready_set; fi
   power_save_off
   chanim_apply
   cp "$0" "$B/iap2_bridge.sh" 2>/dev/null   # the helpers below exec it: never a stale or absent copy
@@ -1474,35 +1476,55 @@ EOF
   mv -f "$R/aa.env.tmp" "$R/aa.env" 2>/dev/null
   L "AA env pre-staged: ssid='$_ps_ssid' bssid=$_ps_bssid freq=$_ps_freq ($R/aa.env)"
 }
+# ids_commit <name>...: put each file staged by write_ids into $R with a rename, so a reader sees the
+# old file or the new one and never a gap; a name that was not staged is no longer wanted and goes.
+ids_commit(){
+  for _ic in "$@"; do
+    if [ -e "$_ids/$_ic" ]; then mv -f "$_ids/$_ic" "$R/$_ic"
+    else rm -f "$R/$_ic"; fi
+  done
+}
+# The receiver files staged this boot ($R is tmpfs) already name this wlan0 (and describe the car, if
+# vehicle state is on): the early boot part stages them from the saved MAC, before wlan0 exists.
+ids_ready(){
+  _ir=$(tr a-f A-F < /sys/class/net/wlan0/address 2>/dev/null)
+  [ -n "$_ir" ] && grep -qx "deviceID=$_ir" "$R/cpaac.ids" 2>/dev/null || return 1
+  [ ! -f "$OM/iap2/vs_listen" ] || ! grep -q '^enabledFeatures=.*vehicleStateProtocol' "$R/cpaac.ids" || [ -s "$R/cpaac.vspi" ]
+}
 # Receiver identity the shim fills into /info, which AppProjection leaves as deviceID 00:00:00:00:00:00
 # with no bluetoothIDs: deviceID = the wlan0 MAC iap2bt's CarPlayStartSession names, bluetoothIDs =
 # the HU's own Bluetooth MAC (VBTConfig.json, as iap2bt reads it). Stick file iap2_noids skips it.
 write_ids(){
-  rm -f "$R/cpaac.opus48" "$R/cpaac.alertpcm" "$R/cpaac.altopus48" "$R/aa.no_ev" "$R"/cpaac-*.wav; rm -rf "$OM/audio"
+  # Everything is built in a staging directory and moved into place at the end (ids_commit). These
+  # files are read live by iap2bt, iap2vs and the shim: removing them first left ~2 s in which an
+  # iAP2 session starting at boot was identified without the Ultra theme, and the phone hung up.
+  _ids=$R/ids.stage.$$
+  rm -rf "$_ids"; mkdir -p "$_ids" || { L "receiver IDs for /info: cannot create $_ids - files left as they are"; return 1; }
+  rm -f "$R"/cpaac-*.wav; rm -rf "$OM/audio"
   if [ -f "$OM/iap2/no_aa_ev" ]; then
-    : > "$R/aa.no_ev"; chmod 644 "$R/aa.no_ev"; chsmack -a '*' "$R/aa.no_ev" 2>/dev/null
+    : > "$_ids/aa.no_ev"; chmod 644 "$_ids/aa.no_ev"; chsmack -a '*' "$_ids/aa.no_ev" 2>/dev/null
     L "Android Auto EV energy model: off ($OM/iap2/no_aa_ev)"
   else
-    for m in $(usb_mounts); do [ -f "$m/iap2_no_aa_ev" ] && { : > "$R/aa.no_ev"; chmod 644 "$R/aa.no_ev"; chsmack -a '*' "$R/aa.no_ev" 2>/dev/null; L "Android Auto EV energy model: off ($m/iap2_no_aa_ev)"; }; done
+    for m in $(usb_mounts); do [ -f "$m/iap2_no_aa_ev" ] && { : > "$_ids/aa.no_ev"; chmod 644 "$_ids/aa.no_ev"; chsmack -a '*' "$_ids/aa.no_ev" 2>/dev/null; L "Android Auto EV energy model: off ($m/iap2_no_aa_ev)"; }; done
   fi
   # Opus on the microphone entries at 16/24 kHz only: the car's echo canceller has no 48 kHz tuning
   # (run 32: 48 kHz call, ECNR off, the far end heard itself); stick iap2_opus48 offers 48 kHz too
-  for m in $(usb_mounts); do [ -f "$m/iap2_opus48" ] && { : > "$R/cpaac.opus48"; chmod 644 "$R/cpaac.opus48"; chsmack -a '*' "$R/cpaac.opus48" 2>/dev/null; L "Opus 48 kHz offered for calls/Siri ($m/iap2_opus48) - no echo cancelling"; }; done
+  for m in $(usb_mounts); do [ -f "$m/iap2_opus48" ] && { : > "$_ids/cpaac.opus48"; chmod 644 "$_ids/cpaac.opus48"; chsmack -a '*' "$_ids/cpaac.opus48" 2>/dev/null; L "Opus 48 kHz offered for calls/Siri ($m/iap2_opus48) - no echo cancelling"; }; done
   # Persistent or stick iap2_alertpcm: ringtone, alerts and AltAudio prompts (101/default) in 48 kHz stereo PCM instead of Opus
   if [ -f "$OM/iap2/alertpcm" ]; then
-    : > "$R/cpaac.alertpcm"; chmod 644 "$R/cpaac.alertpcm"; chsmack -a '*' "$R/cpaac.alertpcm" 2>/dev/null
+    : > "$_ids/cpaac.alertpcm"; chmod 644 "$_ids/cpaac.alertpcm"; chsmack -a '*' "$_ids/cpaac.alertpcm" 2>/dev/null
     L "ringtone/alerts/prompts offered as 48 kHz PCM only ($OM/iap2/alertpcm)"
   else
-    for m in $(usb_mounts); do [ -f "$m/iap2_alertpcm" ] && { : > "$R/cpaac.alertpcm"; chmod 644 "$R/cpaac.alertpcm"; chsmack -a '*' "$R/cpaac.alertpcm" 2>/dev/null; L "ringtone/alerts/prompts offered as PCM only ($m/iap2_alertpcm)"; }; done
+    for m in $(usb_mounts); do [ -f "$m/iap2_alertpcm" ] && { : > "$_ids/cpaac.alertpcm"; chmod 644 "$_ids/cpaac.alertpcm"; chsmack -a '*' "$_ids/cpaac.alertpcm" 2>/dev/null; L "ringtone/alerts/prompts offered as PCM only ($m/iap2_alertpcm)"; }; done
   fi
   # Persistent or stick iap2_altopus48: offer Opus 48 kHz only (no 16/24 kHz) alongside PCM on 100/alert & 101/default
   if [ -f "$OM/iap2/altopus48" ]; then
-    : > "$R/cpaac.altopus48"; chmod 644 "$R/cpaac.altopus48"; chsmack -a '*' "$R/cpaac.altopus48" 2>/dev/null
+    : > "$_ids/cpaac.altopus48"; chmod 644 "$_ids/cpaac.altopus48"; chsmack -a '*' "$_ids/cpaac.altopus48" 2>/dev/null
     L "ringtone/alerts/prompts offered with 48 kHz Opus only ($OM/iap2/altopus48)"
   else
-    for m in $(usb_mounts); do [ -f "$m/iap2_altopus48" ] && { : > "$R/cpaac.altopus48"; chmod 644 "$R/cpaac.altopus48"; chsmack -a '*' "$R/cpaac.altopus48" 2>/dev/null; L "ringtone/alerts/prompts offered with 48 kHz Opus only ($m/iap2_altopus48)"; }; done
+    for m in $(usb_mounts); do [ -f "$m/iap2_altopus48" ] && { : > "$_ids/cpaac.altopus48"; chmod 644 "$_ids/cpaac.altopus48"; chsmack -a '*' "$_ids/cpaac.altopus48" 2>/dev/null; L "ringtone/alerts/prompts offered with 48 kHz Opus only ($m/iap2_altopus48)"; }; done
   fi
-  for m in $(usb_mounts); do [ -f "$m/iap2_noids" ] && { rm -f "$R/cpaac.ids"; L "receiver IDs for /info: skipped ($m/iap2_noids)"; return 0; }; done
+  for m in $(usb_mounts); do [ -f "$m/iap2_noids" ] && { ids_commit cpaac.opus48 cpaac.alertpcm cpaac.altopus48 aa.no_ev; rm -rf "$_ids"; rm -f "$R/cpaac.ids"; L "receiver IDs for /info: skipped ($m/iap2_noids)"; return 0; }; done
   dev=$(tr a-f A-F < /sys/class/net/wlan0/address 2>/dev/null)
   if [ -n "$dev" ]; then
     if [ "$(cat "$OM/iap2/wlan0.mac" 2>/dev/null)" != "$dev" ]; then
@@ -1526,48 +1548,46 @@ write_ids(){
   # CarPlay dock edge (stick marker dock-bottom / dock-default), the shim's DOCK_CONF.
   # When vehicle state (vs_listen) is enabled without an explicit dock.conf override, default to
   # bottom dock (1) because iOS only displays dock climate controls when the dock sits at the bottom.
-  rm -f "$R/cpaac.dock"
   if [ -s "$OM/iap2/dock.conf" ]; then
     _dv=$(tr -d '\r\n ' < "$OM/iap2/dock.conf" 2>/dev/null)
     if [ "$_dv" != "stock" ]; then
-      cp "$OM/iap2/dock.conf" "$R/cpaac.dock" 2>/dev/null
-      chmod 644 "$R/cpaac.dock"; chsmack -a '*' "$R/cpaac.dock" 2>/dev/null
-      L "CarPlay dock edge: $(head -n 1 "$R/cpaac.dock") (0 auto, 1 bottom, 2 side)"
+      cp "$OM/iap2/dock.conf" "$_ids/cpaac.dock" 2>/dev/null
+      chmod 644 "$_ids/cpaac.dock"; chsmack -a '*' "$_ids/cpaac.dock" 2>/dev/null
+      L "CarPlay dock edge: $(head -n 1 "$_ids/cpaac.dock") (0 auto, 1 bottom, 2 side)"
     elif [ -f "$OM/iap2/vs_listen" ] && [ -n "$ENF" ]; then
-      echo 2 > "$R/cpaac.dock"
-      chmod 644 "$R/cpaac.dock"; chsmack -a '*' "$R/cpaac.dock" 2>/dev/null
+      echo 2 > "$_ids/cpaac.dock"
+      chmod 644 "$_ids/cpaac.dock"; chsmack -a '*' "$_ids/cpaac.dock" 2>/dev/null
       L "CarPlay dock edge: 2 (side, dock.conf=stock)"
     else
       L "CarPlay dock edge: stock (dock.conf=stock)"
     fi
   elif [ -f "$OM/iap2/vs_listen" ] && [ -n "$ENF" ]; then
-    echo 0 > "$R/cpaac.dock"
-    chmod 644 "$R/cpaac.dock"; chsmack -a '*' "$R/cpaac.dock" 2>/dev/null
+    echo 0 > "$_ids/cpaac.dock"
+    chmod 644 "$_ids/cpaac.dock"; chsmack -a '*' "$_ids/cpaac.dock" 2>/dev/null
     L "CarPlay dock edge: 0 (auto: bottom dock full-screen, side dock split-screen)"
   fi
   # Vehicle state (stick marker vs-on / vs-off): /info describes the car (LIVI's
   # vehicleStateProtocolInfo, vspi.bplist), the SETUP reply accepts vehicleStateProtocol and the shim
   # logs what the phone sends on its vehicle-state streams; iap2vs (start_vs) answers it with the
   # car's climate settings, heard on CAN. Nothing goes to the car.
-  rm -f "$R/cpaac.vspi" "$R/cpaac.ultra" "$R/cpaac.ultra.backoff" "$R/cpaac.ultra.split_force" "$R/cpaac.apps"
   if [ -f "$OM/iap2/vs_listen" ] && [ -n "$ENF" ]; then
     if [ -f "$OM/iap2/ultra_split_force" ]; then
-      : > "$R/cpaac.ultra.split_force"; chmod 644 "$R/cpaac.ultra.split_force" 2>/dev/null; chsmack -a '*' "$R/cpaac.ultra.split_force" 2>/dev/null
+      : > "$_ids/cpaac.ultra.split_force"; chmod 644 "$_ids/cpaac.ultra.split_force" 2>/dev/null; chsmack -a '*' "$_ids/cpaac.ultra.split_force" 2>/dev/null
     fi
     if [ -f "$OM/iap2/vs_ultra" ] && [ ! -f "$OM/iap2/vs_classic" ] && [ ! -f "$OM/iap2/vs_apps" ]; then
-      : > "$R/cpaac.ultra"; chmod 644 "$R/cpaac.ultra" 2>/dev/null; chsmack -a '*' "$R/cpaac.ultra" 2>/dev/null
+      : > "$_ids/cpaac.ultra"; chmod 644 "$_ids/cpaac.ultra" 2>/dev/null; chsmack -a '*' "$_ids/cpaac.ultra" 2>/dev/null
     elif [ -f "$OM/iap2/vs_apps" ] && [ ! -f "$OM/iap2/vs_classic" ]; then
-      : > "$R/cpaac.apps"; chmod 644 "$R/cpaac.apps" 2>/dev/null; chsmack -a '*' "$R/cpaac.apps" 2>/dev/null
+      : > "$_ids/cpaac.apps"; chmod 644 "$_ids/cpaac.apps" 2>/dev/null; chsmack -a '*' "$_ids/cpaac.apps" 2>/dev/null
     fi
-    if { [ -s "$OM/iap2/vspi.bplist" ] || [ -s "$(dirname "$0")/iap2vs" ] || [ -s "$OM/iap2/iap2vs" ]; } && vs_info "$R/cpaac.vspi.tmp"; then
-      chmod 644 "$R/cpaac.vspi.tmp" 2>/dev/null; chsmack -a '*' "$R/cpaac.vspi.tmp" 2>/dev/null
-      mv -f "$R/cpaac.vspi.tmp" "$R/cpaac.vspi"
+    if { [ -s "$OM/iap2/vspi.bplist" ] || [ -s "$(dirname "$0")/iap2vs" ] || [ -s "$OM/iap2/iap2vs" ]; } && vs_info "$_ids/cpaac.vspi.tmp"; then
+      chmod 644 "$_ids/cpaac.vspi.tmp" 2>/dev/null; chsmack -a '*' "$_ids/cpaac.vspi.tmp" 2>/dev/null
+      mv -f "$_ids/cpaac.vspi.tmp" "$_ids/cpaac.vspi"
       ENF="$ENF,vehicleStateProtocol"
-      [ -f "$R/cpaac.ultra" ] && ENF="$ENF,altScreen,uiSync"
-      _vstyle=$([ -f "$R/cpaac.ultra" ] && echo ultra || { [ -f "$R/cpaac.apps" ] && echo apps || echo classic; })
-      L "vehicle state: ON (style=$_vstyle, vspi.bplist $(wc -c < "$R/cpaac.vspi" 2>/dev/null) bytes)"
+      [ -f "$_ids/cpaac.ultra" ] && ENF="$ENF,altScreen,uiSync"
+      _vstyle=$([ -f "$_ids/cpaac.ultra" ] && echo ultra || { [ -f "$_ids/cpaac.apps" ] && echo apps || echo classic; })
+      L "vehicle state: ON (style=$_vstyle, vspi.bplist $(wc -c < "$_ids/cpaac.vspi" 2>/dev/null) bytes)"
     else
-      rm -f "$R/cpaac.ultra" "$R/cpaac.apps"
+      rm -f "$_ids/cpaac.ultra" "$_ids/cpaac.apps"
       L "vehicle state: vs_listen set but $OM/iap2/vspi.bplist missing - off"
     fi
   fi
@@ -1577,9 +1597,13 @@ write_ids(){
   {
     printf 'deviceID=%s\nbluetoothID=%s\nsourceVersion=%s\nenabledFeatures=%s\nextendedFeatures=%s\n' "$dev" "$bt" "$SRCV" "$ENF" "$EXF"
     [ -n "${_id_name:-}" ] && printf 'name=%s\n' "$_id_name"
-  } > "$R/cpaac.ids.tmp"
-  chmod 644 "$R/cpaac.ids.tmp" 2>/dev/null; chsmack -a '*' "$R/cpaac.ids.tmp" 2>/dev/null
-  mv -f "$R/cpaac.ids.tmp" "$R/cpaac.ids"
+  } > "$_ids/cpaac.ids.tmp"
+  chmod 644 "$_ids/cpaac.ids.tmp" 2>/dev/null; chsmack -a '*' "$_ids/cpaac.ids.tmp" 2>/dev/null
+  mv -f "$_ids/cpaac.ids.tmp" "$_ids/cpaac.ids"
+  # the vehicle description before the style flags that need it, the IDs (enabledFeatures) last
+  ids_commit cpaac.opus48 cpaac.alertpcm cpaac.altopus48 aa.no_ev cpaac.dock cpaac.vspi \
+    cpaac.ultra.split_force cpaac.ultra cpaac.apps cpaac.ids
+  rm -f "$R/cpaac.ultra.backoff"; rm -rf "$_ids"
   L "receiver IDs for /info: deviceID=${dev:-?} bluetoothID=${bt:-?} name='${_id_name:-stock}' sourceVersion=${SRCV:-stock} enabledFeatures=${ENF:-none} extendedFeatures=${EXF:-none}"
 }
 audio_down(){   # back to stock (only restarts AppProjection if the shim was bound)
@@ -2479,7 +2503,7 @@ connect_early=20"
   AP_SSID=""; AP_PSK=""
   if ap_up_saved; then ap_finish
   else L "full AP setup"; ap_up; fi
-  write_ids   # again, now that wlan0 (the deviceID) exists
+  ids_ready || write_ids   # ap_finish has done it, unless the AP setup gave up before that
   ensure_ll6
   CH=$(ap_chan); CH=${CH:-6}
   if [ -z "$BR" ]; then
