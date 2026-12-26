@@ -338,6 +338,10 @@ fn parse_oem_cmdline(
 ) {
     let Some(&prog) = args.first() else { return };
     if prog.ends_with("CANService") {
+        // our own helper runs under this name too ("CANService call-pair 120 ..."): the car's has numbers only
+        if !args.get(1).is_some_and(|a| a.trim().parse::<u32>().is_ok()) {
+            return;
+        }
         if let Some(gen_arg) = args.get(2)
             && let Ok(gen_id) = gen_arg.trim().parse::<u32>()
         {
@@ -1519,6 +1523,7 @@ fn run(
 
     let mut frames = climate_can::Frames::default();
     let mut last_can_rx: Option<Instant> = None;
+    let mut bus_was_quiet = false;
     let mut last_kept_written = String::new();
     let mut last_kept_at: Option<Instant> = None;
     if let Some(text) = kept_file.and_then(|k| std::fs::read_to_string(k).ok()) {
@@ -1655,6 +1660,10 @@ fn run(
                 Event::Stopped(e) => return Err(e),
                 Event::Car(id, data) => {
                     last_can_rx = Some(Instant::now());
+                    if std::mem::take(&mut bus_was_quiet) {
+                        // the state kept from before the silence may be old (the buttons work meanwhile)
+                        spawn_initial_can_query(sender_prog.clone(), "CAN is back after 2 min of silence");
+                    }
                     if frames.take(id, &data) {
                         if logged < 3000 {
                             logged += 1;
@@ -1692,6 +1701,7 @@ fn run(
                             && climate_can::set_seats(pair)
                         {
                             advertised_profile = Profile::detect(allow_path);
+                            climate_can::set_is_2d(advertised_profile.is_2d);
                             save_seats_and_info(info_path, saved_path, &advertised_profile);
                         }
                     }
@@ -2202,12 +2212,20 @@ fn run(
             next_housekeeping = now + Duration::from_secs(if session.is_none() { 1 } else { 2 });
             if last_can_rx.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(120)) {
                 last_can_rx = None;
+                bus_was_quiet = true;
                 let _ = frames.forget_live();
             }
             // Keep cpaac.vspi synced while no session is active if vs_cmd, cpaac.rhd, or scripts changed
             if session.is_none() {
                 let detected = Profile::detect(allow_path);
                 if detected != advertised_profile {
+                    // here too: the new session compares with this profile and finds nothing to change
+                    climate_can::set_is_2d(detected.is_2d);
+                    climate_can::set_rhd(detected.rhd);
+                    vs_log!(
+                        "[iap2vs] {} profile changed before the phone connected: {} (ev={}, 2d={}, rhd={})",
+                        uptime(), detected.vehicle_name, detected.is_ev, detected.is_2d, detected.rhd
+                    );
                     advertised_profile = detected;
                     if let Some((info_path, _)) = info {
                         let _ = write_info_plist(info_path, &advertised_profile);
@@ -2553,9 +2571,15 @@ fn main() {
                     std::process::exit(1);
                 }
                 std::thread::sleep(Duration::from_millis(delay_ms));
-                if let Err(e) = climate_cmd::bus::call(&release) {
-                    eprintln!("{e}");
-                    std::process::exit(1);
+                // a button must not stay pressed because one D-Bus call failed
+                let mut tries = 1;
+                while let Err(e) = climate_cmd::bus::call(&release) {
+                    eprintln!("release, try {tries}: {e}");
+                    if tries == 4 {
+                        std::process::exit(1);
+                    }
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(100));
                 }
             }
         }
@@ -2825,6 +2849,10 @@ mod tests {
         // With CANService 1 0 0 0 also running (gen_id = 0 => VH_SecondeLowCanParser)
         let elantra_cs = ["/navi/Bin/CANService", "1", "0", "0", "0"];
         assert_eq!(scan(&[&elantra_early, &elantra_cs]), (Some(true), Some(true)));
+        // our helper pressing a seat button at that moment runs as CANService too: "120" is not the generation
+        let ours = ["/tmp/CANService", "call-pair", "120", "003D08FFFFFFFFF8FFFFFF", "003D08FFFFFFFFFFFFFFFF"];
+        assert_eq!(scan(&[&elantra_early, &elantra_cs, &ours]), (Some(true), Some(true)));
+        assert_eq!(scan(&[&ours]), (None, None));
 
         // Kia EV6 260820 (-vv:29 -dt:4 -et:8 -pvv:0x1D, CANService 1 2 0 4): MUST NOT misdetect -pvv:0x1D as 2D!
         let ev6_mgr = [
