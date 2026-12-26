@@ -93,7 +93,10 @@ if [ "$SKIP_WIFI" = "0" ]; then
 		adapter=$(sh "$usb" status 2>/dev/null)
 		case "$adapter" in
 			none|"")
-				say "usb wifi: no supported adapter connected - wireless starts at boot once one is plugged in" ;;
+				say "usb wifi: no supported adapter connected - wireless starts at boot once one is plugged in"
+				say "ACTION NEEDED: this head unit has no Wi-Fi of its own. Wireless CarPlay / Android Auto"
+				say "  stays off until a supported 5 GHz USB Wi-Fi adapter (for example TP-Link Archer T3U) is"
+				say "  plugged into the car's USB port. Adapter list: docs/USB-WIFI.md in the project." ;;
 			multiple)
 				say "usb wifi: more than one supported adapter connected - wireless starts only with exactly one" ;;
 			unsupported-platform)
