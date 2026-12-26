@@ -1,0 +1,73 @@
+name: Update IONIQ Tools
+
+# Opens a pull request when ioniqApp has a newer release than the one in the All-in-One packages.
+# (Dependabot cannot do this: it does not know GitHub releases that are pinned in a file.)
+# Needs Settings > Actions > General > "Allow GitHub Actions to create and approve pull requests".
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bump-ioniqapp
+
+jobs:
+  bump:
+    if: github.repository == 'LocalPaperAI/addioCable-HyundaiCarplay'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SRC: LocalPaperAI/ioniqApp
+      BRANCH: deps/ioniqapp
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+
+      - name: Open or update the pull request
+        run: |
+          set -euo pipefail
+          . ./third_party/ioniqapp.env
+          # The latest release, not the latest tag: a tag whose build failed has no packages
+          tag=$(gh api "repos/$SRC/releases/latest" --jq .tag_name)
+          sha=$(gh api "repos/$SRC/commits/$tag" --jq .sha)
+          [[ $tag =~ ^v[0-9]+(\.[0-9]+)+$ && $sha =~ ^[0-9a-f]{40}$ ]] || { echo "::error::unexpected release '$tag' ($sha)"; exit 1; }
+          if [ "$sha" = "$IONIQAPP_REF" ]; then echo "$tag is already in use"; exit 0; fi
+          # Never back to an older version, e.g. when main was set to a newer commit by hand
+          status=$(gh api "repos/$SRC/compare/$IONIQAPP_REF...$sha" --jq .status)
+          if [ "$status" != ahead ]; then echo "::notice::$tag is not newer than $IONIQAPP_VERSION ($status)"; exit 0; fi
+
+          sed -i "s/^IONIQAPP_VERSION=.*/IONIQAPP_VERSION=$tag/; s/^IONIQAPP_REF=.*/IONIQAPP_REF=$sha/" third_party/ioniqapp.env
+          if git fetch -q origin "$BRANCH" 2>/dev/null && git diff --quiet FETCH_HEAD -- third_party/ioniqapp.env; then
+            echo "$BRANCH has $tag already"
+          else
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git checkout -q -B "$BRANCH"
+            git commit -qam "chore(deps): IONIQ Tools $tag"
+            git push -q --force origin "$BRANCH"
+            # A push by this token starts no workflow. This one runs all tests and builds all packages;
+            # it publishes only for a version tag.
+            gh workflow run release.yml --ref "$BRANCH"
+          fi
+
+          title="chore(deps): IONIQ Tools $tag"
+          body="Updates IONIQ Tools in the All-in-One packages from $IONIQAPP_VERSION to [$tag](https://github.com/$SRC/releases/tag/$tag) ([changes](https://github.com/$SRC/compare/$IONIQAPP_REF...$sha)).
+
+          Before merging, check that the [full package build of this branch](https://github.com/$GITHUB_REPOSITORY/actions/workflows/release.yml?query=branch%3Adeps%2Fioniqapp) is green. Its packages can be downloaded there to try them in the car. The changelog is not changed."
+          pr=$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[0].number // empty')
+          if [ -n "$pr" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/$pr" -f title="$title" -f body="$body" --jq .html_url
+          else
+            gh pr create --head "$BRANCH" --base main --title "$title" --body "$body"
+          fi

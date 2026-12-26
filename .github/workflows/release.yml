@@ -9,10 +9,6 @@ on:
 permissions:
   contents: read
 
-env:
-  # Pinned commit SHA for LocalPaperAI/ioniqApp (v2.8.32).
-  IONIQAPP_REF: '6f8347d916a0750000753b8d5d245fcbcf3fbfd4'
-
 jobs:
   build-usb-wifi-drivers:
     runs-on: ubuntu-24.04-arm
@@ -105,6 +101,7 @@ jobs:
           OUT=build/iap2-bridge/out/cpaac-sock ./scripts/build-socketonly-shim.sh
           PUBLIC_RELEASE=1 CPINC=build/iap2-bridge/out/cpaac-sock/cpaac.inc ./build/iap2-bridge/make_bundle.sh
           ./scripts/make-release.sh --zips-dir dist/zips
+          . ./third_party/ioniqapp.env
           git init /tmp/ioniqApp-src
           git -C /tmp/ioniqApp-src remote add origin https://github.com/LocalPaperAI/ioniqApp.git
           git -C /tmp/ioniqApp-src fetch --depth 1 origin "$IONIQAPP_REF"
