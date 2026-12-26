@@ -496,7 +496,7 @@ redact_file() {
 	echo "== Wireless Mode & Config =="
 	for cf in "$RW_OM/iap2/mode.conf" "$RUN_DIR/mode" "$RW_OM/iap2/extra.conf" "$RW_OM/iap2_extra.conf" \
 	          "$RW_OM/iap2/corners.conf" "$RUN_DIR/cpaac.corners" \
-	          "$RW_OM/iap2/dock.conf" "$RUN_DIR/cpaac.dock" "$RW_OM/iap2/rhd" "$RW_OM/iap2/vs_rhd" "$RUN_DIR/cpaac.rhd" "$RUN_DIR/cpaac.ids" \
+	          "$RW_OM/iap2/dock.conf" "$RUN_DIR/cpaac.dock" "$RW_OM/iap2/rhd" "$RW_OM/iap2/vs_rhd" "$RUN_DIR/cpaac.rhd" "$RW_OM/iap2/vs_split" "$RUN_DIR/cpaac.split" "$RUN_DIR/cpaac.ids" \
 	          "$RW_OM/iap2/vs_cmd" "$RW_OM/iap2/vs_seats" "$RW_OM/iap2/vs_kept" "$RUN_DIR/vs-cmd" "$RUN_DIR/vs-climate" \
 	          "$RW_OM/iap2/boot.trial" "$RW_OM/iap2/hudshim.trial" "$RW_OM/iap2/phones.cache"; do
 		if [ -f "$cf" ]; then

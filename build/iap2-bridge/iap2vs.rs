@@ -204,7 +204,55 @@ fn detect_rhd() -> bool {
     false
 }
 
-fn detect_ultra() -> bool {
+fn detect_split_screen() -> bool {
+    if Path::new("/run/iap2bt/cpaac.ultra.split_force").exists()
+        || Path::new("/rw_data/om/iap2/ultra_split_force").exists()
+    {
+        return false;
+    }
+    if let Ok(live) = std::fs::read_to_string("/run/iap2bt/cpaac.split")
+        && let Some(b) = parse_bool_flag(&live)
+    {
+        let cached = if b { "1\n" } else { "0\n" };
+        if Path::new("/rw_data/om/iap2").is_dir()
+            && std::fs::read_to_string("/rw_data/om/iap2/vs_split").ok().as_deref() != Some(cached)
+        {
+            let _ = replace("/rw_data/om/iap2/vs_split", cached.as_bytes());
+        }
+        return b;
+    }
+    if let Ok(saved) = std::fs::read_to_string("/rw_data/om/iap2/vs_split")
+        && let Some(b) = parse_bool_flag(&saved)
+    {
+        return b;
+    }
+    false
+}
+
+/// Resolve `(ultra, apps)` given the user's configured style and whether Hyundai Split-Screen
+/// (`widthPixels <= 1360`, e.g. `1280x720`) is active (#74):
+/// Apple's `44C9FA31EC` CarPlay Ultra theme hardcodes `Center_Display` as `[1920, 720]` with
+/// `hasDualStatusBar = true`, so when Split-Screen is open we automatically step `Ultra` down to
+/// single-display `Apps` mode (`(false, true)`) — keeping `Climate` & `Vehicle` apps + Car Page
+/// comfort controls while letting CarPlay adapt cleanly to `1280x720` with the Side dock and zero
+/// Bluetooth re-pairing.
+fn resolve_style_flags(vs_classic: bool, raw_ultra: bool, raw_apps: bool, split: bool) -> (bool, bool) {
+    if vs_classic {
+        (false, false)
+    } else if raw_ultra {
+        if split {
+            (false, true)
+        } else {
+            (true, false)
+        }
+    } else if raw_apps {
+        (false, true)
+    } else {
+        (false, false)
+    }
+}
+
+fn raw_ultra_configured() -> bool {
     if std::env::var("IAP2VS_ULTRA").ok().as_deref() == Some("1") {
         return true;
     }
@@ -218,7 +266,7 @@ fn detect_ultra() -> bool {
     Path::new("/rw_data/om/iap2/vs_ultra").exists()
 }
 
-fn detect_apps() -> bool {
+fn raw_apps_configured() -> bool {
     if Path::new("/rw_data/om/iap2/vs_classic").exists() {
         return false;
     }
@@ -226,6 +274,15 @@ fn detect_apps() -> bool {
         return Path::new("/run/iap2bt/cpaac.apps").exists();
     }
     Path::new("/rw_data/om/iap2/vs_apps").exists()
+}
+
+fn detect_ultra_and_apps() -> (bool, bool) {
+    resolve_style_flags(
+        Path::new("/rw_data/om/iap2/vs_classic").exists(),
+        raw_ultra_configured(),
+        raw_apps_configured(),
+        detect_split_screen(),
+    )
 }
 
 fn detect_vehicle_dark() -> Option<bool> {
@@ -512,13 +569,14 @@ impl Profile {
             None
         };
         let tools_script = find_existing(&["/rw_data/ioniqapp/bin/ioniq-starkey.sh"]);
+        let (ultra, apps) = detect_ultra_and_apps();
         Self {
             vehicle_name,
             is_ev,
             is_2d,
             rhd: detect_rhd(),
-            ultra: detect_ultra(),
-            apps: detect_apps(),
+            ultra,
+            apps,
             lang: detect_lang(),
             seats: climate_can::seats(),
             cmd_all: allowed.allows_all(),
@@ -1391,7 +1449,7 @@ fn run(
 
     let mut advertised_profile = Profile::detect(allow_path);
     climate_can::set_is_2d(advertised_profile.is_2d);
-    goals.set_ultra(advertised_profile.ultra);
+    goals.set_ultra(advertised_profile.ultra || advertised_profile.apps);
 
     let mut frames = climate_can::Frames::default();
     let mut last_can_rx: Option<Instant> = None;
@@ -1644,7 +1702,7 @@ fn run(
                             let _ = ui_sync.set_dark(dark);
                         }
                         goals.clear();
-                        goals.set_ultra(active_profile.ultra);
+                        goals.set_ultra(active_profile.ultra || active_profile.apps);
                         if !frames.has_live_climate_frames() {
                             spawn_initial_can_query(sender_prog.clone(), "new phone session without live climate frames");
                         }
@@ -2972,6 +3030,36 @@ mod tests {
             let wish = Map::from_iter([("on".to_string(), json!(false))]);
             goals.ask(Allowed::Nothing, &["on"], &wish, &f, now);
             assert!(goals.is_empty() && !goals.pending("on"));
+        });
+    }
+
+    #[test]
+    fn split_screen_steps_ultra_down_to_single_display_apps_without_cluster_references() {
+        assert_eq!(resolve_style_flags(false, true, false, false), (true, false));
+        assert_eq!(resolve_style_flags(false, true, false, true), (false, true));
+        assert_eq!(resolve_style_flags(false, false, true, true), (false, true));
+        assert_eq!(resolve_style_flags(false, false, false, true), (false, false));
+        assert_eq!(resolve_style_flags(true, true, false, true), (false, false));
+
+        climate_can::with_2d_for_test(false, || {
+            climate_can::set_seats([6, 6]);
+            let full_ultra = full_profile();
+            let (u_split, a_split) = resolve_style_flags(false, true, false, true);
+            let split_ultra = Profile {
+                ultra: u_split,
+                apps: a_split,
+                ..full_ultra.clone()
+            };
+            let full_desc = names(&full_ultra);
+            let split_desc = names(&split_ultra);
+            assert!(full_desc.contains("Cluster_Display"));
+            assert!(full_desc.contains("DBX"));
+            assert!(
+                !split_desc.contains("Cluster_Display") && !split_desc.contains("DBX"),
+                "Split-Screen step-down must strip Cluster_Display and DBX variant from vehicleStateProtocolInfo"
+            );
+            assert!(split_desc.contains("5Seater"));
+            assert_eq!(car_rows(&split_ultra).len(), car_rows(&full_ultra).len());
         });
     }
 }

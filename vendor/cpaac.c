@@ -501,6 +501,8 @@ static void *corners_view_areas(uint32_t w, uint32_t h)
 }
 
 static int ultra_effective(void);
+static uint32_t g_cp_cfg_width; /* CarPlayAppFrameworkConfig::inWidthPixels (1920 full-screen, 1280 split-screen) */
+static void sync_split_flag(uint32_t w);
 
 /* `displays` is the array AirPlayInfoArrayAddScreenDisplay has just appended a w x h entry to */
 static void corners_apply(const void *displays, uint32_t w, uint32_t h)
@@ -608,6 +610,10 @@ EXPORT int32_t AirPlayInfoArrayAddScreenDisplay(void **arr, const void *id, uint
 	}
 	L("screenDisplay: id='%s' flags=0x%x n1=%u n2=%u n3=%u n4=%u n5=%u n6=%u%s",
 	  s ? s : "?", a, b, c, d, e, f, g, ov ? " (cpaac.display)" : "");
+	if (!disabled() && d >= 320 && d <= 7680) {
+		__atomic_store_n(&g_cp_cfg_width, d, __ATOMIC_RELEASE);
+		sync_split_flag(d);
+	}
 	int32_t st = real(arr, id, a, b, c, d, e, f, g);
 	if (st == 0 && arr && *arr) corners_apply(*arr, d, e);
 	return st;
@@ -906,7 +912,9 @@ EXPORT int32_t TXTRecordSetValue(void *txt, const char *key, uint8_t len, const 
 #define VS_INFO CPAAC_RUNDIR "/cpaac.vspi"
 #define ULTRA_FLAG CPAAC_RUNDIR "/cpaac.ultra"
 #define ULTRA_BACKOFF_FLAG CPAAC_RUNDIR "/cpaac.ultra.backoff"
+#define ULTRA_SPLIT_FORCE_FLAG CPAAC_RUNDIR "/cpaac.ultra.split_force"
 #define RHD_FLAG CPAAC_RUNDIR "/cpaac.rhd"
+#define SPLIT_FLAG CPAAC_RUNDIR "/cpaac.split"
 #define VS_DUMP CPAAC_RUNDIR "/vs-%d.bin"
 #define VS_DUMP_MAX (1u << 20)
 #define VS_LOG_PKGS 80
@@ -956,9 +964,29 @@ static int ultra_on(void)
 	}
 	return 1;
 }
+static uint32_t effective_display_width(void)
+{
+	long v = 0;
+	if (!disabled() && conf_get(DISPLAY_CONF, "n3", &v) && v >= 320 && v <= 7680)
+		return (uint32_t)v;
+	return __atomic_load_n(&g_cp_cfg_width, __ATOMIC_ACQUIRE);
+}
+/* Apple's 44C9FA31EC CarPlay Ultra theme asset hardcodes Center_Display as size [1920, 720] with
+ * primaryContentArea [[0, 0], [1920, 720]] and hasDualStatusBar = true, so iOS does not adapt
+ * Center_Display chrome to Hyundai's 1280x720 Split-Screen viewport (#74). Whenever Split-Screen
+ * (w <= 1360) is active (unless cpaac.ultra.split_force is explicitly set), step down from
+ * dual-display Center_Display/uiSync Ultra chrome to single-display Apps mode (1280x720 + Side dock)
+ * while iap2bt keeps the 44C9FA31EC pairing active so Climate & Vehicle apps stay unlocked with zero
+ * Bluetooth re-pairing across Split-Screen toggles. */
+static int ultra_split_stepdown(void)
+{
+	uint32_t w = effective_display_width();
+	return w > 0 && w <= 1360 && access(ULTRA_SPLIT_FORCE_FLAG, F_OK) != 0;
+}
 static int ultra_effective(void)
 {
 	return ultra_on() &&
+	       !ultra_split_stepdown() &&
 	       !__atomic_load_n(&g_ultra_backoff, __ATOMIC_ACQUIRE) &&
 	       access(ULTRA_BACKOFF_FLAG, F_OK) != 0 &&
 	       __atomic_load_n(&g_phone_uisync, __ATOMIC_ACQUIRE) != 0;
@@ -1019,14 +1047,41 @@ static void sync_rhd_flag(int rhd)
 	}
 }
 
+/* Mirror AppProjection's Split-Screen display state (1 when widthPixels <= 1360, e.g. 1280x720;
+ * 0 when full-screen 1920x720) into /run/iap2bt/cpaac.split ("1\n" or "0\n") so iap2vs automatically
+ * steps Ultra down to single-display Climate/Vehicle Apps mode whenever Hyundai Split-Screen is open (#74). */
+static void sync_split_flag(uint32_t w)
+{
+	static int last = -1;
+	if (w < 320 || w > 7680) return;
+	int v = (w <= 1360) ? 1 : 0;
+	if (v == last && access(SPLIT_FLAG, R_OK) == 0) return;
+	int fd = open(SPLIT_FLAG ".tmp", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (fd >= 0) {
+		const char *s = v ? "1\n" : "0\n";
+		(void)!write(fd, s, 2);
+		(void)fchmod(fd, 0644);
+		(void)fsetxattr(fd, "security.SMACK64", "*", 1, 0);
+		close(fd);
+		if (rename(SPLIT_FLAG ".tmp", SPLIT_FLAG) == 0) {
+			if (v != last)
+				L("split: display width %u px (%s) -> %s", w, v ? "Split-Screen" : "Full-Screen", SPLIT_FLAG);
+			last = v;
+		}
+	}
+}
+
 /* /info gets VS_INFO's plist as vehicleStateProtocolInfo (left alone if the SDK ever has one).
- * When !ultra (Classic vehicleStateProtocol or automatic fallback for non-uiSync pairings), strip
- * "themeInfo" so /info never references Cluster_Display on a single-display session.
+ * When !ultra (Classic, Apps, Split-Screen Ultra step-down, or fallback for non-uiSync pairings),
+ * strip "themeInfo", Cluster_Display content/notification accessories (3072/3328), and DBX variant
+ * characteristics (771/772, resetting 770 interiorStyle to "5Seater") so /info never references
+ * Cluster_Display on a single-display session even before iap2vs refreshes cpaac.vspi (#74).
  * When rhd >= 0 (from /info["rightHandDrive"]), rewrite the 4 driver/passenger vehicleLayoutKey
  * characteristics in-memory (IIDs 522/1028 = driver, 536/1032 = passenger) so even the very first
  * /info reply on a fresh RHD boot matches configResponse before cpaac.rhd reaches iap2vs (#26). */
 struct cfl;
 static void vs_patch_rhd_plist(void *plist, int rhd);
+static void vs_patch_single_display_plist(void *plist);
 
 static void vs_info(void *info, int ultra, int rhd)
 {
@@ -1062,12 +1117,15 @@ static void vs_info(void *info, int ultra, int rhd)
 	if (!plist && data) plist = parse(NULL, data, 0, NULL, NULL);
 	if (data) rel(data);
 	if (plist && mutable_ok) {
-		if (!ultra && rem) {
-			void *kt = str(NULL, "themeInfo", 0x08000100);
-			if (kt) {
-				if (get(plist, kt)) rem(plist, kt);
-				rel(kt);
+		if (!ultra) {
+			if (rem) {
+				void *kt = str(NULL, "themeInfo", 0x08000100);
+				if (kt) {
+					if (get(plist, kt)) rem(plist, kt);
+					rel(kt);
+				}
 			}
+			vs_patch_single_display_plist(plist);
 		}
 		if (rhd >= 0) vs_patch_rhd_plist(plist, rhd);
 	}
@@ -1154,11 +1212,70 @@ static const void *cfl_displays(const struct cfl *c, const void *info)
 	return a && c->tid(a) == c->atid() && c->count(a) > 0 && c->tid(c->at(a, 0)) == c->dtid() ? a : NULL;
 }
 
+/* pluginConfigs[0] dictionary in vehicleStateProtocolInfo (or plist itself if flat) */
+static void *cfl_vspi_holder(const struct cfl *c, void *plist)
+{
+	const void *pcs = cfl_get(c, plist, "pluginConfigs");
+	if (pcs && c->tid(pcs) == c->atid() && c->count(pcs) > 0) {
+		const void *p0 = c->at(pcs, 0);
+		if (p0 && c->tid(p0) == c->dtid()) return (void *)p0;
+	}
+	return cfl_get(c, plist, "accessories") ? plist : NULL;
+}
+
+static void vs_patch_single_display_plist(void *plist)
+{
+	struct cfl c;
+	if (!plist || !cfl_load(&c)) return;
+	void *holder = cfl_vspi_holder(&c, plist);
+	const void *accs = holder ? cfl_get(&c, holder, "accessories") : NULL;
+	if (!accs || c.tid(accs) != c.atid()) return;
+	void *out_accs = cfl_arr(&c);
+	if (!out_accs) return;
+	long na = c.count(accs);
+	for (long i = 0; i < na; i++) {
+		const void *acc = c.at(accs, i);
+		if (!acc || c.tid(acc) != c.dtid()) continue;
+		int64_t aiid = cfl_num(&c, acc, "iid");
+		/* Drop Ultra-only Cluster_Display content (3072) & notification (3328) accessories */
+		if (aiid == 3072 || aiid == 3328) continue;
+		if (aiid == 768) {
+			const void *svcs = cfl_get(&c, acc, "services");
+			if (svcs && c.tid(svcs) == c.atid()) {
+				long ns = c.count(svcs);
+				for (long j = 0; j < ns; j++) {
+					const void *svc = c.at(svcs, j);
+					if (!svc || c.tid(svc) != c.dtid() || cfl_num(&c, svc, "iid") != 769) continue;
+					const void *chs = cfl_get(&c, svc, "characteristics");
+					if (!chs || c.tid(chs) != c.atid()) continue;
+					void *out_chs = cfl_arr(&c);
+					if (!out_chs) continue;
+					long nc = c.count(chs);
+					for (long m = 0; m < nc; m++) {
+						const void *ch = c.at(chs, m);
+						if (!ch || c.tid(ch) != c.dtid()) continue;
+						int64_t ciid = cfl_num(&c, ch, "iid");
+						/* Strip DBX exteriorStyle (771) / vehicleLayout (772); restore 770 -> "5Seater" */
+						if (ciid == 771 || ciid == 772) continue;
+						if (ciid == 770)
+							cfl_put(&c, (void *)ch, "initialValue", c.str(NULL, "5Seater", 0x08000100));
+						c.add(out_chs, ch);
+					}
+					cfl_put(&c, (void *)svc, "characteristics", out_chs);
+				}
+			}
+		}
+		c.add(out_accs, acc);
+	}
+	cfl_put(&c, holder, "accessories", out_accs);
+}
+
 static void vs_patch_rhd_plist(void *plist, int rhd)
 {
 	struct cfl c;
 	if (!plist || rhd < 0 || !cfl_load(&c)) return;
-	const void *accs = cfl_get(&c, plist, "accessories");
+	void *holder = cfl_vspi_holder(&c, plist);
+	const void *accs = holder ? cfl_get(&c, holder, "accessories") : NULL;
 	if (!accs || c.tid(accs) != c.atid()) return;
 	const char *drv = rhd ? "seat_front_right" : "seat_front_left";
 	const char *pas = rhd ? "seat_front_left" : "seat_front_right";
@@ -2081,7 +2198,13 @@ EXPORT int32_t _Z28CarPlayAppFrameworkSetConfigP26CarPlayAppFrameworkPrivateP25C
 	if (!real) return ERR_PARAM;
 	int32_t rc = real(priv, cfg);
 	if (rc >= 0 && !disabled() && cfg) {
-		/* CarPlayAppFrameworkConfig::inRightHandDrive sits at offset 0x3c (verified in 260128/260820 SetRightHandDrive) */
+		/* CarPlayAppFrameworkConfig::inWidthPixels sits at offset 0x08 and inRightHandDrive at 0x3c
+		 * (verified in 260128/260820 AppProjection & libCarPlayAppFramework.so getScreenDisplays) */
+		uint32_t w = *(const uint32_t *)((const unsigned char *)cfg + 0x08);
+		if (w >= 320 && w <= 7680) {
+			__atomic_store_n(&g_cp_cfg_width, w, __ATOMIC_RELEASE);
+			sync_split_flag(effective_display_width());
+		}
 		int32_t rhd = *(const int32_t *)((const unsigned char *)cfg + 0x3c);
 		if (rhd == 0 || rhd == 1) sync_rhd_flag(rhd);
 	}
@@ -2126,9 +2249,20 @@ static void enable_features(void *session, const void *request, void **response)
 		/* Default to iAPChannel even if cpaac.ids is momentarily being refreshed at boot */
 		snprintf(want, sizeof want, "iAPChannel");
 	}
-	int ultra_cfg = ultra_on() &&
+	int split_stepdown = ultra_split_stepdown();
+	int ultra_raw = ultra_on() &&
 			!__atomic_load_n(&g_ultra_backoff, __ATOMIC_ACQUIRE) &&
 			access(ULTRA_BACKOFF_FLAG, F_OK) != 0;
+	int ultra_cfg = ultra_raw && !split_stepdown;
+	if (ultra_raw && split_stepdown) {
+		static uint32_t last_split_w;
+		uint32_t sw = effective_display_width();
+		if (last_split_w != sw) {
+			last_split_w = sw;
+			L("ultra: Hyundai Split-Screen (%u px <= 1360) active - stepping down from 1920x720 Center_Display chrome to single-display Climate/Vehicle Apps + Side dock",
+			  sw);
+		}
+	}
 	void *(*str)(void *, const char *, uint32_t) = (void *(*)(void *, const char *, uint32_t))dlsym(RTLD_DEFAULT, "CFStringCreateWithCString");
 	const void *(*get)(const void *, const void *) = (const void *(*)(const void *, const void *))dlsym(RTLD_DEFAULT, "CFDictionaryGetValue");
 	void (*set)(void *, const void *, const void *) = (void (*)(void *, const void *, const void *))dlsym(RTLD_DEFAULT, "CFDictionarySetValue");

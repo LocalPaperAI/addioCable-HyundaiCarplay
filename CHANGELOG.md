@@ -4,6 +4,32 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.48 — 2026-12-26 — Automatic Split-Screen Adaptation in CarPlay Ultra (`#74`) & Bundled `IONIQ Tools v2.8.20` (`ioniqApp#24`)
+
+- **Fixes CarPlay not adapting its layout when Hyundai's right-side Split Screen (`1280×720` + `640×720`) is open in CarPlay `Ultra` mode (`#74`)** *(reported by `@MMMZZZZ` on 2021 Hyundai IONIQ 5 `260820`)*:
+  - **Why CarPlay Ultra didn't adapt to Split Screen:** Apple's signed CarPlay Ultra theme bundle (`44C9FA31EC:985:19.0`, `Center_Display`) hardcodes a `1920×720` display canvas (`"size": [1920, 720]`, `"primaryContentArea": [[0, 0], [1920, 720]]`) with `"hasDualStatusBar": true` (left rail + wide horizontal bottom climate bar). When Hyundai's **Use Split Screen** (`1280×720` CarPlay + `640×720` Hyundai widget panel on the right) is enabled, iOS's `Center_Display` Ultra layout ignores `1280×720` Split-View adaptation instead of collapsing into a narrow-friendly layout.
+  - **How it is fixed:** Whenever Hyundai's **Use Split Screen** (`1280×720`) is enabled while CarPlay Climate Style is set to **`Ultra`**, `addioCable` now **automatically adapts** the session to single-display **`Apps`** mode (`1280×720` 1:1 square pixels + vertical **Side** dock + Square Corners + user wallpapers) while keeping the `Ultra` iAP2 pairing active:
+    - **CarPlay fits `1280×720` cleanly** right beside Hyundai's `640×720` Split Screen widget with zero bottom-bar overlap or clipping.
+    - **Native `Climate` and `Vehicle` CarPlay apps stay unlocked** on the CarPlay Home Screen (with all Car Page comfort, seat, and air-direction controls).
+    - **Zero Bluetooth re-pairing needed:** Unchecking **Use Split Screen** in Hyundai's CarPlay settings and reconnecting CarPlay automatically brings back the full `1920×720` CarPlay Ultra chrome (`Center_Display` + `Settings -> Themes`), and checking **Use Split Screen** automatically adapts back to `1280×720` Split View.
+  - Also preserves the **`Auto`** Split-View-aware dock (`0`) across live **CarPlay Climate & Car Page** permission toggles (`View` / `Temp` / `Full`), even when invoked from older **IONIQ Control** builds.
+- **Bundles [`IONIQ Tools v2.8.20`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.20) in all `IONIQ-AIO-USB-*.zip` All-in-One packages (`LocalPaperAI/ioniqApp#24`)**:
+  - **Reliable `Smart` Summer Vent-Only Bluelink Max-Heat threshold matching (`ioniqApp#24`):** Matches the exact integer outside temperature shown on the instrument cluster (`CLU_02` `0x226`, cached across `IGN OFF → Bluelink` wakeups so a `14.0 °C` raw bumper sensor vs `15 °C` cluster display no longer misses a `15 °C` threshold), re-probes live CAN outside temperature on `DoorState[0]` whenever Bluelink woke from deep sleep, and waits `5 s` so `TmsRemoteApp`'s `+4 s` Max-Heat hold command finishes before Vent-Only overrides are applied.
+  - **Preserves `Auto` CarPlay dock on live permission switches:** Tapping `View` / `Temp` / `Full` in **IONIQ Control** with **Dock Position = Auto** now writes `0` (`Auto` Split-View dock) instead of `1` (`Bottom` dock).
+
+<details>
+<summary>Technical details</summary>
+
+- **`44C9FA31EC` `Center_Display` layout verification & automatic Split-Screen step-down (`vendor/cpaac.c`, `build/iap2-bridge/iap2vs.rs`, `templates/iap2_bridge.sh.in`, `#74`):**
+  - Inspection of `AssetData/CarPlayPhone.assets/package.json` inside `44C9FA31EC` (`v985`, `v986`, and `44C9FA31EC-Single` `v547`) confirms `Center_Display` hardcodes `"size": [1920, 720]`, `"density": 157`, `"systemUILayout": { "hasDualStatusBar": true, "primaryContentArea": { "frame": [[0, 0], [1920, 720]] } }`, and `Settings`/`Camera` zones at `[[135, 0], [1650, 720]]`.
+  - Disassembly of `AppProjection` (`0xec169`/`0xec267`) and `libCarPlayAppFramework.so` (`getScreenDisplays` `0x1377d`, `CarPlayAppFrameworkSetConfig` `0x8800`) confirms `CarPlayAppFrameworkConfig::inWidthPixels` (`uint32_t` at `cfg + 0x08`) is populated with `1280` (`0x500`) or `1920` (`0x780`) at boot (`t ≈ 25.8 s`) and whenever `APP_SETTING_CONNECTIVITY_APPLE_CARPLAY_SS` is toggled while disconnected — prior to RTSP `SETUP #1`.
+  - `libcpaac.so` captures `g_cp_cfg_width` in `CarPlayAppFrameworkSetConfig` (and `AirPlayInfoArrayAddScreenDisplay`, honoring any `cpaac.display` `n3` override), mirrors Split-Screen state (`w <= 1360`) atomically to `/run/iap2bt/cpaac.split`, and steps `ultra_cfg` / `ultra_effective()` down to single-display `Apps` mode whenever `w <= 1360` (opt-out: `/rw_data/om/iap2/ultra_split_force` → `/run/iap2bt/cpaac.ultra.split_force`), while `iap2bt` keeps advertising `44C9FA31EC:985:19.0` over iAP2.
+  - Added `cfl_vspi_holder()` (resolving `pluginConfigs[0]` inside `vehicleStateProtocolInfo`, also fixing in-memory RHD layout-key patching on `pluginConfigs[0].accessories`) and `vs_patch_single_display_plist()` in `vendor/cpaac.c` so `!ultra` sessions always strip `Cluster_Display` accessories (`3072`/`3328`) and `DBX` variant characteristics (`771`/`772`, resetting `770` `interiorStyle` to `"5Seater"`) in-memory even before `iap2vs` refreshes `cpaac.vspi`.
+  - `iap2vs` (`resolve_style_flags` / `detect_split_screen`) reads `/run/iap2bt/cpaac.split` (caching `/rw_data/om/iap2/vs_split` on change), maps `(raw_ultra=true, split=true)` to `(ultra=false, apps=true)` with `goals.set_ultra(ultra || apps)`, and `start_vs()` in `templates/iap2_bridge.sh.in` refreshes `/run/iap2bt/cpaac.dock` from `dock.conf` (`0` when absent).
+</details>
+
+---
+
 ## v1.2.47 — 2026-12-26 — CarPlay Ultra + Square Corners Pairing Fix, Head-Unit Menu Freeze Loop Fix (`#74`) & Bundled `IONIQ Tools v2.8.19` (`ioniqApp#24`)
 
 - **Fixes head-unit menu buttons (`CarPlay`, `Settings`, etc.) freezing or ignoring taps in 10-second cycles when CarPlay hasn't started video yet (`#74`)** *(reported with full car & UI logs by `@MMMZZZZ` on 2021 Hyundai IONIQ 5 `260820`)*:

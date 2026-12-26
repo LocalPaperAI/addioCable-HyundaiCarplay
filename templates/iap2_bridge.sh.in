@@ -1260,6 +1260,24 @@ start_vs(){
   _vs=$(dirname "$0")/iap2vs; [ -s "$_vs" ] || _vs="$OM/iap2/iap2vs"
   _want_style=classic
   if [ -f "$OM/iap2/vs_listen" ] && [ -d "$R" ]; then
+    if [ -f "$OM/iap2/ultra_split_force" ]; then
+      : > "$R/cpaac.ultra.split_force"; chmod 644 "$R/cpaac.ultra.split_force" 2>/dev/null; chsmack -a '*' "$R/cpaac.ultra.split_force" 2>/dev/null
+    else
+      rm -f "$R/cpaac.ultra.split_force"
+    fi
+    if [ -s "$OM/iap2/dock.conf" ]; then
+      _sdv=$(tr -d '\r\n ' < "$OM/iap2/dock.conf" 2>/dev/null)
+      if [ "$_sdv" = "stock" ] || [ "$_sdv" = "2" ]; then
+        echo 2 > "$R/cpaac.dock"
+      elif [ "$_sdv" = "1" ]; then
+        echo 1 > "$R/cpaac.dock"
+      else
+        echo 0 > "$R/cpaac.dock"
+      fi
+    else
+      echo 0 > "$R/cpaac.dock"
+    fi
+    chmod 644 "$R/cpaac.dock" 2>/dev/null; chsmack -a '*' "$R/cpaac.dock" 2>/dev/null
     if [ -f "$OM/iap2/vs_ultra" ] && [ ! -f "$OM/iap2/vs_classic" ] && [ ! -f "$OM/iap2/vs_apps" ]; then
       _want_style=ultra
       rm -f "$R/cpaac.apps"
@@ -1531,8 +1549,11 @@ write_ids(){
   # vehicleStateProtocolInfo, vspi.bplist), the SETUP reply accepts vehicleStateProtocol and the shim
   # logs what the phone sends on its vehicle-state streams; iap2vs (start_vs) answers it with the
   # car's climate settings, heard on CAN. Nothing goes to the car.
-  rm -f "$R/cpaac.vspi" "$R/cpaac.ultra" "$R/cpaac.ultra.backoff" "$R/cpaac.apps"
+  rm -f "$R/cpaac.vspi" "$R/cpaac.ultra" "$R/cpaac.ultra.backoff" "$R/cpaac.ultra.split_force" "$R/cpaac.apps"
   if [ -f "$OM/iap2/vs_listen" ] && [ -n "$ENF" ]; then
+    if [ -f "$OM/iap2/ultra_split_force" ]; then
+      : > "$R/cpaac.ultra.split_force"; chmod 644 "$R/cpaac.ultra.split_force" 2>/dev/null; chsmack -a '*' "$R/cpaac.ultra.split_force" 2>/dev/null
+    fi
     if [ -f "$OM/iap2/vs_ultra" ] && [ ! -f "$OM/iap2/vs_classic" ] && [ ! -f "$OM/iap2/vs_apps" ]; then
       : > "$R/cpaac.ultra"; chmod 644 "$R/cpaac.ultra" 2>/dev/null; chsmack -a '*' "$R/cpaac.ultra" 2>/dev/null
     elif [ -f "$OM/iap2/vs_apps" ] && [ ! -f "$OM/iap2/vs_classic" ]; then
