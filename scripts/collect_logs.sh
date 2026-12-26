@@ -687,6 +687,7 @@ redact_bg "$RW_OM/iap2-dhcp.log" "$STAGE/logs/iap2-dhcp.log" 262144
 redact_bg "$RW_OM/iap2-on.out" "$STAGE/logs/iap2-on.out" 131072
 redact_bg "$RW_OM/flight-recorder.log" "$STAGE/logs/flight-recorder.log" 262144
 redact_bg "/tmp/flight_watch/telemetry.tsv" "$STAGE/logs/flight-telemetry.tsv" 65536
+redact_bg "/tmp/flight_watch/cpu-top.log" "$STAGE/logs/flight-cpu-top.log" 65536
 redact_bg "/tmp/flight_watch/dbus-events.log" "$STAGE/logs/flight-dbus-events.log" 65536
 # The last three boots (rotate_boot_history) - a collect stick on a single-port car replaces the
 # adapter, so the boot worth reading is usually an earlier one - and the saved AP and bridge
@@ -821,6 +822,7 @@ EOF
 	done
 	append_section "flight-recorder.log" "$STAGE/logs/flight-recorder.log" 32768
 	append_section "flight-telemetry.tsv (tail)" "$STAGE/logs/flight-telemetry.tsv" 16384
+	append_section "flight-cpu-top.log (tail)" "$STAGE/logs/flight-cpu-top.log" 16384
 	append_section "dlt-projection-bt-wifi.txt" "$STAGE/logs/dlt-projection-bt-wifi.txt" 49152
 	append_section "dlt-cluster-tbt-can.txt" "$STAGE/logs/dlt-cluster-tbt-can.txt" 32768
 	append_section "kernel-and-crashes.txt" "$STAGE/logs/kernel-and-crashes.txt" 40960

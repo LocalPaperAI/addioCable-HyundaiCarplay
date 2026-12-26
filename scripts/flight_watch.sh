@@ -10,6 +10,7 @@
 #      om_hud_own + libhudshim dropped/passed frame counters.
 #   2. Passive filtered D-Bus tap in RAM (/tmp/flight_watch/dbus-events.log, 512 KB cap):
 #      com.lge.car.micom, ApplicationManager/AppCamera (reverse camera preemption), and vbtd/BlueZ.
+#      One line a minute with the busiest processes goes to /tmp/flight_watch/cpu-top.log.
 #   3. Real-time forensic snapshots on every anomaly or transition -> /rw_data/om/flight-recorder.log
 #      (1 MB ring), /rw_data/om/flight-last-session/ (survives power-off), and <usb>/FLIGHT-LIVE.log.
 set -u
@@ -24,6 +25,8 @@ PIDF=$R/flightwatch.pid
 DBUS_PIDF=$R/flightwatch-dbus.pid
 DBUS_LOG=$W/dbus-events.log
 TELEM=$W/telemetry.tsv
+CPU_LOG=$W/cpu-top.log
+PROC=/proc
 wpa_ctrl_dir() {
 	if [ -e /var/run/wpa_supplicant/wlan0 ]; then
 		echo /var/run/wpa_supplicant
@@ -184,6 +187,9 @@ trim_ram_logs() {
 			tail -c 393216 "$DBUS_LOG" > "$DBUS_LOG.tmp" 2>/dev/null && mv -f "$DBUS_LOG.tmp" "$DBUS_LOG" 2>/dev/null
 		fi
 	fi
+	if [ -f "$CPU_LOG" ] && [ "$(wc -c < "$CPU_LOG" 2>/dev/null || echo 0)" -gt 131072 ]; then
+		tail -c 98304 "$CPU_LOG" > "$CPU_LOG.tmp" 2>/dev/null && mv -f "$CPU_LOG.tmp" "$CPU_LOG" 2>/dev/null
+	fi
 	if [ -f "$TELEM" ]; then
 		tsz=$(wc -l < "$TELEM" 2>/dev/null || echo 0)
 		case "$tsz" in ''|*[!0-9]*) tsz=0 ;; esac
@@ -191,6 +197,48 @@ trim_ram_logs() {
 			{ head -n 1 "$TELEM"; tail -n 3000 "$TELEM"; } > "$TELEM.tmp" 2>/dev/null && mv -f "$TELEM.tmp" "$TELEM" 2>/dev/null
 		fi
 	fi
+}
+
+# Which processes used the CPU since the last call: one line in $CPU_LOG, percent of ONE core each.
+# Two small reads of /proc and one awk; nothing goes to flash from here. `cat` and not awk opens the
+# stat files, because BusyBox awk stops at a process that has just ended.
+cpu_sample() {
+	{
+		echo "T $(cut -d' ' -f1 "$PROC/uptime" 2>/dev/null)"
+		grep '^cpu' "$PROC/stat" 2>/dev/null
+		cat "$PROC"/[0-9]*/stat 2>/dev/null
+	} | awk '
+		$1 == "T" { print; next }
+		/^cpu[0-9]/ { cores++; next }
+		$1 == "cpu" { for (i = 2; i <= 9; i++) all += $i; print "C", $5 + $6, all; next }
+		{ # pid (name, may hold spaces) state ppid ... utime stime ... starttime
+			name = $0; sub(/^[0-9]+ \(/, "", name); sub(/\) [A-Za-z] .*$/, "", name); gsub(/[ \t]/, "_", name)
+			rest = $0; sub(/^.*\) /, "", rest); split(rest, f, " ")
+			print "P", $1 "/" f[20], f[12] + f[13], name
+		}
+		END { print "N", cores + 0 }' > "$W/cpu.new" 2>/dev/null
+	if [ -s "$W/cpu.old" ]; then
+		cat "$W/cpu.old" "$W/cpu.new" | awk '
+			$1 == "T" { half++; t[half] = $2 }
+			$1 == "C" { idle[half] = $2; all[half] = $3 }
+			$1 == "N" { cores = $2 }
+			$1 == "P" && half == 1 { was[$2] = $3 }
+			$1 == "P" && half == 2 && $3 - was[$2] > 0 { use[$4] += $3 - was[$2] }
+			END {
+				dt = t[2] - t[1]; da = all[2] - all[1]
+				if (dt < 2 || da <= 0) exit
+				line = sprintf("[up %.0f] %.0f s: CPU %.0f%% of %d cores busy, percent of one core:", t[2], dt, 100 - 100 * (idle[2] - idle[1]) / da, cores)
+				for (k = 0; k < 8; k++) {
+					top = ""
+					for (n in use) if (top == "" || use[n] > use[top]) top = n
+					if (top == "" || use[top] / dt < 1) break
+					line = line sprintf(" %s %.0f", top, use[top] / dt)
+					delete use[top]
+				}
+				print line
+			}' >> "$CPU_LOG" 2>/dev/null
+	fi
+	mv -f "$W/cpu.new" "$W/cpu.old" 2>/dev/null
 }
 
 trim_flog() {
@@ -207,7 +255,7 @@ save_session_logs() {
 	mkdir -p "$LASTD" 2>/dev/null
 	for src in "$R/cpaac.log" "$R/hud-shim.log" "$R/state" "$R/cpaac.display" "$R/cpaac.ids" \
 	           "$OM/iap2bt.log" "$OM/iap2-ap.log" "$OM/iap2-bridge-boot.log" "$OM/iap2-hudshim.log" \
-	           "$TELEM" "$DBUS_LOG"; do
+	           "$TELEM" "$DBUS_LOG" "$CPU_LOG"; do
 		[ -f "$src" ] && cp -f "$src" "$LASTD/$(basename "$src")" 2>/dev/null
 	done
 	date '+%Y-%m-%d %H:%M:%S' > "$LASTD/saved_at.txt" 2>/dev/null
@@ -291,6 +339,7 @@ record_event() {
 		_cam=$(pidof AppCamera 2>/dev/null | awk '{print $1}')
 		echo "  AppProjection: ${_app:-NONE} (rss=$(proc_rss_kb "$_app")KB fds=$(proc_fds "$_app"))  iap2bt: ${_btp:-none} (alive=$(kill -0 "${_btp:-0}" 2>/dev/null && echo yes || echo NO) rss=$(proc_rss_kb "$_btp")KB)"
 		echo "  vbtd: ${_vbp:-NONE}  micommanager: ${_mmp:-NONE} (hudshim=$([ -n "$_mmp" ] && grep -q 'libdlt.real.so' "/proc/$_mmp/maps" 2>/dev/null && echo ON || echo off))  dashcam: ${_dcp:-none} (rss=$(proc_rss_kb "$_dcp")KB)  AppCamera: ${_cam:-none}"
+		tail -n 3 "$CPU_LOG" 2>/dev/null | sed 's/^/  /'
 		free 2>/dev/null | sed 's/^/  /'
 		echo "-- Wi-Fi (wlan0) & RF --"
 		wpa_cli -p "$(wpa_ctrl_dir)" -i wlan0 status 2>/dev/null | grep -E '^(wpa_state|freq|ssid|bssid|ip_address)=' | tr '\n' ' '; echo ""
@@ -369,11 +418,13 @@ note_glitches() {
 	_new=$((_gn - ${seen_glitches:-0}))
 	seen_glitches=$_gn
 	[ "$_new" -gt 0 ] || return 0
+	cpu_sample	# what ran in the seconds around it
 	[ "$_new" -gt 10 ] && _more=" (last 10 shown)" && _new=10 || _more=""
 	{
 		echo ""
 		echo "[$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null) | up $(cut -d' ' -f1 /proc/uptime 2>/dev/null)s] NOTE=GLITCH_LINES$_more | load $(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null)"
 		grep '\] audio glitch: ' "$R/cpaac.log" 2>/dev/null | tail -n "$_new" | sed 's/^/  /'
+		tail -n 1 "$CPU_LOG" 2>/dev/null | sed 's/^/  /'
 		grep 'vbtd: AutoConnectable drifted' "$OM/iap2bt.log" 2>/dev/null | tail -n 1 | sed 's/^/  last: /'
 	} >> "$FLOG" 2>/dev/null
 	chmod 666 "$FLOG" 2>/dev/null
@@ -382,6 +433,7 @@ note_glitches() {
 }
 
 start_dbus_tap
+cpu_sample
 
 # Seed initial baseline state in RAM
 prev_ap_pid=$(pidof AppProjection 2>/dev/null | awk '{print $1}')
@@ -594,6 +646,7 @@ while :; do
 	if [ $((ticks % 3)) -eq 0 ]; then
 		start_dbus_tap
 		append_telemetry_row
+		[ $((ticks % 21)) -eq 0 ] && cpu_sample
 		trim_ram_logs
 
 		cur_glitch=$(grep 'glitches +' "$R/cpaac.log" 2>/dev/null | grep -v 'glitches +0 ' | grep -v ', 0 below zero,' | tail -n 1)
