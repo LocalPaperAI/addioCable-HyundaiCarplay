@@ -142,3 +142,41 @@ for case in present absent bootrun wiredboot spi_nok; do
 done
 rm -f om/iap2/wiredboot spi_nok
 echo 'USB boot path checks passed (5 cases)'
+# No adapter at all (#99): one pop-up per install after a minute, none before the session bus is up,
+# none for two adapters, and again after a new install or a pop-up that failed.
+sed 's|/rw_data/ioniqapp/bin/ioniq-popup.sh|popup.sh|g' coordinator > tell
+cat > popup.sh <<'SH'
+#!/bin/sh
+echo "$1 | $2" >> popups
+[ ! -e popup_fails ]
+SH
+chmod +x popup.sh
+cat > om/iap2/usb-wifi/usb-wifi.sh <<'SH'
+case "$1" in status) cat status ;; *) exit 1 ;; esac
+SH
+cat > watch.sh <<'SH'
+set -u
+OM=om USB_WIFI=om/iap2/usb-wifi USB_LOCK=lock R=run B=b USB_WATCH_MAX=$1
+. ./tell
+sleep(){ :; }
+usb_enter usbboot
+SH
+watch(){ sh watch.sh "$1"; }
+told(){ [ "$(cat popups 2>/dev/null | wc -l | tr -d ' ')" = "$1" ] || { echo "expected $1 pop-ups: $2" >&2; exit 1; }; }
+rm -f adapter popups om/iap2/usb-wifi/no-adapter-told
+echo 0 > om/iap2/boot.trial
+echo none > status
+watch 60; told 0 "not in the first minute"
+: > session; watch 90; told 0 "session bus not up"
+echo ready > session
+echo multiple > status; watch 90; told 0 "two adapters"
+echo none > status
+touch popup_fails; watch 120; told 3 "gives up after three failures"
+rm -f popup_fails popups
+watch 120; told 1 "once"
+grep -q 'told the driver' om/iap2-usb-watch.log
+watch 120; told 1 "not on the next boot"
+rm -f om/iap2/usb-wifi/no-adapter-told
+watch 120; told 2 "again after a new install"
+[ "$(cut -d'|' -f1 popups | head -n 1 | tr -d '\n' | wc -c)" -le 100 ] && [ "$(cut -d'|' -f2 popups | head -n 1 | wc -c)" -le 380 ]
+echo 'USB missing-adapter message checks passed'

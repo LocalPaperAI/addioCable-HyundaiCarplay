@@ -111,6 +111,9 @@ within about 5 s. Each change it sees goes to `/rw_data/om/iap2-usb-watch.log`
 (with uptime), which the log-collect stick copies. Switching to another supported
 adapter needs no reinstall.
 
+If no adapter shows up within a minute, the screen says once per install that wireless
+projection needs one. `INSTALL.log` has the same as `ACTION NEEDED`.
+
 The USB worker waits in the background without delaying the stock launcher.
 It skips the early HUD filter and saved bridge startup, then uses the live
 receiver and Bluetooth restart helpers after AP, addressing and DHCP checks.

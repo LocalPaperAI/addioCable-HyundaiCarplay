@@ -22,6 +22,28 @@ usb_adapter_at_boot(){
     usb_watch "boot: supported adapter present - fast start (early binds + bootrun)"
 }
 
+# A unit without Wi-Fi of its own needs an adapter, and without one nothing on the screen says why
+# wireless projection never starts (#99). Say it once per install: the marker is in the driver folder,
+# which every install replaces. Tried again a few times while the session bus is not up yet.
+USB_TOLD=$USB_WIFI/no-adapter-told
+usb_tell_no_adapter(){
+    [ "$1" = none ] && [ ! -e "$USB_TOLD" ] && [ "${_tell_tries:-0}" -lt 3 ] || return 0
+    [ -s /tmp/session_appmgr.env ] || return 0
+    _tell_tries=$((${_tell_tries:-0} + 1))
+    _t="Wireless projection needs a Wi-Fi adapter"
+    _b="This car's screen has no Wi-Fi of its own. Plug a supported 5 GHz USB Wi-Fi adapter, such as TP-Link Archer T3U, into the USB port. Wired CarPlay and Android Auto work as before."
+    if [ -x /rw_data/ioniqapp/bin/ioniq-popup.sh ]; then
+        sh /rw_data/ioniqapp/bin/ioniq-popup.sh "$_t" "$_b" 15000 >/dev/null 2>&1 || return 0
+    elif [ -f "$OM/om_popup.sh" ]; then
+        OM_POPUP_WAIT=10 sh "$OM/om_popup.sh" "$_t" "$_b" 15000 >/dev/null 2>&1 || return 0
+    else
+        _tell_tries=3
+        return 0
+    fi
+    : > "$USB_TOLD" 2>/dev/null
+    usb_watch "no adapter: told the driver on the screen (once per install)"
+}
+
 usb_enabled(){
     [ ! -f "$OM/iap2/wiredboot" ] &&
         { [ -f "$OM/iap2/autostart" ] || [ -f "$OM/iap2/once" ]; }
@@ -93,6 +115,7 @@ usb_enter(){
                 usb_watch "stopped watching at ${waited}s - stock services unchanged"
                 exit 0
             fi
+            [ "$waited" -lt 60 ] || usb_tell_no_adapter "$now"
             if [ "$waited" -lt 30 ]; then step=1; else step=5; fi
             sleep "$step"
             waited=$((waited + step))

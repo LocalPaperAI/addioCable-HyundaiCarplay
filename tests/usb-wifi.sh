@@ -52,6 +52,7 @@ radio(){ mkdir -p "$usb/$1"; echo "$2" > "$usb/$1/idVendor"; echo "$3" > "$usb/$
 # No adapter connected: the install proceeds and stages every supported driver family, so an
 # adapter plugged in later can start at boot.
 ndrivers=$(grep -c '  drivers/' "$pkg/etc/SHA256SUMS")
+preflight 'ACTION NEEDED'
 preflight 'no supported adapter connected'
 preflight 'USB fallback'
 sh "$pkg/usb-wifi.sh" status | grep -qx none
