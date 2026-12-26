@@ -1361,8 +1361,48 @@ static uint8_t *fp_write(const struct fp_cf *cf, const void *v, size_t *size, ui
 	free(f.obj), free(f.leaf), free(f.ref), free(f.slot);
 	return out;
 }
+/* Safety net: the hooks below follow CF-lite's public signatures, the unit's CoreUtils may differ. Every
+ * reply written here is counted in FAST_FLAG until the phone goes on to startSession. After two in a row
+ * without that (session gave up, or AppProjection crashed: the file outlives it) the original writer is
+ * used until the next boot. No file, no fast writer. `echo 9 > FAST_FLAG` turns it off by hand. */
+#define FAST_FLAG CPAAC_RUNDIR "/cpaac.fastinfo"
+static int g_fp_pending;
+static int fp_count(int put)	/* put < 0: read. -1 = could not */
+{
+	char c = '0';
+	if (put < 0) {
+		int fd = open(FAST_FLAG, O_RDONLY | O_CLOEXEC);
+		if (fd < 0) return errno == ENOENT ? 0 : -1;
+		ssize_t n = read(fd, &c, 1);
+		close(fd);
+		return n == 1 && c >= '0' && c <= '9' ? c - '0' : 9;
+	}
+	int fd = open(FAST_FLAG, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+	if (fd < 0) return -1;
+	c = (char)('0' + put);
+	ssize_t n = pwrite(fd, &c, 1, 0);
+	close(fd);
+	return n == 1 ? put : -1;
+}
+static int fp_allowed(void)
+{
+	static int said;
+	int n = fp_count(-1);
+	if (n >= 0 && n < 2 && fp_count(n + 1) == n + 1) {
+		__atomic_store_n(&g_fp_pending, 1, __ATOMIC_RELEASE);
+		return 1;
+	}
+	if (!said++) L("vehicle state: /info left to CoreUtils' plist writer (%s: %d replies without a session)", FAST_FLAG, n);
+	return 0;
+}
+/* startSession: the phone took the reply. Says nothing about ours if the original wrote it. */
+static void fp_confirmed(void)
+{
+	if (__atomic_exchange_n(&g_fp_pending, 0, __ATOMIC_ACQ_REL)) fp_count(0);
+}
 static uint8_t *fp_info(const void *plist, size_t *size)
 {
+	if (!fp_allowed()) return NULL;
 	static int said;
 	struct fp_cf cf;
 	uint32_t objects = 0;
@@ -1376,10 +1416,11 @@ static uint8_t *fp_info(const void *plist, size_t *size)
 	}
 	return p;
 }
-/* libAirPlay's reply goes through one of these three (the public SDK: the first), all in CoreUtils */
-EXPORT const void *CFBinaryPlistV0Create(const void *plist, size_t *size, int32_t *err)
+/* libAirPlay's reply goes through one of these three (the public SDK: the first), all in CoreUtils.
+ * d, e, f: more arguments than the public functions have, passed on in case the unit's take them. */
+EXPORT const void *CFBinaryPlistV0Create(const void *plist, size_t *size, int32_t *err, void *d, void *e, void *f)
 {
-	static const void *(*real)(const void *, size_t *, int32_t *);
+	static const void *(*real)(const void *, size_t *, int32_t *, void *, void *, void *);
 	if (plist && plist == g_vs_info && size) {
 		uint8_t *p = fp_info(plist, size);
 		if (p) {
@@ -1387,8 +1428,8 @@ EXPORT const void *CFBinaryPlistV0Create(const void *plist, size_t *size, int32_
 			return p;
 		}
 	}
-	if (!real) real = (const void *(*)(const void *, size_t *, int32_t *))next("CFBinaryPlistV0Create");
-	if (real) return real(plist, size, err);
+	if (!real) real = (const void *(*)(const void *, size_t *, int32_t *, void *, void *, void *))next("CFBinaryPlistV0Create");
+	if (real) return real(plist, size, err, d, e, f);
 	if (err) *err = ERR_PARAM;
 	return NULL;
 }
@@ -1401,16 +1442,16 @@ static void *fp_data(const void *plist)
 	free(p);
 	return d;
 }
-EXPORT void *CFBinaryPlistV0CreateData(const void *plist, int32_t *err)
+EXPORT void *CFBinaryPlistV0CreateData(const void *plist, int32_t *err, void *c, void *d, void *e, void *f)
 {
-	static void *(*real)(const void *, int32_t *);
-	void *d = plist && plist == g_vs_info ? fp_data(plist) : NULL;
-	if (d) {
+	static void *(*real)(const void *, int32_t *, void *, void *, void *, void *);
+	void *data = plist && plist == g_vs_info ? fp_data(plist) : NULL;
+	if (data) {
 		if (err) *err = 0;
-		return d;
+		return data;
 	}
-	if (!real) real = (void *(*)(const void *, int32_t *))next("CFBinaryPlistV0CreateData");
-	if (real) return real(plist, err);
+	if (!real) real = (void *(*)(const void *, int32_t *, void *, void *, void *, void *))next("CFBinaryPlistV0CreateData");
+	if (real) return real(plist, err, c, d, e, f);
 	if (err) *err = ERR_PARAM;
 	return NULL;
 }
@@ -2218,6 +2259,7 @@ static int session_command(void *session, const void *cmd, const void *params, c
 	if (log_cmd) L("session command \"%s\" (via %s)", name, via);
 	if (disabled()) return 0;
 	if (strcmp(name, "startSession") == 0) {
+		fp_confirmed();
 		if (!session_is_wireless(session)) {
 			L("tunnel: wired session %p - leaving iAP2 to USB", session);
 			return 0;
