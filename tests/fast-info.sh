@@ -128,23 +128,39 @@ int main(int argc, char **argv)
 	CHECK(p && original == 1 && err == 0);
 	fp_confirmed();
 	save("1.bp", p, n);
+	g_vs_info = info;
 	CHECK((d = DATA(info, NULL)) && original == 1);
 	fp_confirmed();
 	save("2.bp", d->s, (size_t)d->n);
+	g_vs_info = info;
 	CHECK((d = CFPropertyListCreateData(NULL, info, 200, 0, &perr)) && original == 1 && !perr);
 	fp_confirmed();
 	save("3.bp", d->s, (size_t)d->n);
+	/* the mark is used up by the reply, and gone after startSession: a later plist at the same address is not
+	 * /info, goes to the original and is not counted as a reply without a session */
+	g_vs_info = info;
+	CHECK(CREATE(info, &n, NULL) && original == 1 && fp_count(-1) == 1);
+	CHECK(!strcmp(CREATE(info, &n, NULL), "original") && original == 2 && fp_count(-1) == 1);
+	g_vs_info = info;
+	fp_confirmed();
+	CHECK(!strcmp(CREATE(info, &n, NULL), "original") && original == 3 && fp_count(-1) == 0);
+	original = 1;
 	/* another plist, another format, and things the writer does not know */
+	g_vs_info = info;
 	CHECK(!strcmp(CREATE(info->v[1], &n, NULL), "original") && original == 2);
 	fp_confirmed();
+	g_vs_info = info;
 	CHECK(!strcmp(CFPropertyListCreateData(NULL, info, 100, 0, NULL), "original") && original == 3);
 	fp_confirmed();
 	info->v[1]->t = 9;
+	g_vs_info = info;
 	CHECK(!strcmp(CREATE(info, &n, NULL), "original") && original == 4);
 	fp_confirmed();
+	g_vs_info = info;
 	CHECK(!strcmp(DATA(info, NULL), "original") && original == 5);
 	fp_confirmed();
 	info->v[1]->t = 1, info->v[1]->s = "bad \xc3 utf-8";
+	g_vs_info = info;
 	CHECK(!strcmp(CREATE(info, &n, NULL), "original") && original == 6);
 	fp_confirmed();
 	O loop = {.t = 7, .n = 1, .v = (O *[]){&loop}};
