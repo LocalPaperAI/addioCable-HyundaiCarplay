@@ -14,6 +14,9 @@ for h in 1 2 3; do
     mkdir -p "$tmp/om/history/prev-$h"
     { cat "$tmp/om/iap2bt.log"; echo "boot $h psk=$PSK"; } > "$tmp/om/history/prev-$h/iap2bt.log"
 done
+mkdir -p "$tmp/om/history/prev-1/last-session"
+echo "glitch line $PSK" > "$tmp/om/history/prev-1/last-session/cpaac.log"
+echo "twice" > "$tmp/om/history/prev-1/last-session/iap2bt.log"
 echo "[ 401.000] tunnel iAP2 <- 0x5001 (18 bytes) $PSK" >> "$tmp/om/iap2bt.log"
 echo "shim $PSK" > "$tmp/run/cpaac.log"
 printf '1 PRJA CarPlay up %s\n2 MMUS WRITE Data 01 15 %s\n3 other\n' "$PSK" "$PSK" > "$tmp/ld/dltlog/a.dlt"
@@ -37,6 +40,17 @@ grep -q '^shim <PSK' "$c/cpaac-run.log" || fail "cpaac-run.log"
 [ "$(wc -l < "$tmp/dlt.calls")" -eq 1 ] || fail "DLT decoded $(wc -l < "$tmp/dlt.calls") times"
 grep -q 'CarPlay up' "$c/dlt-projection-bt-wifi.txt" && grep -q 'MMUS' "$c/dlt-cluster-tbt-can.txt" || fail "DLT extracts"
 [ -s "$tmp/usb/LOGS-READY.txt" ] || fail "LOGS-READY.txt"
+grep -q '^glitch line <PSK' "$c/prev-1-session-cpaac.log" || fail "shim log of the drive before the last boot"
+[ ! -e "$c/prev-1-session-iap2bt.log" ] || fail "iap2bt.log collected twice"
+[ "$(tail -n 1 "$tmp/usb/addioCable-bugreport.txt")" = "===== end of report =====" ] || fail "report not complete"
+[ -z "$(find "$tmp/usb" -name '.addio*')" ] || fail "temporary files left"
+# The archive cannot be written (stick full): the old report stays, no "ready" note, an error code.
+echo old > "$tmp/usb/addioCable-bugreport.txt"
+printf '#!/bin/sh\nexit 1\n' > "$tmp/bin/tar"; chmod +x "$tmp/bin/tar"
+if sh scripts/collect_logs.sh "$tmp/usb" > /dev/null 2>&1; then fail "a failed write is reported as success"; fi
+rm "$tmp/bin/tar"
+[ ! -e "$tmp/usb/LOGS-READY.txt" ] || fail "ready note without a report"
+[ "$(cat "$tmp/usb/addioCable-bugreport.txt")" = old ] || fail "a good report was replaced"
 # Stopped while it works: no report, no "ready" note, an exit code that says so.
 : > "$tmp/slow"; rm -rf "$tmp/usb"; mkdir "$tmp/usb"
 sh scripts/collect_logs.sh "$tmp/usb" > /dev/null 2>&1 & p=$!
