@@ -4,6 +4,21 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.56 — 2026-12-26 — Automatic Self-Disabling Safety Net for the Fast CarPlay Ultra `/info` Serializer (`#84`)
+
+- **Adds an automatic fallback safety net for the fast CarPlay Ultra `/info` plist writer (`#84`, contributed by `@Adrixop95`):**
+  - While disassembly of Gen5W_L's stock `/app/lib/libAirPlay.so` (`0xc878`) and `/app/lib/libCoreUtils.so` (`0x3a6f6`, `0x3b5b4`, `0x2a450`) confirms exact ABI compatibility with `CFBinaryPlistV0Create`, `libcpaac.so` now also tracks every fast-written `/info` response in `/run/iap2bt/cpaac.fastinfo` until the iPhone proceeds to `startSession`.
+  - If two consecutive `/info` replies ever fail to reach `startSession` (or if `echo 9 > /run/iap2bt/cpaac.fastinfo` is set manually), `libcpaac.so` automatically falls back to `libCoreUtils.so`'s stock plist serializer for the rest of the boot and forwards all 6 x86-64 register arguments across all hooked entry points.
+
+<details>
+<summary>Technical details</summary>
+
+- `vendor/cpaac.c`, `tests/fast-info.sh` (`#84`):
+  - Adds `fp_count()`, `fp_allowed()`, and `fp_confirmed()` (armed on `fp_info()`, cleared on `session_command("startSession")`) backed by `/run/iap2bt/cpaac.fastinfo` (`O_CLOEXEC` + `pwrite()`, surviving `AppProjection` restarts within the same boot), forwards all 6 register arguments in `CFBinaryPlistV0Create` and `CFBinaryPlistV0CreateData`, and adds multi-process crash/fallback tests in `tests/fast-info.sh`.
+</details>
+
+---
+
 ## v1.2.55 — 2026-12-26 — Stop Periodic iOS Wi-Fi Off-Channel Audio Dropouts While Navigating (`#34`), Faster Cold-Boot & Ultra `/info` Startup (`#79`, `#80`, `#82`), Faster USB Log Collection & CPU/Glitch Diagnostics (`#81`, `#83`) & Bundled `IONIQ Tools v2.8.28` (`ioniqApp#31`)
 
 - **Stops periodic ~1–2 s Wireless CarPlay audio dropouts every ~65–80 s while driving with Google Maps + music (`#34`, reported with 13 exact stopwatch timestamps and a 15-minute driving log by `@Fikatje` on 2021 Kia EV6 EU `260128` + iPhone 15 Pro `iOS 27.3`):**
