@@ -1102,6 +1102,330 @@ static void sync_split_flag(uint32_t w)
 	}
 }
 
+/* ---- the /info reply as a binary plist, without CF-lite's quadratic step ----
+ * CF-lite keeps every object of a plist in one dictionary while it writes, and hashes a dictionary by
+ * its number of entries only. The ~370 dictionaries of the vehicle description fall into a handful of
+ * buckets and are compared with each other in full: 1.3 s on the unit for each /info, with the phone
+ * waiting. So the one plist that has the description in it (g_vs_info) is written here: same values,
+ * dictionaries and arrays never compared, leaves de-duplicated by their encoded bytes. Anything not
+ * expected (an unknown type, a missing CoreUtils function, no memory) goes to the original. */
+static const void *volatile g_vs_info;
+struct fp_obj { uint32_t at, n; uint8_t kind; };	/* kind 0: n encoded bytes at leaf[at]; 0xA0 / 0xD0: n refs at ref[at] */
+struct fp_cf {
+	unsigned long (*tid)(const void *), (*strid)(void), (*numid)(void), (*boolid)(void), (*dataid)(void), (*arrid)(void), (*dictid)(void);
+	const char *(*cstr)(const void *, uint32_t);
+	unsigned char (*isfloat)(const void *);
+	long (*numsize)(const void *);
+	int (*num)(const void *, long, void *);
+	long (*datalen)(const void *);
+	const uint8_t *(*dataptr)(const void *);
+	long (*arrn)(const void *);
+	const void *(*arrat)(const void *, long);
+	long (*dictn)(const void *);
+	void (*dictkv)(const void *, const void **, const void **);
+	const void *const *yes;
+	unsigned long t_str, t_num, t_bool, t_data, t_arr, t_dict;
+};
+struct fp {
+	const struct fp_cf *cf;
+	struct fp_obj *obj; uint32_t nobj, cobj;
+	uint8_t *leaf; uint32_t nleaf, cleaf;
+	uint32_t *ref; uint32_t nref, cref;
+	uint32_t *slot, nslot, used;	/* open addressing over the leaves: object index + 1 */
+};
+#define FP_BAD UINT32_MAX
+#define FP_MAX (1u << 24)	/* bytes / objects; an /info is ~0.1 MB */
+
+static int fp_cf_load(struct fp_cf *c)
+{
+#define FP(f, name) (*(void **)&c->f = dlsym(RTLD_DEFAULT, name))
+	if (!(FP(tid, "CFGetTypeID") && FP(strid, "CFStringGetTypeID") && FP(numid, "CFNumberGetTypeID") &&
+	      FP(boolid, "CFBooleanGetTypeID") && FP(dataid, "CFDataGetTypeID") && FP(arrid, "CFArrayGetTypeID") &&
+	      FP(dictid, "CFDictionaryGetTypeID") && FP(cstr, "CFStringGetCStringPtr") &&
+	      /* these two are macros for the CFL names in CF-lite's header */
+	      (FP(isfloat, "CFLNumberIsFloatType") || FP(isfloat, "CFNumberIsFloatType")) &&
+	      (FP(numsize, "CFLNumberGetByteSize") || FP(numsize, "CFNumberGetByteSize")) && FP(num, "CFNumberGetValue") && FP(datalen, "CFDataGetLength") &&
+	      FP(dataptr, "CFDataGetBytePtr") && FP(arrn, "CFArrayGetCount") && FP(arrat, "CFArrayGetValueAtIndex") &&
+	      FP(dictn, "CFDictionaryGetCount") && FP(dictkv, "CFDictionaryGetKeysAndValues") && FP(yes, "kCFLBooleanTrue")))
+		return 0;
+#undef FP
+	c->t_str = c->strid(), c->t_num = c->numid(), c->t_bool = c->boolid();
+	c->t_data = c->dataid(), c->t_arr = c->arrid(), c->t_dict = c->dictid();
+	return 1;
+}
+/* room for add more elements behind n; 0 = no memory or too big */
+static int fp_room(void *pp, uint32_t *cap, uint32_t n, uint64_t add, size_t size)
+{
+	uint64_t want = (uint64_t)n + add;
+	if (want <= *cap) return 1;
+	if (want > FP_MAX) return 0;
+	want += want / 2 + 256;
+	void *p;
+	memcpy(&p, pp, sizeof p);
+	if (!(p = realloc(p, (size_t)want * size))) return 0;
+	memcpy(pp, &p, sizeof p);
+	*cap = (uint32_t)want;
+	return 1;
+}
+static uint8_t *fp_be(uint8_t *p, uint64_t v, int bytes)
+{
+	for (int i = bytes - 1; i >= 0; i--) *p++ = (uint8_t)(v >> (8 * i));
+	return p;
+}
+static int fp_width(uint64_t v) { return v <= 0xff ? 1 : v <= 0xffff ? 2 : v <= 0xffffffffu ? 4 : 8; }
+static uint8_t *fp_int(uint8_t *p, uint64_t v)
+{
+	int w = fp_width(v);
+	*p++ = (uint8_t)(0x10 | (w == 1 ? 0 : w == 2 ? 1 : w == 4 ? 2 : 3));
+	return fp_be(p, v, w);
+}
+static uint8_t *fp_head(uint8_t *p, int kind, uint64_t n)
+{
+	*p++ = (uint8_t)(kind | (n < 15 ? n : 15));
+	return n < 15 ? p : fp_int(p, n);
+}
+/* UTF-8 -> UTF-16BE; the number of units, -1 for bad UTF-8. out may be NULL to count only. */
+static long fp_utf16(const uint8_t *s, uint8_t *out)
+{
+	long n = 0;
+	while (*s) {
+		uint32_t c = *s++;
+		int more = c < 0x80 ? 0 : (c >> 5) == 6 ? 1 : (c >> 4) == 14 ? 2 : (c >> 3) == 30 ? 3 : -1;
+		if (more < 0) return -1;
+		if (more) c &= 0x3fu >> more;
+		for (int i = 0; i < more; i++, s++) {
+			if ((*s & 0xc0) != 0x80) return -1;
+			c = c << 6 | (*s & 0x3f);
+		}
+		if (c > 0x10ffff || (c >= 0xd800 && c < 0xe000)) return -1;
+		if (c >= 0x10000) {
+			if (out) out = fp_be(fp_be(out, 0xd800 + ((c - 0x10000) >> 10), 2), 0xdc00 + ((c - 0x10000) & 0x3ff), 2);
+			n += 2;
+		} else {
+			if (out) out = fp_be(out, c, 2);
+			n++;
+		}
+	}
+	return n;
+}
+static uint32_t fp_hash(const uint8_t *p, uint32_t n)
+{
+	uint32_t h = 2166136261u;
+	while (n--) h = (h ^ *p++) * 16777619u;
+	return h ^ h >> 15;
+}
+static int fp_rehash(struct fp *f)
+{
+	uint32_t n = f->nslot ? f->nslot * 2 : 4096, *s = calloc(n, sizeof *s);
+	if (!s) return 0;
+	for (uint32_t i = 0; i < f->nslot; i++) {
+		if (!f->slot[i]) continue;
+		const struct fp_obj *o = &f->obj[f->slot[i] - 1];
+		uint32_t h = fp_hash(f->leaf + o->at, o->n) & (n - 1);
+		while (s[h]) h = (h + 1) & (n - 1);
+		s[h] = f->slot[i];
+	}
+	free(f->slot);
+	f->slot = s, f->nslot = n;
+	return 1;
+}
+/* the leaf just encoded at leaf[nleaf .. end): its object, or that of an equal earlier one */
+static uint32_t fp_leaf(struct fp *f, const uint8_t *end)
+{
+	uint32_t n = (uint32_t)(end - (f->leaf + f->nleaf));
+	if (f->used * 2 >= f->nslot && !fp_rehash(f)) return FP_BAD;
+	uint32_t h = fp_hash(f->leaf + f->nleaf, n) & (f->nslot - 1);
+	for (; f->slot[h]; h = (h + 1) & (f->nslot - 1)) {
+		const struct fp_obj *o = &f->obj[f->slot[h] - 1];
+		if (o->n == n && memcmp(f->leaf + o->at, f->leaf + f->nleaf, n) == 0) return f->slot[h] - 1;
+	}
+	if (!fp_room(&f->obj, &f->cobj, f->nobj, 1, sizeof *f->obj)) return FP_BAD;
+	f->obj[f->nobj] = (struct fp_obj){f->nleaf, n, 0};
+	f->nleaf += n, f->used++;
+	return (f->slot[h] = ++f->nobj) - 1;
+}
+/* adds v and everything in it; its object number or FP_BAD */
+static uint32_t fp_add(struct fp *f, const void *v, int depth)
+{
+	const struct fp_cf *c = f->cf;
+	if (!v || depth > 32 || !fp_room(&f->leaf, &f->cleaf, f->nleaf, 32, 1)) return FP_BAD;
+	unsigned long t = c->tid(v);
+	uint8_t *p = f->leaf + f->nleaf;
+	if (t == c->t_str) {
+		const char *s = c->cstr(v, 0x08000100);
+		if (!s) return FP_BAD;
+		size_t n = strlen(s), i = 0;
+		if (n > FP_MAX / 4 || !fp_room(&f->leaf, &f->cleaf, f->nleaf, 2 * n + 16, 1)) return FP_BAD;
+		p = f->leaf + f->nleaf;
+		while (i < n && !(s[i] & 0x80)) i++;
+		if (i == n) {
+			p = fp_head(p, 0x50, n);
+			memcpy(p, s, n);
+			return fp_leaf(f, p + n);
+		}
+		long u = fp_utf16((const uint8_t *)s, NULL);
+		if (u < 0) return FP_BAD;
+		p = fp_head(p, 0x60, (uint64_t)u);
+		fp_utf16((const uint8_t *)s, p);
+		return fp_leaf(f, p + 2 * u);
+	}
+	if (t == c->t_bool) {
+		*p++ = v == *c->yes ? 0x09 : 0x08;
+		return fp_leaf(f, p);
+	}
+	if (t == c->t_num) {
+		long size = c->numsize(v);
+		if (size > 8) return FP_BAD;
+		if (c->isfloat(v)) {
+			union { float f; uint32_t u; } f4;
+			union { double d; uint64_t u; } f8;
+			if (size <= 4) {
+				if (!c->num(v, 5 /* Float32 */, &f4)) return FP_BAD;
+				*p++ = 0x22, p = fp_be(p, f4.u, 4);
+			} else {
+				if (!c->num(v, 6 /* Float64 */, &f8)) return FP_BAD;
+				*p++ = 0x23, p = fp_be(p, f8.u, 8);
+			}
+			return fp_leaf(f, p);
+		}
+		int64_t i;
+		if (!c->num(v, 4 /* SInt64 */, &i)) return FP_BAD;
+		return fp_leaf(f, fp_int(p, (uint64_t)i));
+	}
+	if (t == c->t_data) {
+		long n = c->datalen(v);
+		if (n < 0 || !fp_room(&f->leaf, &f->cleaf, f->nleaf, (uint64_t)n + 16, 1)) return FP_BAD;
+		p = fp_head(f->leaf + f->nleaf, 0x40, (uint64_t)n);
+		if (n) memcpy(p, c->dataptr(v), (size_t)n);
+		return fp_leaf(f, p + n);
+	}
+	int dict = t == c->t_dict;
+	if (!dict && t != c->t_arr) return FP_BAD;
+	long n = dict ? c->dictn(v) : c->arrn(v);
+	uint64_t refs = (uint64_t)n * (dict ? 2 : 1);
+	if (n < 0 || refs > FP_MAX || !fp_room(&f->ref, &f->cref, f->nref, refs, sizeof *f->ref) ||
+	    !fp_room(&f->obj, &f->cobj, f->nobj, 1, sizeof *f->obj))
+		return FP_BAD;
+	uint32_t me = f->nobj++, at = f->nref;
+	f->obj[me] = (struct fp_obj){at, (uint32_t)n, dict ? 0xD0 : 0xA0};
+	f->nref += (uint32_t)refs;
+	const void **kv = NULL;
+	if (dict && n) {
+		if (!(kv = malloc((size_t)refs * sizeof *kv))) return FP_BAD;
+		c->dictkv(v, kv, kv + n);
+	}
+	for (uint32_t i = 0; i < refs; i++) {
+		uint32_t r = fp_add(f, dict ? kv[i] : c->arrat(v, (long)i), depth + 1);
+		if (r == FP_BAD) {
+			free(kv);
+			return FP_BAD;
+		}
+		f->ref[at + i] = r;
+	}
+	free(kv);
+	return me;
+}
+/* the malloc'd binary plist of v, or NULL */
+static uint8_t *fp_write(const struct fp_cf *cf, const void *v, size_t *size, uint32_t *objects)
+{
+	struct fp f = {.cf = cf};
+	uint8_t *out = NULL;
+	if (fp_add(&f, v, 0) == 0) {	/* a container: the root is object 0 */
+		int rw = fp_width(f.nobj);
+		uint64_t body = 8 + (uint64_t)f.nleaf + (uint64_t)f.nref * (unsigned)rw + (uint64_t)f.nobj * 10;	/* 10: longest head */
+		uint32_t *off = malloc(f.nobj * sizeof *off);
+		out = off ? malloc((size_t)(body + (uint64_t)f.nobj * 4 + 32)) : NULL;
+		if (out) {
+			uint8_t *p = out;
+			memcpy(p, "bplist00", 8), p += 8;
+			for (uint32_t i = 0; i < f.nobj; i++) {
+				const struct fp_obj *o = &f.obj[i];
+				off[i] = (uint32_t)(p - out);
+				if (!o->kind) {
+					memcpy(p, f.leaf + o->at, o->n), p += o->n;
+					continue;
+				}
+				p = fp_head(p, o->kind, o->n);
+				for (uint32_t k = 0, n = o->n * (o->kind == 0xD0 ? 2 : 1); k < n; k++) p = fp_be(p, f.ref[o->at + k], rw);
+			}
+			uint64_t table = (uint64_t)(p - out);
+			int ow = fp_width(table);
+			for (uint32_t i = 0; i < f.nobj; i++) p = fp_be(p, off[i], ow);
+			memset(p, 0, 6), p += 6;
+			*p++ = (uint8_t)ow, *p++ = (uint8_t)rw;
+			p = fp_be(fp_be(fp_be(p, f.nobj, 8), 0, 8), table, 8);
+			*size = (size_t)(p - out), *objects = f.nobj;
+		}
+		free(off);
+	}
+	free(f.obj), free(f.leaf), free(f.ref), free(f.slot);
+	return out;
+}
+static uint8_t *fp_info(const void *plist, size_t *size)
+{
+	static int said;
+	struct fp_cf cf;
+	uint32_t objects = 0;
+	double t = mono_ms();
+	int have = fp_cf_load(&cf);
+	uint8_t *p = have && cf.tid(plist) == cf.t_dict ? fp_write(&cf, plist, size, &objects) : NULL;
+	if (said < 6) {
+		said++;
+		if (p) L("vehicle state: /info written in %.1f ms (%zu bytes, %u objects)", mono_ms() - t, *size, objects);
+		else L("vehicle state: /info left to CoreUtils' plist writer (%s)", have ? "not writable here" : "functions missing");
+	}
+	return p;
+}
+/* libAirPlay's reply goes through one of these three (the public SDK: the first), all in CoreUtils */
+EXPORT const void *CFBinaryPlistV0Create(const void *plist, size_t *size, int32_t *err)
+{
+	static const void *(*real)(const void *, size_t *, int32_t *);
+	if (plist && plist == g_vs_info && size) {
+		uint8_t *p = fp_info(plist, size);
+		if (p) {
+			if (err) *err = 0;
+			return p;
+		}
+	}
+	if (!real) real = (const void *(*)(const void *, size_t *, int32_t *))next("CFBinaryPlistV0Create");
+	if (real) return real(plist, size, err);
+	if (err) *err = ERR_PARAM;
+	return NULL;
+}
+static void *fp_data(const void *plist)
+{
+	void *(*mk)(void *, const void *, long) = (void *(*)(void *, const void *, long))dlsym(RTLD_DEFAULT, "CFDataCreate");
+	size_t n = 0;
+	uint8_t *p = mk ? fp_info(plist, &n) : NULL;
+	void *d = p ? mk(NULL, p, (long)n) : NULL;
+	free(p);
+	return d;
+}
+EXPORT void *CFBinaryPlistV0CreateData(const void *plist, int32_t *err)
+{
+	static void *(*real)(const void *, int32_t *);
+	void *d = plist && plist == g_vs_info ? fp_data(plist) : NULL;
+	if (d) {
+		if (err) *err = 0;
+		return d;
+	}
+	if (!real) real = (void *(*)(const void *, int32_t *))next("CFBinaryPlistV0CreateData");
+	if (real) return real(plist, err);
+	if (err) *err = ERR_PARAM;
+	return NULL;
+}
+EXPORT void *CFPropertyListCreateData(void *alloc, const void *plist, long format, unsigned long opts, void **err)
+{
+	static PlistDataFn real;
+	void *d = plist && plist == g_vs_info && format == 200 ? fp_data(plist) : NULL;
+	if (d) {
+		if (err) *err = NULL;
+		return d;
+	}
+	if (!real) real = (PlistDataFn)next("CFPropertyListCreateData");
+	return real ? real(alloc, plist, format, opts, err) : NULL;
+}
+
 /* /info gets VS_INFO's plist as vehicleStateProtocolInfo (left alone if the SDK ever has one).
  * When !ultra (Classic, Apps, Split-Screen Ultra step-down, or fallback for non-uiSync pairings),
  * strip "themeInfo", Cluster_Display content/notification accessories (3072/3328), and DBX variant
@@ -1167,6 +1491,7 @@ static void vs_info(void *info, int ultra, int rhd)
 		if (!said++) L("vehicle state: /info already has vehicleStateProtocolInfo - left as is");
 	} else {
 		set(info, k, plist);
+		g_vs_info = info;
 		static int added;
 		if (!added++) L("vehicle state: ON - vehicleStateProtocolInfo (%ld bytes, ultra=%d, rhd=%d) added to /info", (long)n, ultra, rhd);
 	}
