@@ -90,6 +90,7 @@ jobs:
           sh tests/boot-ids.sh
           sh tests/boot-wifi.sh
           sh tests/carplay-ie.sh
+          sh tests/ap-conf.sh
           sh tests/redact.sh
           sh tests/cpu-sample.sh
           sh tests/collect-logs.sh

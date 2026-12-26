@@ -608,23 +608,24 @@ carplay_ap_vendor_elems(){   # carplay_ap_vendor_elems <is_5g: 1|0>
   _cp_dd_len=$(( 3 + ${#_cp_sub} / 2 ))
   printf '6b03000a01dd%02x00a040%s\n' "$_cp_dd_len" "$_cp_sub"
 }
+# Keep an idle phone on the AP for a day. wpa_supplicant 2.5 knows this option only inside network={}: at the
+# top of the file it refuses the whole configuration and the AP never starts.
+ap_idle_opt(){ awk '/^[[:space:]]*ap_max_inactivity=/{next} 1; /^[[:space:]]*network=/{print "    ap_max_inactivity=86400"}'; }
 conf_24(){
   _ve24=$(carplay_ap_vendor_elems 0)
   if [ ! -d "$USB_WIFI" ] && [ -f "$OWNER_AP_CONF" ]; then
     { p2p_disabled_wanted && echo "p2p_disabled=1"
-      echo "ap_max_inactivity=86400"
       [ -n "$_ve24" ] && echo "ap_vendor_elements=$_ve24"
-      sed -e '/^p2p_disabled=/d' -e '/^ap_max_inactivity=/d' -e '/^ap_vendor_elements=/d' "$OWNER_AP_CONF"
-    } > "$R/wpa_ap.conf"
+      sed -e '/^p2p_disabled=/d' -e '/^ap_vendor_elements=/d' "$OWNER_AP_CONF"
+    } | ap_idle_opt > "$R/wpa_ap.conf"
     echo "$R/wpa_ap.conf"
     return
   fi
   refresh_vbt_name
   { p2p_disabled_wanted && echo "p2p_disabled=1"
-    echo "ap_max_inactivity=86400"
     [ -n "$_ve24" ] && echo "ap_vendor_elements=$_ve24"
     printf 'ctrl_interface=%s\nap_scan=2\nnetwork={\n    ssid="%s"\n    mode=2\n    frequency=2437\n    key_mgmt=WPA-PSK\n    proto=RSN\n    pairwise=CCMP\n    psk="%s"\n}\n' "$WPA_CTRL" "$SSID" "$PSK"
-  } > "$R/wpa_ap.conf"
+  } | ap_idle_opt > "$R/wpa_ap.conf"
   echo "$R/wpa_ap.conf"
 }
 # The same network on 5 GHz frequency $1. Variant $2:
@@ -653,13 +654,12 @@ conf_5(){
   _ve5=$(carplay_ap_vendor_elems 1)
   { [ "${2:-}" = alt ] || echo "country=$AP_COUNTRY"
     p2p_disabled_wanted && echo "p2p_disabled=1"
-    echo "ap_max_inactivity=86400"
     [ -n "$_ve5" ] && echo "ap_vendor_elements=$_ve5"
     if ! no_vht_wanted; then
       echo "p2p_go_ht40=1"
       ht40_only_wanted || echo "p2p_go_vht=1"
     fi
-    sed -e '/^[[:space:]]*frequency=/d' -e '/^country=/d' -e '/^[[:space:]]*group=/d' -e '/^p2p_disabled=/d' -e '/^ap_max_inactivity=/d' -e '/^ap_vendor_elements=/d' -e '/^p2p_go_ht40=/d' -e '/^p2p_go_vht=/d' "$(conf_24)" |
+    sed -e '/^[[:space:]]*frequency=/d' -e '/^country=/d' -e '/^[[:space:]]*group=/d' -e '/^p2p_disabled=/d' -e '/^ap_vendor_elements=/d' -e '/^p2p_go_ht40=/d' -e '/^p2p_go_vht=/d' "$(conf_24)" |
       if [ "${2:-}" = alt ]; then sed -e 's/^ap_scan=.*/ap_scan=1/'; else cat; fi |
       AWK_F="$1" AWK_G="${2:-}" awk '1; /^[[:space:]]*mode=2/{print "    frequency=" ENVIRON["AWK_F"]}
                                     /^[[:space:]]*pairwise=/{ if (ENVIRON["AWK_G"] == "alt") print "    group=CCMP" }'
@@ -829,7 +829,7 @@ ap_start(){
   ip link set wlan0 up 2>/dev/null
   if grep -q '^[[:space:]]*frequency=5' "$c" 2>/dev/null; then apply_wl_ap_pre 1; else apply_wl_ap_pre 0; fi
   ip link set wlan0 up 2>/dev/null
-  /usr/sbin/wpa_supplicant -B -i wlan0 -c "$c" 2>&1 | tail -2
+  /usr/sbin/wpa_supplicant -B -i wlan0 -c "$c" 2>&1 | tail -8   # the reason comes before the last two lines
   ip addr show wlan0 2>/dev/null | grep -q 'inet 10.42.0.1/' || ip addr add 10.42.0.1/24 dev wlan0 2>/dev/null
 }
 
@@ -2200,10 +2200,9 @@ ap_up_saved(){
   fi
   [ "$c" = "$R/5g-wpa_ap.conf" ] && _ve_is5=1 || _ve_is5=0
   _ves=$(carplay_ap_vendor_elems "$_ve_is5")
-  { echo "ap_max_inactivity=86400"
-    [ -n "$_ves" ] && echo "ap_vendor_elements=$_ves"
-    sed -e '/^ap_max_inactivity=/d' -e '/^ap_vendor_elements=/d' "$c"
-  } > "$c.ve" && mv -f "$c.ve" "$c"
+  { [ -n "$_ves" ] && echo "ap_vendor_elements=$_ves"
+    sed -e '/^ap_vendor_elements=/d' "$c"
+  } | ap_idle_opt > "$c.ve" && mv -f "$c.ve" "$c"
   if [ "$c" = "$R/5g-wpa_ap.conf" ]; then
     if no_vht_wanted; then
       sed -e '/^p2p_go_ht40=/d' -e '/^p2p_go_vht=/d' "$c" > "$c.bw" && mv -f "$c.bw" "$c"

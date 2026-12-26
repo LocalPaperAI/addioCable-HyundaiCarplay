@@ -24,7 +24,7 @@ mkdir -p "$OM/iap2" "$R" "$B"
 
 for fn in vbt_name vbt_custom_name vbt_model_ssid refresh_vbt_name \
           p2p_disabled_wanted band_24_wanted no_vht_wanted ht40_only_wanted \
-          cpie_wanted cpie_str_hex carplay_ie_meta carplay_ie_subtlvs carplay_ap_vendor_elems \
+          ap_idle_opt cpie_wanted cpie_str_hex carplay_ie_meta carplay_ie_subtlvs carplay_ap_vendor_elems \
           conf_24 conf_5 wireless_mode ap_up_saved chanim_apply; do
   awk -v n="$fn" 'index($0, n "(){") == 1 { on = 1 } on { print } on && /^}/ { exit }' "$SRC"
 done > "$TMP/fns.sh"
@@ -169,7 +169,7 @@ rm -f "$OM/iap2/no_cpie"
 echo "mode=aa" > "$OM/iap2/mode.conf"
 c5_aa=$(conf_5 5745 owner)
 grep -q '^ap_vendor_elements=6b03000a01$' "$c5_aa" || fail "mode=aa should emit 802.11u vehicular IE (6b03000a01) without Apple CarPlay 00a040 IE: $(grep '^ap_vendor_elements=' "$c5_aa" || true)"
-grep -q '^ap_max_inactivity=86400$' "$c5_aa" || fail "missing ap_max_inactivity=86400 in 5g-wpa_ap.conf"
+grep -q '^    ap_max_inactivity=86400$' "$c5_aa" || fail "missing ap_max_inactivity=86400 in 5g-wpa_ap.conf"
 rm -f "$OM/iap2/mode.conf"
 
 echo "carplay-ie: ok"

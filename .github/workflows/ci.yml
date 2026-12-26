@@ -72,6 +72,7 @@ jobs:
           sh tests/boot-wifi.sh
           sh tests/boot-trial.sh
           sh tests/carplay-ie.sh
+          sh tests/ap-conf.sh
           sh tests/split-coldboot.sh
           sh tests/ultra-keepalive.sh
 
