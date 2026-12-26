@@ -4,6 +4,39 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.60 — 2026-12-26 — Fix CarPlay `Apps` Mode Black Screen with Square Corners, Self-Healing Wireless Android Auto Audio Cushion, Bridge & Climate Hardening, and `IONIQ Tools v2.8.31` (`#90`, `#61`, `#86`, `#87`, `#88`, `#89`, `ioniqApp#37`, `ioniqApp#36`, `ioniqApp#24`)
+
+- **Fixes CarPlay screen staying black when CarPlay Style is set to `Apps` ("Ultra Light") while Square Corners is enabled (`#90`, reported with diagnostic logs by `@MMMZZZZ`):**
+  - **What happened:** In `v1.2.49` (`#75`), we discovered that Apple's `44C9FA31EC` Automaker-themed CarPlay UI freezes after video stream setup (`[AirPlay] ### Idle for 50 seconds`) whenever `cornerMasks: true` is sent without a `safeArea` dictionary. However, `v1.2.49` only disabled Square Corners for full dual-display `Ultra` mode — leaving single-display **`Apps` mode** (and `Ultra` when stepped down by Hyundai `1280×720` Split-Screen), which *also* runs under `44C9FA31EC`, sending `cornerMasks: true` with no `safeArea`.
+  - **How it is fixed:** `libcpaac.so` now automatically keeps `cornerMasks: false` and guarantees a full `safeArea` dictionary on the display entry across **all** `44C9FA31EC` sessions (`Ultra`, `Apps`, and `Ultra` Split-Screen step-down), while preserving Square Corners in `Classic` mode. Rapid-teardown backoff (`cpaac.ultra.backoff`) is also synchronized across `Apps` mode in `libcpaac.so`, `iap2bt`, and `iap2vs`.
+- **Self-healing 1.2-second audio buffer recovery for Wireless Android Auto (`#61`, reported by `@Neekaulth`):**
+  - **What happened:** Gen5W_L's stock `libAAPMediaFramework.so` leaves its internal `AudioPlayer` GStreamer `GstQueue` at a 1.0 s cap and keeps the pipeline in `PLAYING` across Spotify pauses and 500 ms track-skip silence gaps — permanently draining both `GstQueue` and the 120 ms ALSA `aa_mixer` ringbuffer down to **0 ms of cushion** for the rest of the drive, so every 150–600 ms Android background Wi-Fi scan caused an audible micro-stutter.
+  - **How it is fixed:** `aawireless.c` now widens `AudioPlayer`'s `GstQueue` to 2 MB (`max-size-buffers=0`, `max-size-time=0`) and hooks `GstQueue`'s `"underrun"` signal + `AudioPlayer::dequeueEncodedFrame` on the 48 kHz stereo media channel to automatically rebuild a 28-frame (~1.20 s) Wi-Fi cushion after every pause, track skip, or deep Wi-Fi scan (with an instant 350 ms tail flush on pause and zero added latency on 16 kHz Google Maps voice guidance). Also emits the IEEE 802.11u Vehicular Interworking IE (`6b03000a01`) in Android-Auto-only mode and raises `ap_max_inactivity=86400`.
+- **Lock-free CarPlay audio callback hot path (`#86`, contributed by `@Adrixop95`):**
+  - Keeps the real-time ALSA/AirPlay audio thread completely off mutexes held during tunnel socket sends or configuration file reads, preventing priority-inversion audio hiccups.
+- **Full Wi-Fi join budget, `vbtd` restart recovery & short-drive boot-trial protection (`#87`, contributed by `@Adrixop95`):**
+  - Preserves the full Wi-Fi join window for phones connecting after Bluetooth bootstrap, automatically retries when `vbtd` restarts, and ensures short drives or quick power cuts before the head unit settles never count as failed boot trials.
+- **Accurate Hyundai Inster (`2D`) climate profile sync & single-pulse `AUTO` (`#88`, contributed by `@Adrixop95`):**
+  - Keeps `iap2vs` 2D climate controls aligned with the detected vehicle profile and sends a single clean `AUTO` button press instead of double-toggling.
+- **Stricter EUI-64 MAC-derived IPv6 redaction & accurate USB `"Logs Ready"` pop-ups (`#89`, contributed by `@Adrixop95`):**
+  - Masks link-local IPv6 addresses derived from hardware MACs in exported diagnostic logs and shows the `"Logs Ready"` popup only when a non-empty bug report was written to the USB stick.
+- **Bundles [`IONIQ Tools v2.8.31`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.31)** in all `IONIQ-AIO-USB-*.zip` All-in-One packages:
+  - Short-drive boot-guard resilience (`ioniqApp#37`), instant zero-delay Wi-Fi hardware detection & localized notice on Wi-Fi-less Kia EV6 units (`ioniqApp#36`), Smart Vent-Only `26.5 °C` `TMU11` hold escalation to keep A/C off when the parked cabin is warmer than `17.5 °C` (`ioniqApp#24`), and atomic `cpaac.vspi` staging.
+
+<details>
+<summary>Technical details</summary>
+
+- `vendor/cpaac.c`, `third_party/ioniq5-mods/iap2-bridge/src/main.rs`, `build/iap2-bridge/iap2vs.rs` (`#90`):
+  - Adds `APPS_FLAG` (`/run/iap2bt/cpaac.apps`) and `apps_effective()` (`vs_effective() && !ultra_backoff_active() && (access(APPS_FLAG, R_OK) == 0 || (ultra_on() && ultra_split_stepdown()))`), skips `corners_apply()` (`cornerMasks = false`) whenever `ultra_effective() || apps_effective()`, always emits `safeArea` in `dock_info()` when `vs != 0` (`!has_cm || vs`), defaults `edge = 0` in `AirPlayCopyServerInfo()` when `edge < 0 && apps_effective()`, tracks `g_setup_was_ultra = ultra || apps`, honors `!cpaac.ultra.backoff` for `cpaac.apps` in `main.rs` (`current_ultra_theme`) and `iap2vs.rs` (`raw_apps_configured`), and fixes `uint8_t (*num)(const void *, long, void *)` in `struct fp_cf` / `struct cfl` to match `libCoreUtils.so` `CFNumberGetValue`'s `sete al` return ABI.
+- `vendor/aawireless.c`, `templates/iap2_bridge.sh.in`, `tests/carplay-ie.sh` (`#61`):
+  - In `aaw_hook_ap_startPipeline()`, configures `AudioPlayer` `GstQueue` (`+0x108`) with `max-size-bytes=2097152, max-size-buffers=0, max-size-time=0` (leaving `min-threshold-bytes=0` to avoid `gst_queue_is_empty` deadlock) and connects `GstQueue`'s `"underrun"` signal on 48 kHz 2-ch Media `AudioPlayer`s (`+0x08 == 48000`, `+0x0c == 2`).
+  - Binds `_ZN11AudioPlayer19dequeueEncodedFrameERNSt6vectorIhSaIhEEE` in `libAAPMediaFramework.so`'s GOT (`aaw_hook_ap_dequeueEncodedFrame`) to accumulate `rebuf_frames = 28` (`~1.20 s`, configurable via `rebuf_frames=` in `aa_audio.conf` / `/run/iap2bt/aa.audio`) under `m_frameListMutex` (`+0x18`) after any `GstQueue` underrun, with immediate EOS/stop/teardown bypass (`+0xe8`, `+0xe9`, `+0xea`, `+0x128`, `+0x13b`, `+0x175`, front node `+0x28`), 350 ms stagnant-queue flush on pause, and slot cleanup on `GST_STATE_NULL`/`READY`.
+  - Emits `ap_vendor_elements=6b03000a01` (IEEE 802.11u Vehicular Interworking IE without `00:A0:40`) in `mode=aa` unless `no_cpie` is set, and sets `ap_max_inactivity=86400` across `conf_24`, `conf_5`, and `ap_up_saved`.
+- Merged PRs `#86`, `#87`, `#88`, `#89` (`@Adrixop95`) and bumped `IONIQAPP_REF` to `b2046c9bb8dce2b695c9b287e5088d1c800c47d0` (`v2.8.31`).
+</details>
+
+---
+
 ## v1.2.59 — 2026-12-26 — Spanish (`Español`) Language Support & `IONIQ Tools v2.8.30` (`ioniqApp#34`)
 
 - **Spanish (`Español`) language support across CarPlay & `IONIQ Tools v2.8.30` (`ioniqApp#34`, contributed by `@zako-devops`):**

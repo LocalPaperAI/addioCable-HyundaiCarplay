@@ -525,9 +525,13 @@ band_24_wanted(){ [ -f "$OM/iap2/band_24" ] && return 0; for m in $(usb_mounts);
 # and triggers periodic ~2.2-4.2 s full-band off-channel Wi-Fi positioning/roam scans every ~65-75 s
 # while navigating in Google Maps, draining the 830 ms AirPlay audio buffer (#34).
 # Opt-out: $OM/iap2/no_cpie or USB iap2_no_cpie; omitted automatically in Android-Auto-only mode.
-cpie_wanted(){
+vehicular_ie_wanted(){
   [ -f "$OM/iap2/no_cpie" ] && return 1
   for m in $(usb_mounts); do [ -f "$m/iap2_no_cpie" ] && return 1; done
+  return 0
+}
+cpie_wanted(){
+  vehicular_ie_wanted || return 1
   case "$(wireless_mode)" in aa) return 1 ;; esac
   return 0
 }
@@ -595,8 +599,12 @@ carplay_ie_subtlvs(){   # carplay_ie_subtlvs <is_5g: 1|0>
   printf '%s\n' "$_cp_out"
 }
 carplay_ap_vendor_elems(){   # carplay_ap_vendor_elems <is_5g: 1|0>
+  vehicular_ie_wanted || return 0
   _cp_sub=$(carplay_ie_subtlvs "${1:-0}")
-  [ -n "$_cp_sub" ] || return 0
+  if [ -z "$_cp_sub" ]; then
+    printf '6b03000a01\n'
+    return 0
+  fi
   _cp_dd_len=$(( 3 + ${#_cp_sub} / 2 ))
   printf '6b03000a01dd%02x00a040%s\n' "$_cp_dd_len" "$_cp_sub"
 }
@@ -604,14 +612,16 @@ conf_24(){
   _ve24=$(carplay_ap_vendor_elems 0)
   if [ ! -d "$USB_WIFI" ] && [ -f "$OWNER_AP_CONF" ]; then
     { p2p_disabled_wanted && echo "p2p_disabled=1"
+      echo "ap_max_inactivity=86400"
       [ -n "$_ve24" ] && echo "ap_vendor_elements=$_ve24"
-      sed -e '/^p2p_disabled=/d' -e '/^ap_vendor_elements=/d' "$OWNER_AP_CONF"
+      sed -e '/^p2p_disabled=/d' -e '/^ap_max_inactivity=/d' -e '/^ap_vendor_elements=/d' "$OWNER_AP_CONF"
     } > "$R/wpa_ap.conf"
     echo "$R/wpa_ap.conf"
     return
   fi
   refresh_vbt_name
   { p2p_disabled_wanted && echo "p2p_disabled=1"
+    echo "ap_max_inactivity=86400"
     [ -n "$_ve24" ] && echo "ap_vendor_elements=$_ve24"
     printf 'ctrl_interface=%s\nap_scan=2\nnetwork={\n    ssid="%s"\n    mode=2\n    frequency=2437\n    key_mgmt=WPA-PSK\n    proto=RSN\n    pairwise=CCMP\n    psk="%s"\n}\n' "$WPA_CTRL" "$SSID" "$PSK"
   } > "$R/wpa_ap.conf"
@@ -643,12 +653,13 @@ conf_5(){
   _ve5=$(carplay_ap_vendor_elems 1)
   { [ "${2:-}" = alt ] || echo "country=$AP_COUNTRY"
     p2p_disabled_wanted && echo "p2p_disabled=1"
+    echo "ap_max_inactivity=86400"
     [ -n "$_ve5" ] && echo "ap_vendor_elements=$_ve5"
     if ! no_vht_wanted; then
       echo "p2p_go_ht40=1"
       ht40_only_wanted || echo "p2p_go_vht=1"
     fi
-    sed -e '/^[[:space:]]*frequency=/d' -e '/^country=/d' -e '/^[[:space:]]*group=/d' -e '/^p2p_disabled=/d' -e '/^ap_vendor_elements=/d' -e '/^p2p_go_ht40=/d' -e '/^p2p_go_vht=/d' "$(conf_24)" |
+    sed -e '/^[[:space:]]*frequency=/d' -e '/^country=/d' -e '/^[[:space:]]*group=/d' -e '/^p2p_disabled=/d' -e '/^ap_max_inactivity=/d' -e '/^ap_vendor_elements=/d' -e '/^p2p_go_ht40=/d' -e '/^p2p_go_vht=/d' "$(conf_24)" |
       if [ "${2:-}" = alt ]; then sed -e 's/^ap_scan=.*/ap_scan=1/'; else cat; fi |
       AWK_F="$1" AWK_G="${2:-}" awk '1; /^[[:space:]]*mode=2/{print "    frequency=" ENVIRON["AWK_F"]}
                                     /^[[:space:]]*pairwise=/{ if (ENVIRON["AWK_G"] == "alt") print "    group=CCMP" }'
@@ -2189,8 +2200,9 @@ ap_up_saved(){
   fi
   [ "$c" = "$R/5g-wpa_ap.conf" ] && _ve_is5=1 || _ve_is5=0
   _ves=$(carplay_ap_vendor_elems "$_ve_is5")
-  { [ -n "$_ves" ] && echo "ap_vendor_elements=$_ves"
-    sed -e '/^ap_vendor_elements=/d' "$c"
+  { echo "ap_max_inactivity=86400"
+    [ -n "$_ves" ] && echo "ap_vendor_elements=$_ves"
+    sed -e '/^ap_max_inactivity=/d' -e '/^ap_vendor_elements=/d' "$c"
   } > "$c.ve" && mv -f "$c.ve" "$c"
   if [ "$c" = "$R/5g-wpa_ap.conf" ]; then
     if no_vht_wanted; then

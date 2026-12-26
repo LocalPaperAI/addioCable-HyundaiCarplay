@@ -277,7 +277,8 @@ fn raw_apps_configured() -> bool {
         return false;
     }
     if Path::new("/run/iap2bt").is_dir() && Path::new("/run/iap2bt/cpaac.ids").exists() {
-        return Path::new("/run/iap2bt/cpaac.apps").exists();
+        return Path::new("/run/iap2bt/cpaac.apps").exists()
+            && !Path::new("/run/iap2bt/cpaac.ultra.backoff").exists();
     }
     Path::new("/rw_data/om/iap2/vs_apps").exists()
 }

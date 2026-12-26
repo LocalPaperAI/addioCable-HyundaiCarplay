@@ -168,7 +168,8 @@ rm -f "$OM/iap2/no_cpie"
 
 echo "mode=aa" > "$OM/iap2/mode.conf"
 c5_aa=$(conf_5 5745 owner)
-! grep -q '^ap_vendor_elements=' "$c5_aa" || fail "mode=aa should omit CarPlay ap_vendor_elements"
+grep -q '^ap_vendor_elements=6b03000a01$' "$c5_aa" || fail "mode=aa should emit 802.11u vehicular IE (6b03000a01) without Apple CarPlay 00a040 IE: $(grep '^ap_vendor_elements=' "$c5_aa" || true)"
+grep -q '^ap_max_inactivity=86400$' "$c5_aa" || fail "missing ap_max_inactivity=86400 in 5g-wpa_ap.conf"
 rm -f "$OM/iap2/mode.conf"
 
 echo "carplay-ie: ok"

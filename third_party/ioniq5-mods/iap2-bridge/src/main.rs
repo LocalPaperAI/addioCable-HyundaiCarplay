@@ -378,10 +378,10 @@ fn ultra_backoff_present(shim_identity_path: &str) -> bool {
 ///                    on the standard CarPlay Home Screen (custom wallpapers, no persistent sidebar)
 fn current_ultra_theme(shim_identity_path: &str) -> Option<Theme> {
     let run_dir = ultra_run_dir(shim_identity_path);
-    let ultra_on =
-        run_dir.join("cpaac.ultra").exists() && !run_dir.join("cpaac.ultra.backoff").exists();
-    let theme_on = ultra_on || run_dir.join("cpaac.apps").exists();
-    if theme_on && run_dir.join("cpaac.vspi").exists() {
+    if run_dir.join("cpaac.ultra.backoff").exists() || !run_dir.join("cpaac.vspi").exists() {
+        return None;
+    }
+    if run_dir.join("cpaac.ultra").exists() || run_dir.join("cpaac.apps").exists() {
         Theme::parse(ULTRA_THEME_SPEC)
     } else {
         None
@@ -4681,6 +4681,9 @@ mod tests {
         std::fs::write(dir.join("cpaac.apps"), "").unwrap();
         let apps_theme = super::current_ultra_theme(pk_str).expect("Apps theme active");
         assert_eq!((apps_theme.id.as_str(), apps_theme.version, apps_theme.sdk_version.as_str()), ("44C9FA31EC", 985, "19.0"));
+        std::fs::write(dir.join("cpaac.ultra.backoff"), "").unwrap();
+        assert_eq!(super::current_ultra_theme(pk_str), None, "cpaac.ultra.backoff must also step cpaac.apps down to Classic");
+        std::fs::remove_file(dir.join("cpaac.ultra.backoff")).unwrap();
         std::fs::remove_file(dir.join("cpaac.vspi")).unwrap();
         assert_eq!(super::current_ultra_theme(pk_str), None, "cpaac.apps without cpaac.vspi must not advertise theme");
 

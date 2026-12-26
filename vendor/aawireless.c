@@ -80,6 +80,8 @@
 #define AAW_AUDIO_RUN_CONF        CPAAC_RUNDIR "/aa.audio"
 #define AAW_AUDIO_PERSIST_CONF    "/rw_data/om/iap2/aa_audio.conf"
 #define AAW_PREBUF_DEFAULT_FRAMES 36
+#define AAW_REBUF_DEFAULT_FRAMES  28
+#define AAW_REBUF_STALE_FLUSH_MS  350.0
 #define AAW_ALSABUF_DEFAULT_MS    500
 
 /* ---- Global state for QTimer / TCP / VideoSink / EV Sensor interposers ---- */
@@ -1831,24 +1833,39 @@ int _ZN9VideoSink25addSupportedConfigurationEiiiiiiii(
 
 /* ---- ELF GOT binder for liblinux-head-unit.so & libAAPMediaFramework.so ---- */
 typedef int  (*ApStartPipeFn)(void *);
+typedef uint8_t (*ApDeqEncFn)(void *, void *);
 typedef int  (*VpStartPipeFn)(void *);
 typedef int  (*GstSetStateFn)(void *, int);
 typedef void (*MfiQueueEosFn)(void *, int, long);
 typedef void (*GObjectSetFn)(void *, const char *, ...);
+typedef unsigned long (*GSignalConnectDataFn)(void *, const char *, void *, void *, void *, int);
 
 static ApStartPipeFn g_real_ap_start_pipe  = NULL;
+static ApDeqEncFn    g_real_ap_deq_enc     = NULL;
 static VpStartPipeFn g_real_vp_start_pipe  = NULL;
 static GstSetStateFn g_real_gst_set_state  = NULL;
 static MfiQueueEosFn g_real_mfi_queue_eos  = NULL;
 static GObjectSetFn  g_real_g_object_set   = NULL;
+static GSignalConnectDataFn g_real_g_signal_connect_data = NULL;
 
 typedef struct {
 	void *pipe;
 	int   playing;
 } AapPipeSlot;
 
+typedef struct {
+	void    *player;
+	void    *pipe;
+	void    *queue;
+	int      rebuf_armed;
+	size_t   last_qlen;
+	double   last_growth_ms;
+	unsigned rebuf_count;
+} AapRebufSlot;
+
 static pthread_mutex_t g_aap_gst_mu = PTHREAD_MUTEX_INITIALIZER;
-static AapPipeSlot g_aap_audio_pipes[4];
+static AapPipeSlot  g_aap_audio_pipes[4];
+static AapRebufSlot g_aap_rebuf_slots[4];
 
 static int aaw_gst_fix_enabled(void)
 {
@@ -1892,6 +1909,16 @@ static GObjectSetFn aaw_get_g_object_set(void)
 	return fn;
 }
 
+static GSignalConnectDataFn aaw_get_g_signal_connect_data(void)
+{
+	GSignalConnectDataFn fn = __atomic_load_n(&g_real_g_signal_connect_data, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (GSignalConnectDataFn)dlsym(RTLD_DEFAULT, "g_signal_connect_data");
+		if (fn) __atomic_store_n(&g_real_g_signal_connect_data, fn, __ATOMIC_RELEASE);
+	}
+	return fn;
+}
+
 static void aap_track_audio_pipe(void *pipe)
 {
 	if (!pipe) return;
@@ -1913,10 +1940,11 @@ static void aap_track_audio_pipe(void *pipe)
 	pthread_mutex_unlock(&g_aap_gst_mu);
 }
 
-static void aaw_read_audio_tuning(int *out_prebuf_frames, int *out_alsabuf_ms)
+static void aaw_read_audio_tuning(int *out_prebuf_frames, int *out_alsabuf_ms, int *out_rebuf_frames)
 {
 	int prebuf = AAW_PREBUF_DEFAULT_FRAMES;
 	int alsabuf = AAW_ALSABUF_DEFAULT_MS;
+	int rebuf = AAW_REBUF_DEFAULT_FRAMES;
 	const char * const paths[2] = { AAW_AUDIO_RUN_CONF, AAW_AUDIO_PERSIST_CONF };
 	for (int p = 0; p < 2; p++) {
 		FILE *f = fopen(paths[p], "r");
@@ -1938,6 +1966,8 @@ static void aaw_read_audio_tuning(int *out_prebuf_frames, int *out_alsabuf_ms)
 				prebuf = (int)val;
 			} else if (strcmp(k, "alsabuf_ms") == 0 && val >= 100L && val <= 1000L) {
 				alsabuf = (int)val;
+			} else if (strcmp(k, "rebuf_frames") == 0 && val >= 0L && val <= 120L) {
+				rebuf = (int)val;
 			}
 		}
 		fclose(f);
@@ -1945,13 +1975,75 @@ static void aaw_read_audio_tuning(int *out_prebuf_frames, int *out_alsabuf_ms)
 	}
 	if (out_prebuf_frames) *out_prebuf_frames = prebuf;
 	if (out_alsabuf_ms) *out_alsabuf_ms = alsabuf;
+	if (out_rebuf_frames) *out_rebuf_frames = rebuf;
 }
 
-/* Stock AudioPlayer::startPipeline (libAAPMediaFramework.so 0xb38d / 0xb4e9) caps appsrc `max-bytes`
- * at 200,000 B (~1.04 s of 48 kHz 16-bit stereo PCM) and leaves `alsasink` ([self+0x100]) at its
- * 200 ms default `buffer-time`. Widen appsrc `max-bytes` to 2,097,152 B (~10.9 s) and `alsasink`
- * `buffer-time` to 500 ms (configurable via `alsabuf_ms` in aa_audio.conf) so 2.0 s Wi-Fi 6E/7
- * tri-band background scans drain smoothly without ALSA ringbuffer underrun (#61). */
+static void aaw_on_audio_queue_underrun(void *queue, void *user_data)
+{
+	if (!queue || !user_data || !aaw_gst_fix_enabled()) return;
+	pthread_mutex_lock(&g_aap_gst_mu);
+	for (int i = 0; i < 4; i++) {
+		if (g_aap_rebuf_slots[i].player == user_data &&
+		    g_aap_rebuf_slots[i].queue == queue) {
+			if (!g_aap_rebuf_slots[i].rebuf_armed) {
+				g_aap_rebuf_slots[i].rebuf_armed = 1;
+				g_aap_rebuf_slots[i].last_qlen = 0;
+				g_aap_rebuf_slots[i].last_growth_ms = 0.0;
+			}
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_aap_gst_mu);
+}
+
+static void aap_register_media_rebuf(void *player, void *pipe, void *queue)
+{
+	if (!player || !pipe || !queue) return;
+	pthread_mutex_lock(&g_aap_gst_mu);
+	int slot = -1;
+	for (int i = 0; i < 4; i++) {
+		if (g_aap_rebuf_slots[i].player == player) {
+			slot = i;
+			break;
+		}
+		if (slot < 0 && g_aap_rebuf_slots[i].player == NULL) {
+			slot = i;
+		}
+	}
+	if (slot < 0) slot = 0;
+	g_aap_rebuf_slots[slot].player = player;
+	g_aap_rebuf_slots[slot].pipe = pipe;
+	g_aap_rebuf_slots[slot].queue = queue;
+	g_aap_rebuf_slots[slot].rebuf_armed = 1;
+	g_aap_rebuf_slots[slot].last_qlen = 0;
+	g_aap_rebuf_slots[slot].last_growth_ms = 0.0;
+	g_aap_rebuf_slots[slot].rebuf_count = 0;
+	pthread_mutex_unlock(&g_aap_gst_mu);
+}
+
+static void aap_clear_rebuf_for_pipe_locked(void *pipe)
+{
+	if (!pipe) return;
+	for (int i = 0; i < 4; i++) {
+		if (g_aap_rebuf_slots[i].pipe == pipe) {
+			memset(&g_aap_rebuf_slots[i], 0, sizeof(g_aap_rebuf_slots[i]));
+		}
+	}
+}
+
+/* Stock AudioPlayer::startPipeline (libAAPMediaFramework.so 0xb38d / 0xb424 / 0xb4e9):
+ *   1. Caps appsrc (+0xf8) `max-bytes` at 200,000 B (~1.04 s of 48 kHz 16-bit stereo PCM).
+ *   2. Leaves downstream GstQueue (+0x108) at its 1.0 s `max-size-time` / 200-buffer defaults, AND
+ *      keeps the pipeline in GST_STATE_PLAYING across Spotify pauses and 500 ms track-skip silence
+ *      gaps — draining GstQueue + aa_mixer (120 ms ALSA dmix cap) down to 0 ms permanently so every
+ *      subsequent 150-600 ms Android background Wi-Fi scan underruns (#61).
+ *   3. Note: GstQueue `min-threshold-bytes` MUST NOT be used (gst_queue_is_empty @ 0x2ddf0 never
+ *      clears `cur_min.bytes` except on EOS, deadlocking after the first drain).
+ * Fix: widen appsrc `max-bytes` and GstQueue `max-size-bytes` to 2,097,152 B (with `max-size-buffers=0`
+ * and `max-size-time=0`), widen `alsasink` `buffer-time` to 500 ms, and connect GstQueue's `"underrun"`
+ * signal on 48 kHz stereo Media AudioPlayer instances so `aaw_hook_ap_dequeueEncodedFrame` automatically
+ * rebuilds a 28-frame (~1.20 s) cushion in `m_frameList` (+0x70/+0x80) after any pause, track skip, or
+ * long Wi-Fi scan without affecting 16 kHz Google Maps voice prompts. */
 static int aaw_hook_ap_startPipeline(void *self)
 {
 	ApStartPipeFn fn = __atomic_load_n(&g_real_ap_start_pipe, __ATOMIC_ACQUIRE);
@@ -1969,26 +2061,159 @@ static int aaw_hook_ap_startPipeline(void *self)
 		void *pipe = *(void * const *)((const char *)self + 0xf0);
 		aap_track_audio_pipe(pipe);
 		if (aaw_gst_fix_enabled()) {
+			uint32_t sample_rate = *(const uint32_t *)((const char *)self + 0x08);
+			uint32_t num_channels = *(const uint32_t *)((const char *)self + 0x0c);
 			void *appsrc = *(void * const *)((const char *)self + 0xf8);
 			void *alsasink = *(void * const *)((const char *)self + 0x100);
+			void *aqueue = *(void * const *)((const char *)self + 0x108);
 			GObjectSetFn gset = aaw_get_g_object_set();
 			int alsabuf_ms = AAW_ALSABUF_DEFAULT_MS;
-			aaw_read_audio_tuning(NULL, &alsabuf_ms);
+			int rebuf_frames = AAW_REBUF_DEFAULT_FRAMES;
+			aaw_read_audio_tuning(NULL, &alsabuf_ms, &rebuf_frames);
 			if (appsrc != NULL && gset != NULL) {
 				gset(appsrc, "max-bytes", (uint64_t)2097152ULL, (const char *)NULL);
+			}
+			if (ptr_plausible(aqueue) && gset != NULL) {
+				gset(aqueue,
+				     "max-size-bytes", (unsigned int)2097152U,
+				     "max-size-buffers", (unsigned int)0U,
+				     "max-size-time", (uint64_t)0ULL,
+				     (const char *)NULL);
 			}
 			if (ptr_plausible(alsasink) && gset != NULL) {
 				int64_t buf_us = (int64_t)alsabuf_ms * 1000LL;
 				gset(alsasink, "buffer-time", buf_us, (const char *)NULL);
 			}
+			if (sample_rate == 48000u && num_channels == 2u &&
+			    pipe != NULL && ptr_plausible(aqueue) && rebuf_frames > 0) {
+				GSignalConnectDataFn gsig = aaw_get_g_signal_connect_data();
+				if (gsig != NULL) {
+					aap_register_media_rebuf(self, pipe, aqueue);
+					(void)gsig(aqueue, "underrun", (void *)aaw_on_audio_queue_underrun,
+						   self, NULL, 0);
+				}
+			}
 			static int logged = 0;
 			if (!__atomic_exchange_n(&logged, 1, __ATOMIC_ACQ_REL)) {
-				cpaac_log_ext("aaw-gst: widened AudioPlayer appsrc max-bytes 200000 -> 2097152 B + alsasink buffer-time -> %d ms",
-					      alsabuf_ms);
+				cpaac_log_ext("aaw-gst: widened AudioPlayer appsrc + GstQueue -> 2097152 B, alsasink buffer-time -> %d ms, Media underrun rebuf -> %d frames",
+					      alsabuf_ms, rebuf_frames);
 			}
 		}
 	}
 	return rc;
+}
+
+static uint8_t aaw_hook_ap_dequeueEncodedFrame(void *self, void *out_vec)
+{
+	ApDeqEncFn fn = __atomic_load_n(&g_real_ap_deq_enc, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (ApDeqEncFn)dlsym(RTLD_DEFAULT,
+			"_ZN11AudioPlayer19dequeueEncodedFrameERNSt6vectorIhSaIhEEE");
+		if (fn && !aaw_is_self_addr((const void *)fn)) {
+			__atomic_store_n(&g_real_ap_deq_enc, fn, __ATOMIC_RELEASE);
+		}
+	}
+	if (!fn || aaw_is_self_addr((const void *)fn)) return 0;
+	if (!ptr_plausible(self) || !aaw_gst_fix_enabled()) return fn(self, out_vec);
+
+	int armed = 0;
+	int slot_idx = -1;
+	pthread_mutex_lock(&g_aap_gst_mu);
+	for (int i = 0; i < 4; i++) {
+		if (g_aap_rebuf_slots[i].player == self) {
+			slot_idx = i;
+			armed = g_aap_rebuf_slots[i].rebuf_armed;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_aap_gst_mu);
+	if (!armed || slot_idx < 0) return fn(self, out_vec);
+
+	void **vt = aaw_vtv_audio_player();
+	if (!vt || *(void * const *)self != (void *)(vt + 2)) {
+		return fn(self, out_vec);
+	}
+
+	int rebuf_frames = AAW_REBUF_DEFAULT_FRAMES;
+	aaw_read_audio_tuning(NULL, NULL, &rebuf_frames);
+	uint8_t running = *(const uint8_t *)((const char *)self + 0xe8);
+	uint8_t stopping = *(const uint8_t *)((const char *)self + 0xe9);
+	uint8_t play_called = *(const uint8_t *)((const char *)self + 0xea);
+	void *main_loop = *(void * const *)((const char *)self + 0x128);
+	uint8_t eos_queued = *(const uint8_t *)((const char *)self + 0x13b);
+	uint8_t eos_frame_queued = *(const uint8_t *)((const char *)self + 0x175);
+
+	pthread_mutex_t *fl_mu = (pthread_mutex_t *)((char *)self + 0x18);
+	pthread_mutex_lock(fl_mu);
+	size_t qlen = *(const size_t *)((const char *)self + 0x80);
+	const void *list_hdr = (const void *)((const char *)self + 0x70);
+	const void *head = *(void * const *)list_hdr;
+	int front_is_eos = (qlen > 0 && ptr_plausible(head) && head != list_hdr &&
+			    *(const uint8_t *)((const char *)head + 0x28) != 0);
+	pthread_mutex_unlock(fl_mu);
+
+	if (rebuf_frames <= 0 || running == 0 || stopping != 0 || play_called == 0 ||
+	    main_loop == NULL || eos_queued != 0 || eos_frame_queued != 0 || front_is_eos) {
+		pthread_mutex_lock(&g_aap_gst_mu);
+		if (g_aap_rebuf_slots[slot_idx].player == self) {
+			g_aap_rebuf_slots[slot_idx].rebuf_armed = 0;
+			g_aap_rebuf_slots[slot_idx].last_qlen = 0;
+			g_aap_rebuf_slots[slot_idx].last_growth_ms = 0.0;
+		}
+		pthread_mutex_unlock(&g_aap_gst_mu);
+		return fn(self, out_vec);
+	}
+
+	if (qlen == 0) {
+		pthread_mutex_lock(&g_aap_gst_mu);
+		if (g_aap_rebuf_slots[slot_idx].player == self) {
+			g_aap_rebuf_slots[slot_idx].last_qlen = 0;
+			g_aap_rebuf_slots[slot_idx].last_growth_ms = 0.0;
+		}
+		pthread_mutex_unlock(&g_aap_gst_mu);
+		return 0;
+	}
+
+	double now_ms = aaw_mono_ms();
+	int ready_to_flush = 0;
+	int stale_flush = 0;
+	unsigned log_cnt = 0;
+	pthread_mutex_lock(&g_aap_gst_mu);
+	if (g_aap_rebuf_slots[slot_idx].player == self && g_aap_rebuf_slots[slot_idx].rebuf_armed) {
+		if (qlen >= (size_t)rebuf_frames) {
+			g_aap_rebuf_slots[slot_idx].rebuf_armed = 0;
+			g_aap_rebuf_slots[slot_idx].last_qlen = 0;
+			g_aap_rebuf_slots[slot_idx].last_growth_ms = 0.0;
+			log_cnt = ++g_aap_rebuf_slots[slot_idx].rebuf_count;
+			ready_to_flush = 1;
+		} else {
+			if (qlen != g_aap_rebuf_slots[slot_idx].last_qlen ||
+			    g_aap_rebuf_slots[slot_idx].last_growth_ms <= 0.0) {
+				g_aap_rebuf_slots[slot_idx].last_qlen = qlen;
+				g_aap_rebuf_slots[slot_idx].last_growth_ms = now_ms;
+			} else if ((now_ms - g_aap_rebuf_slots[slot_idx].last_growth_ms) >= AAW_REBUF_STALE_FLUSH_MS) {
+				/* Stream paused mid-accumulation: flush buffered tail cleanly; GstQueue's
+				 * subsequent "underrun" signal will re-arm cushion recovery for next resume. */
+				g_aap_rebuf_slots[slot_idx].rebuf_armed = 0;
+				g_aap_rebuf_slots[slot_idx].last_qlen = 0;
+				g_aap_rebuf_slots[slot_idx].last_growth_ms = 0.0;
+				ready_to_flush = 1;
+				stale_flush = 1;
+			}
+		}
+	} else {
+		ready_to_flush = 1;
+	}
+	pthread_mutex_unlock(&g_aap_gst_mu);
+
+	if (!ready_to_flush) {
+		return 0;
+	}
+	if (!stale_flush && log_cnt > 0 && (log_cnt <= 10u || (log_cnt % 25u) == 0u)) {
+		cpaac_log_ext("aaw-gst: rebuilt Media AudioPlayer Wi-Fi cushion (%zu/%d frames) after GstQueue underrun (#%u)",
+			      qlen, rebuf_frames, log_cnt);
+	}
+	return fn(self, out_vec);
 }
 
 static int aaw_hook_vp_startPipeline(void *self)
@@ -2043,6 +2268,9 @@ static int aaw_hook_gst_element_set_state(void *element, int state)
 				is_audio_pipe = 1;
 				if (state != 4 /* GST_STATE_PLAYING */) {
 					g_aap_audio_pipes[i].playing = 0;
+					if (state <= 2 /* GST_STATE_NULL / GST_STATE_READY */) {
+						aap_clear_rebuf_for_pipe_locked(element);
+					}
 				} else if (g_aap_audio_pipes[i].playing) {
 					already_playing = 1;
 				}
@@ -2364,7 +2592,7 @@ static void install_aap_audio_patches(void)
 	};
 
 	int prebuf_frames = AAW_PREBUF_DEFAULT_FRAMES;
-	aaw_read_audio_tuning(&prebuf_frames, NULL);
+	aaw_read_audio_tuning(&prebuf_frames, NULL, NULL);
 	uint8_t prebuf_imm = (uint8_t)(prebuf_frames - 1);
 
 	uint8_t *qmf = (uint8_t *)dlsym(RTLD_DEFAULT, "_ZN11AudioPlayer15queueMediaFrameEimPhml");
@@ -2418,6 +2646,10 @@ static void install_lhu_got_hooks(void)
 		  "libAAPMediaFramework.so", NULL,
 		  (void *)aaw_hook_ap_startPipeline,
 		  (void **)&g_real_ap_start_pipe },
+		{ "_ZN11AudioPlayer19dequeueEncodedFrameERNSt6vectorIhSaIhEEE",
+		  "libAAPMediaFramework.so", "libAAPMediaFramework.so",
+		  (void *)aaw_hook_ap_dequeueEncodedFrame,
+		  (void **)&g_real_ap_deq_enc },
 		{ "_ZN11VideoPlayer13startPipelineEv",
 		  "libAAPMediaFramework.so", NULL,
 		  (void *)aaw_hook_vp_startPipeline,

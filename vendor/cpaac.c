@@ -505,6 +505,7 @@ static void *corners_view_areas(uint32_t w, uint32_t h)
 }
 
 static int ultra_effective(void);
+static int apps_effective(void);
 static uint32_t g_cp_cfg_width; /* CarPlayAppFrameworkConfig::inWidthPixels (1920 full-screen, 1280 split-screen) */
 static uint32_t g_sess_display_width; /* Negotiated display width of active/starting AirPlay session (#78) */
 static void *g_cp_priv;
@@ -524,8 +525,13 @@ static void corners_apply(const void *displays, uint32_t w, uint32_t h)
 	long masks, viewarea;
 	static int said = -1;
 	corners_cfg(&masks, &viewarea, NULL);
-	if (!masks || ultra_effective()) {
-		if (said > 0) L("corners: off%s - the display entry is the SDK's again", ultra_effective() ? " (Ultra active)" : ""), said = 0;
+	int ultra = ultra_effective();
+	int themed = ultra || apps_effective();
+	if (!masks || themed) {
+		if (said > 0)
+			L("corners: off%s - the display entry is the SDK's again",
+			  ultra ? " (Ultra active)" : (themed ? " (Apps theme active)" : "")),
+			said = 0;
 		return;
 	}
 	void *(*str)(void *, const char *, uint32_t) = (void *(*)(void *, const char *, uint32_t))dlsym(RTLD_DEFAULT, "CFStringCreateWithCString");
@@ -558,7 +564,7 @@ static void corners_apply(const void *displays, uint32_t w, uint32_t h)
 	if (!k) return;
 	set((void *)entry, k, yes);
 	rel(k);
-	int va = 0, has_dock = dock_edge() >= 0 || ultra_effective();
+	int va = 0, has_dock = dock_edge() >= 0 || ultra_effective() || apps_effective();
 	if (viewarea && !has_dock && mnum) {
 		int64_t zero = 0;
 		void *areas = corners_view_areas(w, h), *ka = str(NULL, "viewAreas", 0x08000100),
@@ -926,6 +932,7 @@ EXPORT int32_t TXTRecordSetValue(void *txt, const char *key, uint8_t len, const 
  * vehicleStateProtocol to enabledFeatures then. Removing VS_INFO turns it off live. */
 #define VS_INFO CPAAC_RUNDIR "/cpaac.vspi"
 #define ULTRA_FLAG CPAAC_RUNDIR "/cpaac.ultra"
+#define APPS_FLAG CPAAC_RUNDIR "/cpaac.apps"
 #define ULTRA_BACKOFF_FLAG CPAAC_RUNDIR "/cpaac.ultra.backoff"
 #define ULTRA_SPLIT_FORCE_FLAG CPAAC_RUNDIR "/cpaac.ultra.split_force"
 #define RHD_FLAG CPAAC_RUNDIR "/cpaac.rhd"
@@ -972,7 +979,8 @@ static int vs_effective(void)
 static int ultra_on(void)
 {
 	if (!vs_effective() || access(ULTRA_FLAG, R_OK) != 0) {
-		if (__atomic_load_n(&g_ultra_backoff, __ATOMIC_ACQUIRE)) {
+		if ((!vs_effective() || access(APPS_FLAG, R_OK) != 0) &&
+		    __atomic_load_n(&g_ultra_backoff, __ATOMIC_ACQUIRE)) {
 			__atomic_store_n(&g_ultra_backoff, 0, __ATOMIC_RELEASE);
 			__atomic_store_n(&g_ultra_backoff_file_written, 0, __ATOMIC_RELEASE);
 			g_ultra_rapid_fails = 0;
@@ -1025,6 +1033,16 @@ static int ultra_effective(void)
 	       !ultra_split_stepdown() &&
 	       !ultra_backoff_active() &&
 	       __atomic_load_n(&g_phone_uisync, __ATOMIC_ACQUIRE) != 0;
+}
+/* True whenever the session runs under Apple's 44C9FA31EC Automaker theme in single-display
+ * "Apps" ("Ultra Light") mode — either explicitly via /run/iap2bt/cpaac.apps or via Split-Screen
+ * step-down from Ultra (#90). Like full dual-display Ultra (#75), 44C9FA31EC requires
+ * cornerMasks = false and a full safeArea dictionary on the primary display. */
+static int apps_effective(void)
+{
+	return vs_effective() &&
+	       !ultra_backoff_active() &&
+	       (access(APPS_FLAG, R_OK) == 0 || (ultra_on() && ultra_split_stepdown()));
 }
 
 /* Vehicle GUI Light/Dark theme resolver (#27):
@@ -1120,7 +1138,7 @@ struct fp_cf {
 	const char *(*cstr)(const void *, uint32_t);
 	unsigned char (*isfloat)(const void *);
 	long (*numsize)(const void *);
-	int (*num)(const void *, long, void *);
+	uint8_t (*num)(const void *, long, void *);
 	long (*datalen)(const void *);
 	const uint8_t *(*dataptr)(const void *);
 	long (*arrn)(const void *);
@@ -1552,7 +1570,7 @@ struct cfl {
 	void *(*marr)(void *, long, const void *);
 	void (*add)(void *, const void *);
 	void *(*mnum)(void *, long, const void *);
-	int (*num)(const void *, long, void *);
+	uint8_t (*num)(const void *, long, void *);
 	const void *(*get)(const void *, const void *);
 	void (*set)(void *, const void *, const void *);
 	long (*count)(const void *);
@@ -1736,12 +1754,14 @@ static void dock_info(void *info, int edge, int vs)
 		int has_cm = (cfl_get(&c, copy, "cornerMasks") == *c.yes);
 		cfl_int(&c, area, "widthPixels", w), cfl_int(&c, area, "heightPixels", h);
 		cfl_int(&c, area, "originXPixels", 0), cfl_int(&c, area, "originYPixels", 0);
-		/* Omit safeArea completely when cornerMasks = true so iOS does not clip outer corners to a
-		 * rounded safeArea inset (matching DiPlay PR #596 mainDisplayDisableSafeArea; #68, #74). */
-		if (!has_cm) {
+		/* Omit safeArea only for plain Classic non-VS Square Corners (matching DiPlay PR #596
+		 * mainDisplayDisableSafeArea; #68). Whenever vehicleStateProtocol / 44C9FA31EC Apps or
+		 * Ultra is active (vs != 0), iOS's CAF UI layout engine requires safeArea to be present
+		 * on displays[0].viewAreas[0] or the screen stream stalls idle after SETUP (#75, #90). */
+		if (!has_cm || vs) {
 			cfl_int(&c, safe, "widthPixels", w), cfl_int(&c, safe, "heightPixels", h);
 			cfl_int(&c, safe, "originXPixels", 0), cfl_int(&c, safe, "originYPixels", 0);
-			cfl_set(&c, safe, "drawUIOutsideSafeArea", *c.no);
+			cfl_set(&c, safe, "drawUIOutsideSafeArea", has_cm ? *c.yes : *c.no);
 			cfl_set(&c, area, "safeArea", safe);
 		}
 		cfl_int(&c, area, "viewAreaStatusBarEdge", eff_edge);
@@ -2007,9 +2027,11 @@ EXPORT void *AirPlayCopyServerInfo(void *a, void *b, void *c, void *d, void *e, 
 	}
 	int vs = info && vs_effective();
 	int ultra = vs && ultra_effective();
+	int apps = vs && !ultra && apps_effective();
 	if (info && !disabled()) fix_ids(info);
 	int edge = info && !disabled() ? dock_edge() : -1;
 	if (edge < 0 && ultra) edge = 2; /* Side dock default so Center_Display has viewAreas when SETUP enables viewAreas (#62) */
+	else if (edge < 0 && apps) edge = 0; /* Auto dock so 44C9FA31EC Apps mode always gets viewAreas + safeArea (#90) */
 	if (edge >= 0) dock_info(info, edge, vs);
 	if (ultra) ultra_info(info);
 	if (vs) vs_panels(info, ultra);
@@ -2312,7 +2334,7 @@ static int session_command(void *session, const void *cmd, const void *params, c
 		if (g_setup_session != session || g_setup_start_ms <= 0.0) {
 			g_setup_session = session;
 			g_setup_start_ms = mono_ms();
-			g_setup_was_ultra = ultra_effective();
+			g_setup_was_ultra = ultra_effective() || apps_effective();
 			g_setup_was_corners = (!g_setup_was_ultra && cm_now != 0);
 			g_setup_was_vs_dock = (vs_effective() || dock_edge() >= 0);
 		}
@@ -2992,16 +3014,18 @@ static void enable_features(void *session, const void *request, void **response)
 	long cm, cva, cfeat;
 	corners_cfg(&cm, &cva, &cfeat);
 	int has_dock = dock_edge() >= 0;
+	int apps = vs && !ultra && apps_effective();
+	int themed = ultra || apps;
 	if (session) {
 		pthread_mutex_lock(&g_sess_mu);
 		g_setup_session = session;
 		g_setup_start_ms = mono_ms();
-		g_setup_was_ultra = ultra;
-		g_setup_was_corners = (!ultra && cm != 0);
+		g_setup_was_ultra = themed;
+		g_setup_was_corners = (!themed && cm != 0);
 		g_setup_was_vs_dock = (vs || has_dock);
 		pthread_mutex_unlock(&g_sess_mu);
 	}
-	if ((cva || has_dock || ultra) && !strstr(want, "viewAreas"))
+	if ((cva || has_dock || themed) && !strstr(want, "viewAreas"))
 		snprintf(want + strlen(want), sizeof want - strlen(want), ",viewAreas");
 	if (cfeat && !strstr(want, "cornerMasks"))
 		snprintf(want + strlen(want), sizeof want - strlen(want), ",cornerMasks");

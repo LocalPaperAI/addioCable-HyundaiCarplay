@@ -89,7 +89,7 @@ cat > "$TMP/info.c" <<'EOF2'
 #define L(...) ((void)0)
 struct cfl { const void *const *yes, *const *no; };
 typedef void *(*CopyInfoFn)(void *, void *, void *, void *, void *, void *);
-static int info_obj, vs_flag;
+static int info_obj, vs_flag, apps_flag;
 static void *real_info(void *a, void *b, void *c, void *d, void *e, void *f) { (void)a, (void)b, (void)c, (void)d, (void)e, (void)f; return &info_obj; }
 static void *next(const char *n) { (void)n; return (void *)real_info; }
 static int disabled(void) { return 0; }
@@ -98,11 +98,12 @@ static const void *cfl_get(const struct cfl *c, const void *d, const char *k) { 
 static void cfl_set(const struct cfl *c, void *d, const char *k, const void *v) { (void)c, (void)d, (void)k, (void)v; }
 static void sync_rhd_flag(int r) { (void)r; }
 static int resolve_night_mode(int v) { return v; }
-static int vs_effective(void) { return vs_flag; }
+static int vs_effective(void) { return vs_flag || apps_flag; }
 static int ultra_effective(void) { return vs_flag; }
+static int apps_effective(void) { return apps_flag; }
 static void fix_ids(void *i) { (void)i; }
 static int dock_edge(void) { return -1; }
-static void dock_info(void *i, int e, int v) { (void)i, (void)e, (void)v; }
+static void dock_info(void *i, int e, int v) { (void)i, (void)v; if (apps_flag) printf("dock(%d) ", e); }
 static void ultra_info(void *i) { (void)i; printf("ultra "); }
 static void vs_info(void *i, int u, int r) { (void)i, (void)u, (void)r; printf("description "); }
 static void vs_panels(void *i, int u) { (void)i, (void)u; printf("panels "); }
@@ -121,6 +122,9 @@ EOF2
 awk '/^int main/ { m = 1 } m && /AirPlayCopyServerInfo/ && !d { d = 1; next } { print }' "$TMP/info.c" > "$TMP/info2.c"
 "$CC" -std=gnu11 -w -I "$TMP" -o "$TMP/info2" "$TMP/info2.c"
 [ "$("$TMP/info2")" = "ultra panels dump description " ] || fail "/info with vehicle state: $("$TMP/info2")"
+sed 's/vs_flag = 1;/apps_flag = 1;/' "$TMP/info2.c" > "$TMP/info3.c"
+"$CC" -std=gnu11 -w -I "$TMP" -o "$TMP/info3" "$TMP/info3.c"
+[ "$("$TMP/info3")" = "dock(0) panels dump description " ] || fail "/info in Apps mode: $("$TMP/info3")"
 
 # --- flight_watch.sh (it runs without set -e) ---
 set +e
