@@ -925,15 +925,22 @@ async fn set_vbtd_autoconnect_paused(
             let _ = std::fs::write(BT_AUTOPAUSE_MARKER, b"1\n");
         }
     } else {
+        let (mut asked, mut applied) = (false, false);
         for a in adapters.iter().filter(|o| o.has("setAutoConnectableAttribute")) {
             let r = vbtd::call_bool(conn, a, "setAutoConnectableAttribute", &(true,)).await;
+            asked = true;
+            applied |= r.is_ok();
             log!(
                 "vbtd: setAutoConnectableAttribute(true) on {} ({reason}): {r:?}",
                 a.path
             );
         }
-        *paused = false;
-        let _ = std::fs::remove_file(BT_AUTOPAUSE_MARKER);
+        // vbtd did not answer: it is still off. The idle guard tick tries again, and the marker makes
+        // the next start of the daemon do so.
+        if applied || !asked {
+            *paused = false;
+            let _ = std::fs::remove_file(BT_AUTOPAUSE_MARKER);
+        }
     }
 }
 
@@ -1776,7 +1783,7 @@ async fn run(mut c: conf::Conf) {
         std::process::exit(1);
     };
     let objs = wait_for_adapter(&conn).await;
-    let mut known_vbtd_pid = vbtd::vbtd_pid();
+    let mut relisten = VbtdRelisten::new(vbtd::vbtd_pid());
     let mut adapters: Vec<_> = objs.iter().filter(|o| o.has("ListenSPP")).cloned().collect();
     if adapters.is_empty() {
         log!("FATAL: no vbtd object offers ListenSPP");
@@ -2018,7 +2025,7 @@ async fn run(mut c: conf::Conf) {
             run_accessory(ev::EvChannel::new(channel, ev_models), auth, id, cp, ev_tx, vfeed).await;
             let _ = end_tx.send(sid);
         });
-        Sess { sid, ch: None, wr, gated, dropped: 0, start_sent: false, started_at: Instant::now() }
+        Sess { sid, ch: None, wr, gated, dropped: 0, start_sent: None, started_at: Instant::now() }
     };
 
     // iAP2 inside the CarPlay session (tunnel.rs): the shim's FIFOs exist only when the script set
@@ -2067,14 +2074,7 @@ async fn run(mut c: conf::Conf) {
         let pending_deadline = pending_uipc_ch
             .map(|(_, at)| tokio::time::Instant::from_std(at + Duration::from_millis(PENDING_PROTO_WAIT_MS)));
         let sess_deadline = if tun.is_none() {
-            session.as_ref().map(|s| {
-                let limit = if s.start_sent {
-                    BT_POST_START_TIMEOUT_SECS
-                } else {
-                    BT_BRINGUP_TIMEOUT_SECS
-                };
-                tokio::time::Instant::from_std(s.started_at + Duration::from_secs(limit))
-            })
+            session.as_ref().map(|s| tokio::time::Instant::from_std(session_deadline(s.started_at, s.start_sent)))
         } else {
             None
         };
@@ -2709,7 +2709,7 @@ async fn run(mut c: conf::Conf) {
                 }
                 if matches!(ev, BringupEvent::CarPlayStartSent { .. }) {
                     if let Some(s) = session.as_mut() {
-                        s.start_sent = true;
+                        s.start_sent.get_or_insert_with(Instant::now);
                     }
                     if active_bt_mac.is_none() {
                         active_bt_mac = infer_active_mac(&conn).await;
@@ -2743,7 +2743,7 @@ async fn run(mut c: conf::Conf) {
                 }
                 let prev = session.take();
                 let dropped = prev.as_ref().map_or(0, |s| s.dropped);
-                let start_sent = prev.as_ref().is_some_and(|s| s.start_sent);
+                let start_sent = prev.as_ref().is_some_and(|s| s.start_sent.is_some());
                 log!("iAP2 session #{g} ended{}", if dropped > 0 { format!(" ({dropped} bytes dropped while gated)") } else { String::new() });
                 if tun.is_none() {
                     if start_sent {
@@ -3071,22 +3071,30 @@ async fn run(mut c: conf::Conf) {
                     let (soc, temp_c) = ev::battery_now();
                     precond.poll(hud.next_charger(), soc, temp_c);
                     if let Some(cur_pid) = vbtd::vbtd_pid() {
-                        if known_vbtd_pid != Some(cur_pid) {
-                            log!(
-                                "vbtd restarted (pid {:?} -> {cur_pid}) - removing stale txlock and re-registering SPP",
-                                known_vbtd_pid
-                            );
-                            known_vbtd_pid = Some(cur_pid);
-                            let _ = std::fs::remove_file("/run/iap2bt/txlock");
+                        if let Some(restarted) = relisten.due(cur_pid) {
+                            if restarted {
+                                log!(
+                                    "vbtd restarted (pid {:?} -> {cur_pid}) - removing stale txlock and re-registering SPP",
+                                    relisten.listening_on
+                                );
+                                let _ = std::fs::remove_file("/run/iap2bt/txlock");
+                            }
                             let fresh_objs = vbtd::discover(&conn, cur_pid).await;
                             let fresh_adapters: Vec<_> =
                                 fresh_objs.iter().filter(|o| o.has("ListenSPP")).cloned().collect();
+                            let mut wanted = Vec::new();
+                            let mut last = String::from("no object with ListenSPP yet");
                             if !fresh_adapters.is_empty() {
                                 adapters = fresh_adapters;
                                 bt_devs = fresh_objs.iter().filter(|o| is_dev(o)).cloned().collect();
                                 for (uuid, name) in &c.listen {
                                     for a in &adapters {
-                                        for attempt in 0..20 {
+                                        let key = format!("{uuid} {}", a.path);
+                                        wanted.push(key.clone());
+                                        if relisten.done.contains(&key) {
+                                            continue;
+                                        }
+                                        for attempt in 0..5 {
                                             let r = vbtd::call_i32(
                                                 &conn,
                                                 a,
@@ -3096,15 +3104,19 @@ async fn run(mut c: conf::Conf) {
                                             .await;
                                             if r == Ok(0) {
                                                 log!(
-                                                    "vbtd restart: ListenSPP({uuid}, {name}) on {} ok (attempt {attempt})",
-                                                    a.path
+                                                    "vbtd restart: ListenSPP({uuid}, {name}) on {} ok (round {}, attempt {attempt})",
+                                                    a.path, relisten.rounds
                                                 );
+                                                relisten.done.push(key);
                                                 break;
                                             }
+                                            last = format!("ListenSPP({uuid}, {name}) on {}: {r:?}", a.path);
                                             tokio::time::sleep(Duration::from_millis(200)).await;
                                         }
                                     }
                                 }
+                            }
+                            if relisten.finish(&wanted) {
                                 if vbtd_autoconnect_paused {
                                     vbtd_autoconnect_paused = false;
                                     set_vbtd_autoconnect_paused(
@@ -3126,8 +3138,23 @@ async fn run(mut c: conf::Conf) {
                                     )
                                     .await;
                                 }
+                            } else if relisten.rounds == 1 || relisten.rounds % 12 == 0 {
+                                log!(
+                                    "vbtd restart: phones cannot reach us yet (round {}, {last}) - trying again in about 5 s",
+                                    relisten.rounds
+                                );
                             }
                         }
+                    }
+                    if vbtd_autoconnect_paused && tun.is_none() && aa_sess.is_none() && !aa_was_active {
+                        set_vbtd_autoconnect_paused(
+                            &conn,
+                            &adapters,
+                            &mut vbtd_autoconnect_paused,
+                            false,
+                            "retry, the last try failed",
+                        )
+                        .await;
                     }
                 }
                 if bt_guard_ticks % BT_PAUSE_GUARD_TICKS == 0 && (tun.is_some() || aa_was_active) {
@@ -3337,10 +3364,10 @@ async fn run(mut c: conf::Conf) {
                 if tun.is_none() {
                     if let Some(mut old) = session.take() {
                         log!("iAP2 session #{} stalled ({:.1} s, start_sent={}) without Wi-Fi tunnel - closing to allow retry",
-                             old.sid, old.started_at.elapsed().as_secs_f32(), old.start_sent);
+                             old.sid, old.started_at.elapsed().as_secs_f32(), old.start_sent.is_some());
                         state("session_timeout");
                         let _ = old.wr.shutdown().await;
-                        if old.start_sent {
+                        if old.start_sent.is_some() {
                             let _ = aa::request_ctrl_disconnect(
                                 &c.cp_ctrl_sock,
                                 "CarPlay (stalled after CarPlayStartSession)",
@@ -3884,8 +3911,59 @@ struct Sess {
     wr: WriteHalf<DuplexStream>,
     gated: bool,
     dropped: usize,
-    start_sent: bool,
+    /// when CarPlayStartSession (the Wi-Fi details) went to the phone
+    start_sent: Option<Instant>,
     started_at: Instant,
+}
+
+/// When a Bluetooth session that has not turned into a Wi-Fi session is given up. The phone gets the
+/// full time to join the Wi-Fi from the moment it was told about it: CarPlayStartSession may go out
+/// late (it waits up to 30 s for the AP), and counted from the start of the session the limit had then
+/// passed already, so the phone was thrown off the Wi-Fi while it was joining.
+fn session_deadline(started_at: Instant, start_sent: Option<Instant>) -> Instant {
+    match start_sent {
+        Some(at) => at + Duration::from_secs(BT_POST_START_TIMEOUT_SECS),
+        None => started_at + Duration::from_secs(BT_BRINGUP_TIMEOUT_SECS),
+    }
+}
+
+/// Registering our SPP services again after vbtd restarted. Its D-Bus objects appear seconds after the
+/// process, so one try is not enough: until every service listens, the guard tick tries again.
+struct VbtdRelisten {
+    listening_on: Option<u32>,
+    trying: Option<u32>,
+    done: Vec<String>,
+    rounds: u32,
+}
+
+impl VbtdRelisten {
+    fn new(pid: Option<u32>) -> Self {
+        Self { listening_on: pid, trying: None, done: Vec::new(), rounds: 0 }
+    }
+
+    /// The running vbtd is `pid`: Some(true) = just restarted, Some(false) = try again, None = all well.
+    fn due(&mut self, pid: u32) -> Option<bool> {
+        if self.listening_on == Some(pid) {
+            return None;
+        }
+        let new = self.trying != Some(pid);
+        if new {
+            self.trying = Some(pid);
+            self.done.clear();
+            self.rounds = 0;
+        }
+        self.rounds += 1;
+        Some(new)
+    }
+
+    /// `wanted` services (one key per UUID and adapter, none = no adapter yet): true when all listen.
+    fn finish(&mut self, wanted: &[String]) -> bool {
+        let all = !wanted.is_empty() && wanted.iter().all(|w| self.done.contains(w));
+        if all {
+            self.listening_on = self.trying.take();
+        }
+        all
+    }
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -4038,6 +4116,37 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phone_gets_the_full_join_time_after_the_wifi_details() {
+        let t = Instant::now();
+        let s = Duration::from_secs;
+        assert_eq!(session_deadline(t, None), t + s(BT_BRINGUP_TIMEOUT_SECS));
+        // sent 28 s into the session (the AP was slow): 20 s from then, not "8 s ago"
+        assert_eq!(session_deadline(t, Some(t + s(28))), t + s(28 + BT_POST_START_TIMEOUT_SECS));
+    }
+
+    #[test]
+    fn vbtd_relisten_goes_on_until_every_service_listens() {
+        let (a, b) = ("uuid-a /lge1".to_string(), "uuid-b /lge1".to_string());
+        let mut r = VbtdRelisten::new(Some(100));
+        assert_eq!(r.due(100), None);
+        assert_eq!(r.due(200), Some(true));
+        assert!(!r.finish(&[]), "no D-Bus objects yet");
+        assert_eq!(r.due(200), Some(false));
+        r.done.push(a.clone());
+        assert!(!r.finish(&[a.clone(), b.clone()]), "one service refused");
+        assert_eq!(r.due(200), Some(false));
+        assert!(r.done.contains(&a), "what listens is not registered twice");
+        r.done.push(b.clone());
+        assert!(r.finish(&[a.clone(), b.clone()]));
+        assert_eq!(r.due(200), None);
+        // it restarts again, also in the middle of the tries: everything from the start
+        assert_eq!(r.due(300), Some(true));
+        r.done.push(a.clone());
+        assert_eq!(r.due(400), Some(true));
+        assert!(r.done.is_empty() && !r.finish(&[a, b]));
+    }
 
     fn dev(path: &str) -> vbtd::Obj {
         vbtd::Obj {
