@@ -10,8 +10,8 @@ permissions:
   contents: read
 
 env:
-  # Pinned commit SHA for LocalPaperAI/ioniqApp (v2.8.24).
-  IONIQAPP_REF: 'e08efa2c4ca4ebd6dc8b0b01801e0d0ae7265fbe'
+  # Pinned commit SHA for LocalPaperAI/ioniqApp (v2.8.25).
+  IONIQAPP_REF: 'eaae418a82315ac29231266e3dc3be4c2f841056'
 
 jobs:
   build-usb-wifi-drivers:

@@ -4,6 +4,21 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.51 — 2026-12-26 — Fix `IONIQ Control` Showing "Service Offline" / Blank Switch States (`ioniqApp#20`, `ioniqApp#29`) via Bundled `IONIQ Tools v2.8.25`
+
+- **Bundles [`IONIQ Tools v2.8.25`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.25) in all `IONIQ-AIO-USB-*.zip` All-in-One packages (`ioniqApp#20`, `ioniqApp#29`, reported with screenshots and logs by `@blfarkas` and `@laserranger3000`):**
+  - **What happened on `v1.2.49`–`v1.2.50`:** All wireless CarPlay, wireless Android Auto, and background **IONIQ Tools** features (Auto-Open CarPlay / Android Auto, Auto-Heated & Ventilated Seats, Remote Climate, Fast Boot, Star Button, Speed-Limit Assist, EV Split-Screen Dashboard) continued working normally in the background, and saving settings still wrote to disk — **but** opening **IONIQ Control** displayed *"Service offline"*, showed all toggles in their default OFF position, and did not visually update switches when tapped.
+  - **How it is fixed:** `IONIQ Tools v2.8.25` fixes the `/run/ioniqapp` cache-path bug in the live status endpoint when `addioCable` is installed, restoring instant live status display and toggle feedback in **IONIQ Control** while preserving all of your existing saved settings.
+
+<details>
+<summary>Technical details</summary>
+
+- **Bundled `IONIQ Tools v2.8.25` (`.github/workflows/release.yml`, `ioniqApp#20`, `ioniqApp#29`):**
+  - Bumps `IONIQAPP_REF` to `eaae418a82315ac29231266e3dc3be4c2f841056` (`v2.8.25`), fixing `RUNDIR: unbound variable` under `set -u` in `ioniqapp-ctl.sh` `check_carplay_ultra_ready_into()` / `check_carplay_split_screen_into()` during non-mock `GET /api/status` calls when `/rw_data/om/iap2/libcpaac.so` + `vspi.bplist` or `/Data/mnt-wt/shared/public/wt.itz` are present.
+</details>
+
+---
+
 ## v1.2.50 — 2026-12-26 — Cold-Boot & Live CarPlay Split-View Resolution Update (`#78`) and Bundled `IONIQ Tools v2.8.24` (`ioniqApp#26`, `ioniqApp#27`)
 
 - **Fixes Wireless CarPlay starting in Full-Screen (`1920×720`) without Split-View on a cold boot (`#78`)** *(reported with full logs by `@MMMZZZZ` on 2021 Hyundai IONIQ 5 `260820`)*:
