@@ -66,6 +66,7 @@ jobs:
           ./tests/ap-evict.sh
           ./tests/usb-failed.sh
           sh tests/boot-recycle.sh
+          sh tests/boot-ids.sh
           sh tests/ultra-keepalive.sh
 
   c-and-rust-tests:
