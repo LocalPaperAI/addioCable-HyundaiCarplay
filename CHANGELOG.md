@@ -4,6 +4,28 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.50 — 2026-12-26 — Cold-Boot & Live CarPlay Split-View Resolution Update (`#78`) and Bundled `IONIQ Tools v2.8.24` (`ioniqApp#26`, `ioniqApp#27`)
+
+- **Fixes Wireless CarPlay starting in Full-Screen (`1920×720`) without Split-View on a cold boot (`#78`)** *(reported with full logs by `@MMMZZZZ` on 2021 Hyundai IONIQ 5 `260820`)*:
+  - **Why Split-View was missing on cold boots:** On a cold boot, `AppProjection` starts Apple's CarPlay receiver early (`~19 s` uptime) with its default `1920×720` full-screen display geometry before `UserProfileManager` finishes loading your saved driver profile (`Use Apple CarPlay Split Screen = ON`, around `~50–54 s` uptime). Because wireless CarPlay already connects at `~39 s` uptime, iOS reads `1920×720` during initial `GET /info`, and when `AppProjection` updates the CarPlay display config to `1280×720` (`CarPlayAppFrameworkSetConfig`) once your profile loads, stock `libCarPlayAppFramework.so` only stores the new width in memory for *future* connections without refreshing the active session.
+  - **How it is fixed:** Whenever `AppProjection` changes CarPlay's display width (`1920 → 1280` when your cold-boot driver profile loads, or `1280 ↔ 1920` when you toggle **Use Split Screen** live in Hyundai's Phone Projection settings) during an active wireless CarPlay session, `libcpaac.so` waits `200 ms` for `AppProjection` to finish updating its touchscreen HID descriptor (`CarPlayAppFrameworkSetHIDInfoList`) and cleanly requests a fast automatic wireless session reconnect (`AirPlayReceiverServerControl("sessionDied")`). `iap2bt` redials immediately so CarPlay comes right back in `1280×720` Split-View without needing a manual disconnect/reconnect — and without triggering any rapid-teardown fallback counter.
+- **Bundles [`IONIQ Tools v2.8.24`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.24) in all `IONIQ-AIO-USB-*.zip` All-in-One packages (`ioniqApp#26`, `ioniqApp#27`)**:
+  - **Keeps the Split-Screen EV Dashboard selected (`ioniqApp#26`, reported by `@MMMZZZZ`):** Fixes 4 GB Gen5W_L `QHMI_RingList4G.qml` resetting Split-Screen back to widget `0` whenever CarPlay toggles Audio or Turn-by-Turn Navigation cards after a manual swipe, and blocks ghost touch forwarding to replaced stock C++ widgets (`EV` / `PHEVWidget` slot).
+  - **Fixes Fast Boot ("Navigation in background") on `/navi2` OTA navigation partitions (`ioniqApp#27`, reported by `@MMMZZZZ`):** Supports both `/navi` and `/navi2` A/B navigation slots via `/update/activeNaviPath` so cars updated over OTA get the full ~15–20 s cold-boot speedup and dimmed **Navigation** boot-progress indicator.
+
+<details>
+<summary>Technical details</summary>
+
+- **Cold-boot & live Split-Screen display-width change reconnect (`vendor/cpaac.c`, `#78`):**
+  - Tracks negotiated session display width `g_sess_display_width` in `AirPlayInfoArrayAddScreenDisplay` (cleared on session end in `end_tracked_session()`).
+  - In `_Z28CarPlayAppFrameworkSetConfigP26CarPlayAppFrameworkPrivateP25CarPlayAppFrameworkConfig` (and `startSession` in case `SetConfig` occurred between `GET /info` and `startSession`), `maybe_schedule_resize_reconnect()` checks whether `effective_display_width()` differs from `g_sess_display_width` on an active wireless session (`*(void **)(priv + 0x240)` verified via `session_is_wireless()`; wired USB sessions are untouched; opt-out `/run/iap2bt/cpaac.noresize_reconn`).
+  - Spawns detached `resize_reconn_thread`, sleeps `200 ms` so `AppProjection` completes `CarPlayAppFrameworkSetHIDInfoList` (`0xec136`) and `iap2vs` observes `/run/iap2bt/cpaac.split`, sets `g_resize_reconnect = 1` (preventing `end_tracked_session()` from counting an intentional resize teardown toward `g_ultra_rapid_fails`, `g_corners_rapid_fails`, or `g_vs_rapid_fails`), and invokes `AirPlayReceiverServerControl(*(void **)(priv + 0x238), 1, CFSTR("sessionDied"), sess, NULL, NULL)` from the helper pthread (`0xf0e9 -> 0xc931 -> dispatch_sync_f(server->httpQueue, ...)`), whereupon `end_tracked_session()` emits `tun_send(3)` (`tunnel::Up::End`) and `iap2bt` immediately redials via `bt_watch.arm_redial()`.
+- **Bundled `IONIQ Tools v2.8.24` (`.github/workflows/release.yml`, `ioniqApp#26`, `ioniqApp#27`):**
+  - Bumps `IONIQAPP_REF` to `e08efa2c4ca4ebd6dc8b0b01801e0d0ae7265fbe` (`v2.8.24`).
+</details>
+
+---
+
 ## v1.2.49 — 2026-12-26 — CarPlay Ultra Climate Quick-Access Stability & Automatic Classic Recovery (`#75`), Auto-Open CarPlay Fix (`#76`), and Bundled `IONIQ Tools v2.8.23`
 
 - **Fixes CarPlay Ultra crashing after opening the Climate Quick Access Menu and failing to reconnect / showing a black screen (`#75`)** *(reported with full logs by `@laserranger3000` on 2023 Hyundai IONIQ 6 `260820`)*:
