@@ -359,6 +359,28 @@ record_event() {
 	rm -f "$tmp" 2>/dev/null
 }
 
+# Copy the shim's "audio glitch:" lines (one per glitch, with margin / packet age / read gap) that
+# came since the last look into $FLOG. Only the lines, not a full snapshot: this runs mid-drive, and
+# a glitch with 0 reads below zero gets no AUDIO_GLITCH event. At most 10 lines a time.
+note_glitches() {
+	_gn=$(grep -c '\] audio glitch: ' "$R/cpaac.log" 2>/dev/null)
+	case "$_gn" in ''|*[!0-9]*) _gn=0 ;; esac
+	[ "$_gn" -lt "${seen_glitches:-0}" ] && seen_glitches=0	# cpaac.log was started again
+	_new=$((_gn - ${seen_glitches:-0}))
+	seen_glitches=$_gn
+	[ "$_new" -gt 0 ] || return 0
+	[ "$_new" -gt 10 ] && _more=" (last 10 shown)" && _new=10 || _more=""
+	{
+		echo ""
+		echo "[$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null) | up $(cut -d' ' -f1 /proc/uptime 2>/dev/null)s] NOTE=GLITCH_LINES$_more | load $(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null)"
+		grep '\] audio glitch: ' "$R/cpaac.log" 2>/dev/null | tail -n "$_new" | sed 's/^/  /'
+		grep 'vbtd: AutoConnectable drifted' "$OM/iap2bt.log" 2>/dev/null | tail -n 1 | sed 's/^/  last: /'
+	} >> "$FLOG" 2>/dev/null
+	chmod 666 "$FLOG" 2>/dev/null
+	chsmack -a '*' "$FLOG" 2>/dev/null || true
+	trim_flog
+}
+
 start_dbus_tap
 
 # Seed initial baseline state in RAM
@@ -580,6 +602,7 @@ while :; do
 			record_event "AUDIO_GLITCH" "$cur_glitch"
 			prev_glitch=$cur_glitch
 		fi
+		note_glitches
 
 		newest_vbt=$(ls -1t /log_data/BT/vbt*.log 2>/dev/null | head -n 1)
 		if [ -n "$newest_vbt" ] && [ -r "$newest_vbt" ]; then

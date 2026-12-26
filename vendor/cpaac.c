@@ -1642,11 +1642,15 @@ EXPORT void *AirPlayCopyServerInfo(void *a, void *b, void *c, void *d, void *e, 
 	if (edge < 0 && ultra) edge = 2; /* Side dock default so Center_Display has viewAreas when SETUP enables viewAreas (#62) */
 	if (edge >= 0) dock_info(info, edge, vs);
 	if (ultra) ultra_info(info);
-	if (vs) vs_info(info, ultra, info_rhd), vs_panels(info, ultra);
-	/* with the ~50 kB description in it, one dump is enough */
-	if (!info || dumps >= (vs ? 1 : INFO_DUMPS)) return info;
-	dumps++;
-	dump_plist("/info reply", dumps, info);
+	if (vs) vs_panels(info, ultra);
+	/* The dump goes before the vehicle description is added: the phone waits for this reply, and
+	 * CF-lite took 1.27 s to serialise all of it for the log (2026-12-26). The description is VS_INFO. */
+	if (info && dumps < (vs ? 1 : INFO_DUMPS)) {
+		dumps++;
+		if (vs) L("/info reply #%d: logged without vehicleStateProtocolInfo (that is %s)", dumps, VS_INFO);
+		dump_plist("/info reply", dumps, info);
+	}
+	if (vs) vs_info(info, ultra, info_rhd);
 	return info;
 }
 
@@ -4474,6 +4478,7 @@ static struct {
 	uint32_t exact, fm_n, fm_resets, fm_slew, exact_valid; double fm_sum;
 	int smooth_valid;
 	uint64_t last_host; int have_host;
+	uint32_t gl_seen, gl_lines; double newest_at;	/* glitch_line */
 	void *session;
 } P;
 static struct { pthread_mutex_t mu; double max, sum; uint32_t n; int tid; } D = {PTHREAD_MUTEX_INITIALIZER, 0, 0, 0, 0}; /* AAC decode, the receive thread */
@@ -4483,6 +4488,23 @@ static void decode_time(double ms)
 	D.n++, D.sum += ms, D.tid = (int)syscall(SYS_gettid);
 	if (ms > D.max) D.max = ms;
 	pthread_mutex_unlock(&D.mu);
+}
+/* One line at the read where libAirPlay's glitch count went up, with what tells the causes apart: no
+ * packet for a long time and a low margin = the radio or the phone, a long read gap = the car's audio
+ * thread was held up, neither = the stream itself (start, flush, seek). The 10 s summary has only the
+ * number. flight_watch.sh copies these lines to flash; cpaac.log is in RAM and gone with the ignition. */
+#define GLITCH_LINES 100 /* per stream */
+static void glitch_line(uint32_t gl, int32_t margin, uint32_t rate, double gap, double now)
+{
+	if (P.gl_lines >= GLITCH_LINES) return;
+	P.gl_lines++;
+	pthread_mutex_lock(&D.mu);
+	double dmax = D.max;
+	pthread_mutex_unlock(&D.mu);
+	L("audio glitch: count %u -> %u, margin %.0f ms, newest packet %.0f ms ago, read gap %.1f ms (prev %.1f), "
+	  "%u jumps and longest decode %.1f ms in this window%s",
+	  P.gl_seen, gl, margin * 1000.0 / rate, now - P.newest_at, gap, P.prev_gap, P.jumps, dmax,
+	  P.gl_lines == GLITCH_LINES ? " - further ones not logged" : "");
 }
 static void playout_line(const void *s, uint32_t rate, double now)
 {
@@ -4611,8 +4633,9 @@ EXPORT int32_t AirPlayReceiverSessionReadAudio(void *session, uint32_t type, uin
 		  AT(s, 0x1a2c), AT(s, 0x1a68));
 		memset(&P, 0, sizeof P);
 		P.session = session, P.rate = rate, P.bpf = bpf;
-		P.latency = latency, P.rtp_ofs = rtp_ofs, P.glitches = AT(s, 0x1a68);
-		P.t0 = P.last = now, P.next_sample = sample_time;
+		P.latency = latency, P.rtp_ofs = rtp_ofs, P.glitches = P.gl_seen = AT(s, 0x1a68);
+		P.last_newest = AT(s, 0x1a24);
+		P.t0 = P.last = P.newest_at = now, P.next_sample = sample_time;
 		P.gap_min = 1e9, P.margin_min = INT32_MAX, P.margin_max = INT32_MIN;
 	} else if (latency != P.latency || rtp_ofs != P.rtp_ofs) {
 		L("playout (102): latency %d -> %d samples, rtp offset %d -> %d", P.latency, latency, P.rtp_ofs, rtp_ofs);
@@ -4626,7 +4649,7 @@ EXPORT int32_t AirPlayReceiverSessionReadAudio(void *session, uint32_t type, uin
 			P.latency = latency = (int32_t)((uint32_t)latency + add);
 		}
 	}
-	double gap = P.reads ? now - P.last : 0;
+	double gap = P.reads ? now - P.last : 0, since = now - P.last;	/* since: also for a window's first read */
 	if (P.reads) {
 		if (gap < P.gap_min) P.gap_min = gap;
 		if (gap > P.gap_max) P.gap_max = gap;
@@ -4642,9 +4665,15 @@ EXPORT int32_t AirPlayReceiverSessionReadAudio(void *session, uint32_t type, uin
 	}
 	P.next_sample = used + frames, P.last = now;
 	P.smooth_next = used + frames, P.smooth_valid = 1;
-	P.prev_gap = gap, P.last_newest = AT(s, 0x1a24), P.last_host = host_time, P.have_host = 1;
 	/* newest received packet's end on the play timeline, less the end of this read */
 	int32_t margin = (int32_t)(AT(s, 0x1a24) + FRAMES_PER_PACKET + rtp_ofs + latency - (sample_time - AT(s, 0xc90) + frames));
+	uint32_t gl = AT(s, 0x1a68);
+	if (gl != P.gl_seen) {
+		if ((int32_t)(gl - P.gl_seen) > 0) glitch_line(gl, margin, rate, since, now);
+		P.gl_seen = gl;
+	}
+	if (AT(s, 0x1a24) != P.last_newest) P.newest_at = now;
+	P.prev_gap = gap, P.last_newest = AT(s, 0x1a24), P.last_host = host_time, P.have_host = 1;
 	P.reads++, P.margin_sum += margin, P.win_frames += frames;
 	if (margin < 0) P.short_reads++;
 	if (margin < P.margin_min) P.margin_min = margin;
