@@ -1917,6 +1917,7 @@ async fn run(mut c: conf::Conf) {
     bt_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut bt_poll_slow = false;
     let mut bt_polls = 0u32;
+    let mut was_discoverable = false;
     if let Some(n) = c.connect_after_bt {
         log!("car-side ConnectSPP {n} s after the phone's Bluetooth connects unless it opens iAP2 first ({} device object(s))",
              bt_devs.len());
@@ -3452,22 +3453,28 @@ async fn run(mut c: conf::Conf) {
                     bt_poll_slow = true;
                 }
                 bt_polls = bt_polls.wrapping_add(1);
-                if (bt_devs.is_empty() && bt_polls % 2 == 1) || (!bt_devs.is_empty() && bt_polls % 20 == 0) {
+                if adapter_is_discoverable(&conn, &adapters).await {
+                    was_discoverable = true;
+                    bt_watch.on_pairing_active(Instant::now());
+                    continue;
+                }
+                let just_finished_pairing = std::mem::replace(&mut was_discoverable, false);
+                if just_finished_pairing
+                    || (bt_devs.is_empty() && bt_polls % 2 == 1)
+                    || (!bt_devs.is_empty() && bt_polls % 20 == 0)
+                {
                     if let Some(p) = vbtd::vbtd_pid() {
                         let fresh_devs: Vec<_> = vbtd::discover(&conn, p).await.into_iter().filter(|o| is_dev(o)).collect();
                         let changed = fresh_devs.len() != bt_devs.len()
                             || fresh_devs.iter().zip(&bt_devs).any(|(a, b)| a.path != b.path || a.bus != b.bus);
-                        if changed {
-                            log!("{} device object(s) {:.1} s after ListenSPP", fresh_devs.len(),
-                                 listened.elapsed().as_secs_f32());
+                        if changed || just_finished_pairing {
+                            log!("{} device object(s) {:.1} s after ListenSPP{}", fresh_devs.len(),
+                                 listened.elapsed().as_secs_f32(),
+                                 if just_finished_pairing { " (post-pairing refresh)" } else { "" });
                             refresh_paired_device_protos(&conn, &fresh_devs, &mut phone_cache).await;
                         }
                         bt_devs = fresh_devs;
                     }
-                }
-                if adapter_is_discoverable(&conn, &adapters).await {
-                    bt_watch.cancel_pending();
-                    continue;
                 }
                 let mut states = Vec::with_capacity(bt_devs.len());
                 for d in &bt_devs {
@@ -3487,9 +3494,20 @@ async fn run(mut c: conf::Conf) {
                 }
             }
             _ = tokio::time::sleep_until(bt_due.map(tokio::time::Instant::from_std).unwrap_or_else(tokio::time::Instant::now)), if bt_due.is_some() => {
+                if adapter_is_discoverable(&conn, &adapters).await {
+                    was_discoverable = true;
+                    bt_watch.on_pairing_active(Instant::now());
+                    continue;
+                }
                 if let Some(due) = bt_due {
                     let now = Instant::now().max(due);
                     if let Some(d) = bt_watch.take_due(now, bt_idle) {
+                        let is_redial = bt_watch.redialing(&d.path);
+                        if !is_redial && device_ready_for_auto_spp(&conn, &d).await != Some(true) {
+                            log!("skipping scheduled ConnectSPP on {}: device no longer paired+connected", d.path);
+                            bt_watch.attempts.remove(&d.path);
+                            continue;
+                        }
                         let mac = vbtd::attr(&conn, &d, "getAddressAttribute")
                             .await
                             .and_then(|a| aa::extract_mac(&a))
@@ -3529,6 +3547,12 @@ async fn run(mut c: conf::Conf) {
                 // only while the phone has opened nothing at all: no session, no channel
                 if sid == 0 && aid == 0 && chan_rx.borrow().is_none() {
                     if adapter_is_discoverable(&conn, &adapters).await {
+                        was_discoverable = true;
+                        bt_watch.on_pairing_active(Instant::now());
+                        early[0] = tokio::time::Instant::now() + Duration::from_millis(BT_DEFER_MS);
+                        continue;
+                    }
+                    if bt_watch.in_pairing_settle(Instant::now()) {
                         early[0] = tokio::time::Instant::now() + Duration::from_millis(BT_DEFER_MS);
                         continue;
                     }
@@ -3592,7 +3616,10 @@ async fn run(mut c: conf::Conf) {
                 }
             }
             _ = connect_tick.tick(), if session.is_none() && tun.is_none() && aa_sess.is_none() && !aa_was_active && c.connect_out => {
-                if !adapter_is_discoverable(&conn, &adapters).await {
+                if adapter_is_discoverable(&conn, &adapters).await {
+                    was_discoverable = true;
+                    bt_watch.on_pairing_active(Instant::now());
+                } else if !bt_watch.in_pairing_settle(Instant::now()) {
                     if let Some(pid) = vbtd::vbtd_pid() {
                         let devs: Vec<_> = vbtd::discover(&conn, pid)
                             .await
@@ -3656,6 +3683,11 @@ const BT_PAUSE_GUARD_TICKS: u8 = 5;
 const BT_PREFERRED_SECS: u64 = 30;
 const PENDING_PROTO_WAIT_MS: u64 = 400;
 const EARLY_MAX_WINDOW_SECS: u64 = 45;
+/// Hold-off window for car-side outbound `ConnectSPP` after `BluetoothHMI`'s `"Add new"` pairing
+/// dialog was active (`Discoverable == true -> false`, `UiFlowGap.qml:992`), so `vbtd` and
+/// `BluetoothHMI` finish post-bonding HFP/A2DP/PBAP setup and modal contact-sync popups cleanly
+/// while still accepting phone-initiated inbound iAP2/WPP immediately (#98).
+const PAIRING_SETTLE_SECS: u64 = 12;
 
 /// Tracks Bluetooth device connection transitions so the bridge issues bounded car-side
 /// `ConnectSPP` attempts (up to `BT_RETRY_MAX` per BT connection episode, spaced by
@@ -3664,6 +3696,7 @@ const EARLY_MAX_WINDOW_SECS: u64 = 45;
 struct BtReconnectWatch {
     configured_delay: Option<u64>,
     cooldown_until: Option<Instant>,
+    pairing_settle_until: Option<Instant>,
     attempts: HashMap<String, (u8, Instant)>,
     pending: Option<(Instant, vbtd::Obj)>,
     preferred_path: Option<(String, Instant)>,
@@ -3681,6 +3714,7 @@ impl BtReconnectWatch {
         Self {
             configured_delay,
             cooldown_until: None,
+            pairing_settle_until: None,
             attempts: HashMap::new(),
             pending: None,
             preferred_path: None,
@@ -3706,6 +3740,18 @@ impl BtReconnectWatch {
         self.pending = None;
     }
 
+    fn on_pairing_active(&mut self, now: Instant) {
+        self.pending = None;
+        let until = now + Duration::from_secs(PAIRING_SETTLE_SECS);
+        if self.pairing_settle_until.is_none_or(|cur| cur < until) {
+            self.pairing_settle_until = Some(until);
+        }
+    }
+
+    fn in_pairing_settle(&self, now: Instant) -> bool {
+        self.pairing_settle_until.is_some_and(|until| now < until)
+    }
+
     /// After a CarPlay session vbtd waits 5 s before it reconnects the phone's Bluetooth, and the
     /// bridge dials only after that. Dial the same phone ourselves, once per session end: if it is
     /// gone, vbtd's own reconnect goes on as before. Opt-out: no_redial. Call after on_tunnel_end.
@@ -3727,6 +3773,7 @@ impl BtReconnectWatch {
         self.clear_redial();
         self.pending = None;
         self.cooldown_until = None;
+        self.pairing_settle_until = None;
         self.attempts.clear();
         self.preferred_path = Some((path, now + Duration::from_secs(BT_PREFERRED_SECS)));
     }
@@ -3735,6 +3782,7 @@ impl BtReconnectWatch {
         self.clear_redial();
         self.pending = None;
         self.cooldown_until = None;
+        self.pairing_settle_until = None;
         self.attempts.clear();
         self.preferred_path = None;
     }
@@ -3799,6 +3847,15 @@ impl BtReconnectWatch {
         if self.pending.is_some() {
             return None;
         }
+        if self.pairing_settle_until.is_some_and(|until| now < until) {
+            for (dev, connected) in states {
+                if !matches!(connected, Some(true)) {
+                    self.attempts.remove(&dev.path);
+                }
+            }
+            return None;
+        }
+        self.pairing_settle_until = None;
         if self.cooldown_until.is_some_and(|until| now < until) {
             for (dev, connected) in states {
                 if !matches!(connected, Some(true)) {
@@ -4439,6 +4496,47 @@ mod tests {
             watch.observe(t + Duration::from_secs(30), true, 4, 0, &[(&phone, Some(true))]).is_none(),
             "must stop after BT_RETRY_MAX so non-CarPlay phones never loop forever"
         );
+    }
+
+    #[test]
+    fn bt_reconnect_pairing_settle_holds_off_outbound_spp_until_settled_unless_ui_switched() {
+        let mut watch = BtReconnectWatch::new(Some(1));
+        let phone = dev("/dev_11_22_33_44_55_66");
+        let t0 = Instant::now();
+
+        // Pending ConnectSPP scheduled right before user taps "Add new" is cancelled immediately
+        assert!(watch.observe(t0, true, 0, 0, &[(&phone, Some(true))]).is_some());
+        assert!(watch.pending_at().is_some());
+        watch.on_pairing_active(t0 + Duration::from_secs(1));
+        assert!(watch.pending_at().is_none());
+        assert!(watch.in_pairing_settle(t0 + Duration::from_secs(2)));
+
+        // Newly bonded phone flips Discoverable -> false at t0 + 5 s: car-side ConnectSPP waits
+        // PAIRING_SETTLE_SECS (12 s) from last Discoverable==true so vbtd & BluetoothHMI finish
+        // post-bonding HFP/A2DP/PBAP setup and modal popups cleanly (#98).
+        watch.on_pairing_active(t0 + Duration::from_secs(5));
+        for dt in 5..(5 + PAIRING_SETTLE_SECS) {
+            assert!(
+                watch.observe(t0 + Duration::from_secs(dt), true, 0, 0, &[(&phone, Some(true))]).is_none(),
+                "must hold off car-side ConnectSPP at +{dt}s while post-pairing setup settles"
+            );
+        }
+
+        // Once PAIRING_SETTLE_SECS elapses without the phone opening SPP itself, schedules cleanly
+        let t_settled = t0 + Duration::from_secs(5 + PAIRING_SETTLE_SECS);
+        assert!(!watch.in_pairing_settle(t_settled));
+        let (fire_at, target) = watch
+            .observe(t_settled, true, 0, 0, &[(&phone, Some(true))])
+            .expect("should schedule fallback ConnectSPP after post-pairing settle window");
+        assert_eq!(target.path, phone.path);
+        assert_eq!(fire_at, t_settled + Duration::from_secs(1));
+
+        // Manual UI Switch button tap overrides pairing_settle_until immediately
+        watch.on_pairing_active(t_settled + Duration::from_secs(10));
+        assert!(watch.in_pairing_settle(t_settled + Duration::from_secs(11)));
+        watch.set_preferred(phone.path.clone(), t_settled + Duration::from_secs(11));
+        assert!(!watch.in_pairing_settle(t_settled + Duration::from_secs(11)));
+        assert!(watch.observe(t_settled + Duration::from_secs(11), true, 0, 0, &[(&phone, Some(true))]).is_some());
     }
 
     #[test]

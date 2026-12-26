@@ -4,6 +4,31 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.62 — 2026-12-26 — Split-Screen Climate Bar Overlap Fix (`Classic + VS`), Plain Hotspot Safety Net + Real `wpa_supplicant 2.5` CI Verification, and Post-Pairing Bluetooth Settle Guard (`#95`, `#96`, `#97`, `#98`)
+
+- **Fixes CarPlay climate bar overlapping navigation & media controls in Hyundai `1280×720` Split-Screen (`#95`, `#96`, reported by `@MMMZZZZ`, `SETUP` sync contributed by `@Adrixop95`):**
+  - **What happened:** When **Classic** CarPlay style was combined with **CarPlay Climate & Radio (`vs_listen`)** and **Square Corners** (`corners.conf`), `corners_apply()` bypassed `dock_info()` (`viewAreas` with `safeArea` and `viewAreaStatusBarEdge`) and the session `SETUP` reply only enabled `"viewAreas"` for themed `Apps`/`Ultra` sessions. In Hyundai's `1280×720` Split-Screen layout, iOS kept rendering a bottom dock + climate bar directly on top of CarPlay app buttons instead of reserving safe padding and switching to a Side dock.
+  - **How it is fixed:** `libcpaac.so` now always emits the full `dock_info()` `viewAreas` (`safeArea` inset + `viewAreaStatusBarEdge: 2` Side dock in `1280×720` Split-Screen, bottom dock with `safeArea` in `1920×720` Full-Screen) and enables `"viewAreas"` in the `SETUP` reply whenever `/info` describes `viewAreas`, backed by a 16-configuration automated CI layout matrix (`tests/display-layout.sh`).
+- **Plain WPA2-PSK hotspot fallback & real `wpa_supplicant 2.5` CI verification (`#97`, contributed by `@Adrixop95`):**
+  - If `wpa_supplicant` ever rejects a generated hotspot configuration on any firmware build, `ap_start()` now automatically retries with a minimal plain WPA2-PSK configuration (same SSID, password, and Wi-Fi channel, keeping the full config saved for the next start) so the car's Wi-Fi hotspot always comes on air.
+  - CI and Release builds now compile the exact official `wpa_supplicant 2.5` source (`scripts/test-wpa-conf.sh`) and parse every generated 2.4 GHz, 5 GHz, saved-boot, and fallback hotspot configuration with the real daemon before any release can ship.
+- **Post-pairing Bluetooth settle guard during phone clearing & re-pairing (`#98`, reported by `@MMMZZZZ`):**
+  - Holds off unsolicited car-side `ConnectSPP` calls for 12 seconds after `BluetoothHMI`'s `"Add New"` pairing mode finishes (`Discoverable: true → false`), re-verifies `Discoverable` and `Paired + Connected` state right before any scheduled `ConnectSPP` fires, and immediately refreshes paired-device protocol icons after pairing — preventing `iap2bt` from colliding with `vbtd` and `BluetoothHMI` post-bonding profile/contact-sync popups while still accepting phone-initiated CarPlay/Android Auto connections with zero delay.
+
+<details>
+<summary>Technical details</summary>
+
+- `vendor/cpaac.c`, `tests/display-layout.sh` (`#95`, `#96`):
+  - `corners_apply()` delegates `viewAreas` generation to `dock_info()` whenever `vs` (`VSPI_FILE`) or `dock_edge() > 0` is active (instead of writing a `safeArea`-less `corners_view_areas()` entry), `AirPlayCopyServerInfo()` unconditionally calls `dock_info()` for all `vs` sessions even when `cva` (`viewarea=1`) is set, and `enable_features()` enables `"viewAreas"` in `SETUP` on `(cva || has_dock || vs)` (matching `/info` across both `uiSync=0` and `uiSync=1`, `#96`).
+  - `tests/display-layout.sh` compiles the real `vendor/cpaac.c` display/feature functions (`-rdynamic`) against an in-memory CoreFoundation stand-in and asserts `/info` ↔ `SETUP` `viewAreas`, `safeArea`, `statusBarEdge`, and `cornerMasks` invariants across all 16 `{1920×720, 1280×720} × {Stock, Classic+VS, Apps, Ultra} × {Stock Corners, Square Corners}` combinations.
+- `templates/iap2_bridge.sh.in`, `tests/ap-conf.sh`, `scripts/test-wpa-conf.sh`, `.github/workflows/{ci,release}.yml` (`#97`):
+  - Adds `ap_conf_plain()` + automatic `_wrc != 0` fallback to `$R/plain-wpa_ap.conf` in `ap_start()`, includes `$R/plain-wpa_ap.conf` in `ap_pids()` for USB Wi-Fi mode, and validates all 16 generated configs + plain fallback against compiled `wpa_supplicant 2.5` (`SHA256 cce55bae483b364eae55c35ba567c279be442ed8bab5b80a3c7fb0d057b9b316`).
+- `third_party/ioniq5-mods/iap2-bridge/src/main.rs` (`#98`):
+  - Adds `PAIRING_SETTLE_SECS = 12` (`BtReconnectWatch::on_pairing_active` / `in_pairing_settle`), immediate post-pairing `bt_devs` + `refresh_paired_device_protos` discovery when `Discoverable` transitions `true -> false`, and `adapter_is_discoverable` + `device_ready_for_auto_spp` re-validation inside `bt_due`, `early`, and `connect_tick` (+ unit test `bt_reconnect_pairing_settle_holds_off_outbound_spp_until_settled_unless_ui_switched`).
+</details>
+
+---
+
 ## v1.2.61 — 2026-12-26 — Hotfix: Restore Wi-Fi Hotspot Startup (`wpa_supplicant 2.5`) & Bundle `IONIQ Tools v2.8.32` (`#94`, `ioniqApp#24`, `ioniqApp#40`)
 
 - **Urgent Wi-Fi hotspot startup fix (`#94`, found on Elantra CN7 `260820` & fixed by `@Adrixop95`):**
