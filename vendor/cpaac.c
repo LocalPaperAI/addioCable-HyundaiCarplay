@@ -1421,7 +1421,15 @@ static int fp_allowed(void)
 /* startSession: the phone took the reply. Says nothing about ours if the original wrote it. */
 static void fp_confirmed(void)
 {
+	g_vs_info = NULL;
 	if (__atomic_exchange_n(&g_fp_pending, 0, __ATOMIC_ACQ_REL)) fp_count(0);
+}
+/* Is this the marked /info? Only once: it is released after the reply, and the next plist at the same address
+ * (a SETUP reply) would be counted as another /info without a session. */
+static int fp_marked(const void *plist)
+{
+	const void *want = plist;
+	return plist && __atomic_compare_exchange_n(&g_vs_info, &want, NULL, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 }
 static uint8_t *fp_info(const void *plist, size_t *size)
 {
@@ -1444,7 +1452,7 @@ static uint8_t *fp_info(const void *plist, size_t *size)
 EXPORT const void *CFBinaryPlistV0Create(const void *plist, size_t *size, int32_t *err, void *d, void *e, void *f)
 {
 	static const void *(*real)(const void *, size_t *, int32_t *, void *, void *, void *);
-	if (plist && plist == g_vs_info && size) {
+	if (size && fp_marked(plist)) {
 		uint8_t *p = fp_info(plist, size);
 		if (p) {
 			if (err) *err = 0;
@@ -1468,7 +1476,7 @@ static void *fp_data(const void *plist)
 EXPORT void *CFBinaryPlistV0CreateData(const void *plist, int32_t *err, void *c, void *d, void *e, void *f)
 {
 	static void *(*real)(const void *, int32_t *, void *, void *, void *, void *);
-	void *data = plist && plist == g_vs_info ? fp_data(plist) : NULL;
+	void *data = fp_marked(plist) ? fp_data(plist) : NULL;
 	if (data) {
 		if (err) *err = 0;
 		return data;
@@ -1481,7 +1489,7 @@ EXPORT void *CFBinaryPlistV0CreateData(const void *plist, int32_t *err, void *c,
 EXPORT void *CFPropertyListCreateData(void *alloc, const void *plist, long format, unsigned long opts, void **err)
 {
 	static PlistDataFn real;
-	void *d = plist && plist == g_vs_info && format == 200 ? fp_data(plist) : NULL;
+	void *d = format == 200 && fp_marked(plist) ? fp_data(plist) : NULL;
 	if (d) {
 		if (err) *err = NULL;
 		return d;
