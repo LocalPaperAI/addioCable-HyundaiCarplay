@@ -118,7 +118,13 @@ mkdir -p "$OM" "$B" 2>/dev/null
 UP=""
 L(){ echo "[$(date '+%H:%M:%S' 2>/dev/null)${UP:+ up $(cut -d' ' -f1 /proc/uptime)}] $*" >> "$LOG" 2>/dev/null; [ -n "$UP" ] || sync 2>/dev/null; }
 R_(){ echo "$*" >> "$LOG" 2>/dev/null; }
-usb_mounts(){ awk '$2 ~ "^/media/usb"||$2 ~ "^/run/media"||$2 ~ "^/mnt/usb"{print $2}' /proc/mounts 2>/dev/null; }
+# No awk: this is asked some 20 times before the phone is dialled, and a process start takes ~65 ms at boot.
+MOUNTS=/proc/mounts
+usb_mounts(){
+  while read -r _um_dev _um_dir _um_rest; do
+    case "$_um_dir" in /media/usb*|/run/media*|/mnt/usb*) printf '%s\n' "$_um_dir" ;; esac
+  done 2>/dev/null < "$MOUNTS"
+}
 copy_usb(){
   _red=""
   for _rc in "$OM/iap2/collect_logs.sh" "$(dirname "$0")/collect_logs.sh" "$(dirname "$0")/../scripts/collect_logs.sh"; do
@@ -872,7 +878,6 @@ lane_send(){
 # Wi-Fi power saving adds latency to every frame the phone sends; turn it off where the driver lets us.
 power_save_off(){
   iw dev wlan0 set power_save off 2>>"$LOG"
-  L "power save: $(iw dev wlan0 get power_save 2>&1 | tr '\n' ' ')"
 }
 
 # --- channel interference mitigation (CIM) + channel timeline -----------------------------------
@@ -896,6 +901,7 @@ wl_(){
   fi
 }
 chanim_apply(){
+  _cp_sub=""
   [ ! -d "$USB_WIFI" ] || return 0   # the wl / bcmdhd tuning below is Broadcom-only
   _wln=$(wl_native_bin || true)
   # Re-apply low-latency SoftAP tuning AFTER wpa_supplicant brings wlan0 up, because dhd_open ->
@@ -926,7 +932,11 @@ chanim_apply(){
     fi
     if cpie_wanted; then
       on_5g && _cp_is5=1 || _cp_is5=0
-      _cp_sub=$(carplay_ie_subtlvs "$_cp_is5")
+      # ap_up_saved has just built the same element for the beacon: 30 processes less
+      case "${_ve_is5:-}:${_ves:-}" in
+        "$_cp_is5":6b03000a01dd??00a040?*) _cp_sub=${_ves#6b03000a01dd??00a040} ;;
+        *) _cp_sub=$(carplay_ie_subtlvs "$_cp_is5") ;;
+      esac
       if [ -n "$_cp_sub" ]; then
         _cp_len=$(( 3 + ${#_cp_sub} / 2 ))
         _vie=$("$_wln" -i wlan0 vndr_ie 2>/dev/null || true)
@@ -937,11 +947,6 @@ chanim_apply(){
           "$_wln" -i wlan0 del_ie 7 "$_cp_len" 00:A0:40 "$_cp_sub" >/dev/null 2>&1 || true
           "$_wln" -i wlan0 add_ie 7 "$_cp_len" 00:A0:40 "$_cp_sub" >/dev/null 2>&1 || true
         fi
-        _hw_cpie=no
-        "$_wln" -i wlan0 vndr_ie 2>/dev/null | grep -qi '00:a0:40' && _hw_cpie=yes
-        carplay_ie_meta
-        [ "$_cp_is5" = "1" ] && _cp_fl="0x0021(5G)" || _cp_fl="0x0022(2.4G)"
-        L "carplay_ie: 802.11u vehicular (6b03000a01) + Apple CarPlay (00:A0:40, flags=$_cp_fl, mfg=$_cp_mfg, model='$_cp_model', len=$_cp_len, hw_vndr_ie=$_hw_cpie)"
       fi
     fi
   fi
@@ -952,8 +957,21 @@ chanim_apply(){
     else
       L "CIM off: $("$B/iap2bt" wlcmd wlan0 chanim_mode 0 2>&1)"
     fi
-    L "CIM after: chanim_mode $(wl_ chanim_mode) / chanspec $(wl_ chanspec)"
   fi
+}
+# What power_save_off and chanim_apply did, for the log. Runs after ap.ready: the phone does not wait for it.
+radio_report(){
+  L "power save: $(iw dev wlan0 get power_save 2>&1 | tr '\n' ' ')"
+  [ ! -d "$USB_WIFI" ] || return 0
+  if [ -n "${_cp_sub:-}" ]; then
+    _hw_cpie=no
+    "$_wln" -i wlan0 vndr_ie 2>/dev/null | grep -qi '00:a0:40' && _hw_cpie=yes
+    carplay_ie_meta
+    [ "$_cp_is5" = "1" ] && _cp_fl="0x0021(5G)" || _cp_fl="0x0022(2.4G)"
+    L "carplay_ie: 802.11u vehicular (6b03000a01) + Apple CarPlay (00:A0:40, flags=$_cp_fl, mfg=$_cp_mfg, model='$_cp_model', len=$_cp_len, hw_vndr_ie=$_hw_cpie)"
+  fi
+  chanim_wanted && L "CIM after: chanim_mode $(wl_ chanim_mode) / chanspec $(wl_ chanspec)"
+  return 0
 }
 # One line every 5 s in tmpfs ($R/iap2-chanmon.log) when diagnostics are active.
 chan_mon(){
@@ -1043,6 +1061,7 @@ ap_keeper(){
         write_aa_env
         ap_ready_set
         chanim_apply
+        radio_report
         fails=0; _on_air=1
       else
         fails=$((fails+1)); L "AP still down: $(ap_brief)"
@@ -1321,6 +1340,7 @@ ap_finish(){
   if [ -n "$_gate" ]; then write_ids
   elif ids_ready; then ap_ready_set; write_ids
   else write_ids; ap_ready_set; fi
+  radio_report
   wl_ap_report
   if [ -d "$USB_WIFI" ] && cpie_wanted; then
     carplay_ie_meta
