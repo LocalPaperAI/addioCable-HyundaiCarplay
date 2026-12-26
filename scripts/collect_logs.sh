@@ -255,6 +255,12 @@ redact_stream() {
 				line = replace_literal(line, sec[i], "<PSK-REDACTED>")
 			}
 		}
+		# The most common line of iap2bt.log holds nothing but a time, a message id and a size:
+		# with no secret in it (above), it needs none of the filters below.
+		if (line ~ /^[[:space:]]*\[ *[0-9]+\.[0-9]+\] (tunnel )?iAP2 <- 0x[0-9A-F][0-9A-F][0-9A-F][0-9A-F] \([0-9]+ bytes\)$/) {
+			print line
+			next
+		}
 		if (line ~ /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9](\.[0-9]+)?  (RX   0x[0-9A-Fa-f]+ |TX   0x[0-9A-Fa-f]+ |MCU[<>] )[0-9A-Fa-f ]+$/) {
 			if (line ~ /  TX   0x0*(6[Ee]7|49[Bb])  /) {
 				sub(/  [0-9A-Fa-f][0-9A-Fa-f]( [0-9A-Fa-f][0-9A-Fa-f])*$/, "  <CANTP-ROAD-REDACTED>", line)
@@ -437,8 +443,34 @@ if [ "$POPUP_ONLY" = "1" ]; then
 fi
 
 STAGE="/tmp/addiocollect.$$"
-trap 'rm -rf "$STAGE"' EXIT INT TERM
+_job_pids=""
+trap 'rm -rf "$STAGE"' EXIT
+# Stopped from outside (time limit, stick pulled): end here, do not go on without the staging files.
+trap 'kill $_job_pids 2>/dev/null; exit 130' INT
+trap 'kill $_job_pids 2>/dev/null; exit 143' TERM
 mkdir -p "$STAGE/logs" || exit 1
+
+# The filter is the slow part and runs on one core per file: redact_bg starts it in the background
+# and leaves a core to CarPlay. redact_wait must follow before anything reads the results.
+_cpus=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null)
+case "$_cpus" in ''|*[!0-9]*) _cpus=2 ;; esac
+_jobs_max=$((_cpus - 1)); [ "$_jobs_max" -ge 1 ] || _jobs_max=1; [ "$_jobs_max" -le 3 ] || _jobs_max=3
+_jobs_max=${COLLECT_JOBS:-$_jobs_max}
+_job_n=0
+redact_bg() {
+	[ -f "$1" ] || return 0
+	redact_file "$@" &
+	_job_pids="$_job_pids $!"; _job_n=$((_job_n + 1))
+	if [ "$_job_n" -ge "$_jobs_max" ]; then	# POSIX sh has no `wait -n`: wait for the oldest
+		set -- $_job_pids
+		wait "$1"; shift
+		_job_pids="$*"; _job_n=$((_job_n - 1))
+	fi
+}
+redact_wait() {
+	[ -z "$_job_pids" ] || wait $_job_pids
+	_job_pids=""; _job_n=0
+}
 
 redact_file() {
 	_src=$1; _dst=$2; _max=${3:-0}
@@ -642,26 +674,26 @@ redact_file() {
 
 # ---- 2. Copy & redact individual logs into staging logs/ -----------------------------------
 for f in INSTALL.log CONTROL.log SINON.log ERIS.log; do
-	redact_file "$USB/$f" "$STAGE/logs/$f" 204800
+	redact_bg "$USB/$f" "$STAGE/logs/$f" 204800
 done
 
-redact_file "$RW_OM/iap2-bridge-boot.log" "$STAGE/logs/iap2-bridge-boot.log" 262144
-redact_file "$RW_OM/iap2-usb-watch.log" "$STAGE/logs/iap2-usb-watch.log" 65536
-redact_file "$RW_OM/iap2bt.log" "$STAGE/logs/iap2bt.log" 524288
-redact_file "$RW_OM/iap2-hudshim.log" "$STAGE/logs/iap2-hudshim.log" 262144
-redact_file "$RW_OM/iap2-ap.log" "$STAGE/logs/iap2-ap.log" 262144
-redact_file "$RW_OM/iap2-wpa5.log" "$STAGE/logs/iap2-wpa5.log" 262144
-redact_file "$RW_OM/iap2-dhcp.log" "$STAGE/logs/iap2-dhcp.log" 262144
-redact_file "$RW_OM/iap2-on.out" "$STAGE/logs/iap2-on.out" 131072
-redact_file "$RW_OM/flight-recorder.log" "$STAGE/logs/flight-recorder.log" 262144
-redact_file "/tmp/flight_watch/telemetry.tsv" "$STAGE/logs/flight-telemetry.tsv" 65536
-redact_file "/tmp/flight_watch/dbus-events.log" "$STAGE/logs/flight-dbus-events.log" 65536
+redact_bg "$RW_OM/iap2-bridge-boot.log" "$STAGE/logs/iap2-bridge-boot.log" 262144
+redact_bg "$RW_OM/iap2-usb-watch.log" "$STAGE/logs/iap2-usb-watch.log" 65536
+redact_bg "$RW_OM/iap2bt.log" "$STAGE/logs/iap2bt.log" 524288
+redact_bg "$RW_OM/iap2-hudshim.log" "$STAGE/logs/iap2-hudshim.log" 262144
+redact_bg "$RW_OM/iap2-ap.log" "$STAGE/logs/iap2-ap.log" 262144
+redact_bg "$RW_OM/iap2-wpa5.log" "$STAGE/logs/iap2-wpa5.log" 262144
+redact_bg "$RW_OM/iap2-dhcp.log" "$STAGE/logs/iap2-dhcp.log" 262144
+redact_bg "$RW_OM/iap2-on.out" "$STAGE/logs/iap2-on.out" 131072
+redact_bg "$RW_OM/flight-recorder.log" "$STAGE/logs/flight-recorder.log" 262144
+redact_bg "/tmp/flight_watch/telemetry.tsv" "$STAGE/logs/flight-telemetry.tsv" 65536
+redact_bg "/tmp/flight_watch/dbus-events.log" "$STAGE/logs/flight-dbus-events.log" 65536
 # The last three boots (rotate_boot_history) - a collect stick on a single-port car replaces the
 # adapter, so the boot worth reading is usually an earlier one - and the saved AP and bridge
 # config those boots reuse, with the passphrase blanked.
 for _h in 1 2 3; do
 	for _hf in "$RW_OM/history/prev-$_h"/*; do
-		[ -f "$_hf" ] && redact_file "$_hf" "$STAGE/logs/prev-$_h-${_hf##*/}" 262144
+		[ -f "$_hf" ] && redact_bg "$_hf" "$STAGE/logs/prev-$_h-${_hf##*/}" 262144
 	done
 done
 for _cf in "$RW_OM/iap2/boot-ap.conf" "$RW_OM/iap2/boot.conf"; do
@@ -670,21 +702,23 @@ for _cf in "$RW_OM/iap2/boot-ap.conf" "$RW_OM/iap2/boot.conf"; do
 		redact_stream > "$STAGE/logs/saved-${_cf##*/}.txt"
 done
 
-redact_file "$RUN_DIR/cpaac.log" "$STAGE/logs/cpaac-run.log" 393216
-redact_file "$RUN_DIR/cpaac-prev.log" "$STAGE/logs/cpaac-prev.log" 262144
-redact_file "$RUN_DIR/cpaac-ultra.log" "$STAGE/logs/cpaac-ultra.log" 262144
-redact_file "$RUN_DIR/iap2vs.log" "$STAGE/logs/iap2vs.log" 262144
-redact_file "$RUN_DIR/hud-shim.log" "$STAGE/logs/hud-shim.log" 262144
+redact_bg "$RUN_DIR/cpaac.log" "$STAGE/logs/cpaac-run.log" 393216
+redact_bg "$RUN_DIR/cpaac-prev.log" "$STAGE/logs/cpaac-prev.log" 262144
+redact_bg "$RUN_DIR/cpaac-ultra.log" "$STAGE/logs/cpaac-ultra.log" 262144
+redact_bg "$RUN_DIR/iap2vs.log" "$STAGE/logs/iap2vs.log" 262144
+redact_bg "$RUN_DIR/hud-shim.log" "$STAGE/logs/hud-shim.log" 262144
 for _btf in aprojection_backtrace.txt AppManager_deregister.txt AppManager_backtrace.txt; do
 	if [ -f "$LOG_DATA/backtrace/$_btf" ]; then
 		tail -c 65536 "$LOG_DATA/backtrace/$_btf" 2>/dev/null | tr -cd '\11\12\15\40-\176' | redact_stream > "$STAGE/logs/$_btf"
 	fi
 done
 if [ -f "$RUN_DIR/iap2-chanmon.log" ]; then
-	redact_file "$RUN_DIR/iap2-chanmon.log" "$STAGE/logs/iap2-chanmon.log" 262144
+	redact_bg "$RUN_DIR/iap2-chanmon.log" "$STAGE/logs/iap2-chanmon.log" 262144
 elif [ -f "$RW_OM/iap2-chanmon.log" ]; then
-	redact_file "$RW_OM/iap2-chanmon.log" "$STAGE/logs/iap2-chanmon.log" 262144
+	redact_bg "$RW_OM/iap2-chanmon.log" "$STAGE/logs/iap2-chanmon.log" 262144
 fi
+
+redact_wait
 
 # ---- 3. Decoded DLT extracts (newest 2 .dlt files if dlt-convert exists) -------------------
 if command -v dlt-convert >/dev/null 2>&1; then
@@ -698,22 +732,32 @@ if command -v dlt-convert >/dev/null 2>&1; then
 		fi
 	done
 	if [ -n "$_dlt_files" ]; then
-		{
+		# Decoded once and read by both filters: decoding is slow, and the text is too big to keep in RAM.
+		dlt_text() {
 			for _df in $_dlt_files; do
 				echo "--- DLT: $_df ---"
 				dlt-convert -a "$_df" 2>/dev/null
 			done
-		} | grep -aE ' PRJA | PRJP | AAP | APPR | IAP2 | VBT | BTUI | APPM | WIFM | CONN |AppProjection|CarPlay|AirPlay|AndroidAuto|CAAPCtrl|CCarPlayCtrl|PeriodicPing|TcpTransport|TcpServer|iAP2|vbtd|wlan0|wpa_supplicant|SigNum|segfault|backtrace' \
+		}
+		dlt_projection() {
+			grep -aE ' PRJA | PRJP | AAP | APPR | IAP2 | VBT | BTUI | APPM | WIFM | CONN |AppProjection|CarPlay|AirPlay|AndroidAuto|CAAPCtrl|CCarPlayCtrl|PeriodicPing|TcpTransport|TcpServer|iAP2|vbtd|wlan0|wpa_supplicant|SigNum|segfault|backtrace' \
 		  | grep -avE 'BluetoothAppEngine|BluetoothMedia::GetDefaultPlayer|getNowPlayingIndex|GetExistNowPlayingList|slotControlPlaybackFromASW|handleSatellitesDataFromLM' \
 		  | tail -n 500 | redact_stream > "$STAGE/logs/dlt-projection-bt-wifi.txt"
-
-		{
-			for _df in $_dlt_files; do
-				echo "--- DLT: $_df ---"
-				dlt-convert -a "$_df" 2>/dev/null
-			done
-		} | grep -aE 'MMUS.*WRITE Data|04 cc|04 e8|06 3e|06 e7|01 15|01 23|01 e7|04 9b|sendTurnData|sendCluster|PE02|AppNavi|NaviInfo|TurnByTurn' \
+		}
+		dlt_cluster() {
+			grep -aE 'MMUS.*WRITE Data|04 cc|04 e8|06 3e|06 e7|01 15|01 23|01 e7|04 9b|sendTurnData|sendCluster|PE02|AppNavi|NaviInfo|TurnByTurn' \
 		  | tail -n 300 | redact_stream > "$STAGE/logs/dlt-cluster-tbt-can.txt"
+		}
+		if mkfifo "$STAGE/dlt.fifo" 2>/dev/null || mknod "$STAGE/dlt.fifo" p 2>/dev/null; then
+			dlt_cluster < "$STAGE/dlt.fifo" &
+			_dlt_pid=$!
+			dlt_text | tee "$STAGE/dlt.fifo" | dlt_projection
+			wait "$_dlt_pid"
+			rm -f "$STAGE/dlt.fifo"
+		else
+			dlt_text | dlt_projection
+			dlt_text | dlt_cluster
+		fi
 	fi
 fi
 

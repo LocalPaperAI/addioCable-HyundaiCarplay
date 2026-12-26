@@ -17,6 +17,7 @@ mod conf;
 mod dhcpd;
 mod ev;
 mod fifo;
+mod framelog;
 mod hud;
 mod mdns;
 mod mfi;
@@ -2042,6 +2043,8 @@ async fn run(mut c: conf::Conf) {
     }
     let mut tun: Option<WriteHalf<DuplexStream>> = None;
     let mut tun_n = 0u64;
+    let mut bt_frames = framelog::FrameLog::new("iAP2", Instant::now());
+    let mut tun_frames = framelog::FrameLog::new("tunnel iAP2", Instant::now());
     let mut hud = hud::Hud::new_for_car(&c.hud_tty, &c.hud_profile, c.detected_name.as_deref().unwrap_or(""));
     hud.units = hud::Units::parse(&c.hud_units);
     hud.own = c.hud_own.clone();
@@ -2504,6 +2507,7 @@ async fn run(mut c: conf::Conf) {
                     }
                     tun_n += 1;
                     log!("tunnel: CarPlay session started - iAP2 session T{tun_n} inside it");
+                    tun_frames.restart(Instant::now());
                     state("tunnel_start");
                     let (ours, theirs) = tokio::io::duplex(1 << 16);
                     let (mut rd, wr) = tokio::io::split(ours);
@@ -2592,6 +2596,9 @@ async fn run(mut c: conf::Conf) {
                 },
                 tunnel::Up::End => {
                     if let Some(mut old) = tun.take() {
+                        if let Some(line) = tun_frames.flush(Instant::now()) {
+                            log!("{line}");
+                        }
                         log!("tunnel: CarPlay session ended - closing iAP2 session T{tun_n}");
                         state("tunnel_end");
                         hud.end("the CarPlay session ended");
@@ -2656,6 +2663,9 @@ async fn run(mut c: conf::Conf) {
                 if ended_tun != tun_n || tun.is_none() {
                     continue;
                 }
+                if let Some(line) = tun_frames.flush(Instant::now()) {
+                    log!("{line}");
+                }
                 log!("tunnel: iAP2 session T{ended_tun} exited without Up::End - cleaning up");
                 if let Some(mut old) = tun.take() {
                     let _ = old.shutdown().await;
@@ -2679,8 +2689,8 @@ async fn run(mut c: conf::Conf) {
             Some(ev) = ev_rx.recv() => {
                 match &ev {
                     BringupEvent::Incoming { msg_id, frame } => {
-                        if *msg_id != 0x5001 || std::path::Path::new("/run/iap2bt/cpaac.diag").exists() {
-                            log!("iAP2 <- 0x{msg_id:04X} ({} bytes)", frame.len());
+                        for line in bt_frames.frame(Instant::now(), *msg_id, frame.len()) {
+                            log!("{line}");
                         }
                         hud.on_frame(frame);
                         np.on_frame(*msg_id, frame);
@@ -2714,8 +2724,8 @@ async fn run(mut c: conf::Conf) {
             Some(ev) = tev_rx.recv() => {
                 match &ev {
                     BringupEvent::Incoming { msg_id, frame } => {
-                        if *msg_id != 0x5001 || std::path::Path::new("/run/iap2bt/cpaac.diag").exists() {
-                            log!("tunnel iAP2 <- 0x{msg_id:04X} ({} bytes)", frame.len());
+                        for line in tun_frames.frame(Instant::now(), *msg_id, frame.len()) {
+                            log!("{line}");
                         }
                         hud.on_frame(frame);
                         np.on_frame(*msg_id, frame);

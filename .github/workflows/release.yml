@@ -86,6 +86,7 @@ jobs:
           ./tests/usb-failed.sh
           sh tests/boot-recycle.sh
           sh tests/redact.sh
+          sh tests/collect-logs.sh
           sh tests/ultra-keepalive.sh
           sh tests/split-coldboot.sh
 
