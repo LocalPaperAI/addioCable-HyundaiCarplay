@@ -59,7 +59,7 @@ vbt_name(){
 }
 vbt_custom_name(){
   [ -f "$OM/iap2/model_ssid" ] && return 0
-  for _m in $(awk '$2 ~ "^/media/usb"||$2 ~ "^/run/media"||$2 ~ "^/mnt/usb"{print $2}' /proc/mounts 2>/dev/null); do
+  for _m in $(usb_mounts); do
     [ -f "$_m/iap2_model_ssid" ] && return 0
   done
   _vbt_c=$(sed -n 's/.*"Device Name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$VBT_CONF" 2>/dev/null | head -1 | tr -cd '\40-\176' | tr -d '"\\' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | cut -c1-32 | sed 's/[[:space:]]*$//')
@@ -535,14 +535,33 @@ cpie_wanted(){
   case "$(wireless_mode)" in aa) return 1 ;; esac
   return 0
 }
+# cpie_plain <text>: only characters that need no filtering, at most 32. Written out: ranges depend on the locale.
+cpie_plain(){
+  case "$1" in ''|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789\ ._-]*) return 1 ;; esac
+  [ ${#1} -le 32 ]
+}
+# The usual name is converted by the shell itself: a process start takes ~60 ms while the unit boots, and the
+# phone waits for the hotspot.
 cpie_str_hex(){
+  if cpie_plain "${1:-}"; then
+    _cs=$1
+    while [ -n "$_cs" ]; do _cr=${_cs#?}; printf '%02x' "'${_cs%"$_cr"}"; _cs=$_cr; done
+    return 0
+  fi
   _cs=$(printf '%s' "${1:-}" | tr -cd '\40-\176' | cut -c1-32)
   [ -n "$_cs" ] || return 0
   printf '%s' "$_cs" | od -An -v -tx1 2>/dev/null | tr -d ' \n\t' | tr A-F a-f
 }
+# mac_hex <address>: without colons, lower case, into $_mh
+mac_hex(){
+  _mh=$1
+  while :; do case "$_mh" in *:*) _mh=${_mh%%:*}${_mh#*:} ;; *) break ;; esac; done
+  case "$_mh" in *[ABCDEF]*) _mh=$(printf '%s' "$_mh" | tr A-F a-f) ;; esac
+}
 carplay_ie_meta(){
-  refresh_vbt_name
-  if [ -n "${_vbt_name:-}" ]; then
+  [ -n "${_vbt_fresh:-}" ] || refresh_vbt_name   # bootrun has read the names a few seconds earlier
+  if cpie_plain "${_vbt_name:-}"; then _cp_model=$_vbt_name
+  elif [ -n "${_vbt_name:-}" ]; then
     _cp_model=$(printf '%s' "$_vbt_name" | tr -cd '\40-\176' | cut -c1-32)
   else
     case "${SSID:-}" in
@@ -562,23 +581,25 @@ carplay_ie_meta(){
       _cp_mfg="Hyundai" ;;
   esac
   _cp_dev="${_vbt_custom:-$_cp_model}"
-  _cp_bt_hex=$(tr -d '\r\n' < "$VBT_CONF" 2>/dev/null | sed -n 's/.*"Device Address"[^"]*"\([0-9A-Fa-f:]*\)".*/\1/p' | tr -d ':[:space:]' | tr A-F a-f)
+  _cp_bt_hex=$(tr -d '\r\n' < "$VBT_CONF" 2>/dev/null | sed -n 's/.*"Device Address"[^"]*"\([0-9A-Fa-f:]*\)".*/\1/p')
+  mac_hex "$_cp_bt_hex"; _cp_bt_hex=$_mh
   case "$_cp_bt_hex" in
     000000000000|ffffffffffff) _cp_bt_hex="" ;;
     [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
     *) _cp_bt_hex="" ;;
   esac
-  _cp_wl_raw=$(tr -d '\r\n ' < "$WLAN_ADDR_FILE" 2>/dev/null)
+  _cp_wl_raw=""; { read -r _cp_wl_raw < "$WLAN_ADDR_FILE"; } 2>/dev/null || true
   if [ -n "$_cp_wl_raw" ]; then
     _cp_wl_up=$(printf '%s' "$_cp_wl_raw" | tr a-f A-F)
-    if [ "$(cat "$OM/iap2/wlan0.mac" 2>/dev/null)" != "$_cp_wl_up" ]; then
+    _cp_wl_old=""; { read -r _cp_wl_old < "$OM/iap2/wlan0.mac"; } 2>/dev/null || true
+    if [ "$_cp_wl_old" != "$_cp_wl_up" ]; then
       mkdir -p "$OM/iap2" 2>/dev/null
       printf '%s\n' "$_cp_wl_up" > "$OM/iap2/wlan0.mac.tmp" 2>/dev/null && chmod 644 "$OM/iap2/wlan0.mac.tmp" 2>/dev/null && mv -f "$OM/iap2/wlan0.mac.tmp" "$OM/iap2/wlan0.mac" 2>/dev/null || true
     fi
   elif [ -s "$OM/iap2/wlan0.mac" ]; then
     _cp_wl_raw=$(tr -d '\r\n ' < "$OM/iap2/wlan0.mac" 2>/dev/null)
   fi
-  _cp_wl_hex=$(printf '%s' "${_cp_wl_raw:-}" | tr -d ':[:space:]' | tr A-F a-f)
+  mac_hex "${_cp_wl_raw:-}"; _cp_wl_hex=$_mh
   case "$_cp_wl_hex" in
     000000000000|ffffffffffff) _cp_wl_hex="" ;;
     [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
@@ -1316,6 +1337,7 @@ ap_finish(){
   # first and only refresh them after (each file is replaced with a rename).
   _gate=""
   if aa_env_ready && ids_ready; then ap_ready_set; _gate=1; fi
+  vs_wait
   ap_creds
   write_aa_env
   if [ -n "$_gate" ]; then write_ids
@@ -1586,16 +1608,19 @@ audio_off_reason(){
   [ -f "$OM/iap2/noaudio" ] && { echo "$OM/iap2/noaudio"; return; }
   for m in $(usb_mounts); do [ -f "$m/iap2_noaudio" ] && { echo "$m/iap2_noaudio"; return; }; done
 }
+mode_of(){   # mode_of <file>: its first mode= value into $_wm; read is a shell builtin, sed|tr|head are not
+  while read -r _wl || [ -n "$_wl" ]; do
+    case "$_wl" in mode=*) _wm=${_wl#mode=}; _wm=${_wm%"$CR"}; _wm=${_wm#"${_wm%%[! ]*}"}; _wm=${_wm%"${_wm##*[! ]}"}; return 0 ;; esac
+  done 2>/dev/null < "$1"
+}
 wireless_mode(){
-  _wm=""
+  _wm=""; CR=$(printf '\r')
   for m in $(usb_mounts); do
     [ -f "$m/iap2_mode.conf" ] || continue
-    _wm=$(sed -n 's/^[[:space:]]*mode=//p' "$m/iap2_mode.conf" 2>/dev/null | tr -d '\r[:space:]' | head -1)
+    mode_of "$m/iap2_mode.conf"
     [ -n "$_wm" ] && break
   done
-  if [ -z "$_wm" ] && [ -f "$OM/iap2/mode.conf" ]; then
-    _wm=$(sed -n 's/^[[:space:]]*mode=//p' "$OM/iap2/mode.conf" 2>/dev/null | tr -d '\r[:space:]' | head -1)
-  fi
+  if [ -z "$_wm" ] && [ -f "$OM/iap2/mode.conf" ]; then mode_of "$OM/iap2/mode.conf"; fi
   case "$_wm" in
     aa|AA|android-auto|android_auto|androidauto) echo aa ;;
     both|BOTH|all|ALL) echo both ;;
@@ -2160,7 +2185,13 @@ start_iap2bt(){
   : > "$BLOG"
   setsid "$B/iap2bt" run "$CONF" >> "$BLOG" 2>&1 < /dev/null &
   echo $! > "$R/pid"; L "iap2bt started, pid $(cat "$R/pid")"
-  start_vs
+  # bootrun: the hotspot does not wait for iap2vs (~1 s); vs_wait comes before anything touches the same files
+  if [ -n "${BOOT_VS_BG:-}" ]; then start_vs < /dev/null & _vs_bg=$!
+  else start_vs; fi
+}
+vs_wait(){
+  [ -z "${_vs_bg:-}" ] || wait "$_vs_bg" || true
+  _vs_bg=""
 }
 
 # ---- start at boot (Owner menu "Start at boot" = $OM/iap2/autostart; unit om-iap2-boot.service) ----
@@ -2646,7 +2677,7 @@ connect_early=20"
   L "bootrun: waiting for vbtd and the session bus"
   i=0; while [ $i -lt 240 ] && { [ -z "$(vbtd_pid)" ] || [ ! -s /tmp/session_appmgr.env ]; }; do sleep 0.25; i=$((i+1)); done
   L "vbtd pid $(vbtd_pid || true), session bus $([ -s /tmp/session_appmgr.env ] && echo ready || echo 'NOT ready')"
-  refresh_vbt_name
+  refresh_vbt_name; [ -z "${_vbt_name:-}" ] || _vbt_fresh=1   # no name yet: ask again later
   L "vehicle model name: '${_vbt_name:-unknown/placeholder}' custom='${_vbt_custom:-none}' -> AP SSID $SSID"
   cp "$(dirname "$0")/iap2bt" "$B/iap2bt" && chmod 755 "$B/iap2bt"; chsmack -a '_' "$B/iap2bt" 2>/dev/null
   # vbtd must run the patched image BEFORE iap2bt listens - a restart later would drop the listen
@@ -2700,7 +2731,8 @@ connect_early=20"
     printf '%s\n' "$BOOT_CONNECT" >> "$CONF"
     append_extra_boot
     prestage_aa_env_saved
-    start_iap2bt; BR=1; L "iap2bt started from the saved config ($(sed -n 's/^ssid=//p' "$CONF"), channel $(sed -n 's/^channel=//p' "$CONF"))"
+    BOOT_VS_BG=1; start_iap2bt; BOOT_VS_BG=""
+    BR=1; L "iap2bt started from the saved config ($(sed -n 's/^ssid=//p' "$CONF"), channel $(sed -n 's/^channel=//p' "$CONF"))"
   else
     L "no saved config yet (no good \`on\` since the install) - iap2bt starts once the AP is up"
   fi
@@ -2716,6 +2748,7 @@ connect_early=20"
   AP_SSID=""; AP_PSK=""
   if ap_up_saved; then ap_finish
   else L "full AP setup"; ap_up; fi
+  vs_wait
   ids_ready || write_ids   # ap_finish has done it, unless the AP setup gave up before that
   ensure_ll6
   CH=$(ap_chan); CH=${CH:-6}

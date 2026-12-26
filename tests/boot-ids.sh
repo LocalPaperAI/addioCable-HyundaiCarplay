@@ -20,7 +20,7 @@ echo "aa:bb:cc:dd:ee:ff" > "$TMP/net/address"
 echo "bplist00 description" > "$OM/iap2/vspi.bplist"
 : > "$OM/iap2/vs_listen"; : > "$OM/iap2/vs_ultra"
 
-for f in ids_commit ids_ready write_ids ap_finish aa_env_ready; do
+for f in ids_commit ids_ready write_ids ap_finish aa_env_ready start_iap2bt vs_wait; do
 	awk -v n="$f" 'index($0, n "(){") == 1 { on = 1 } on { print } on && /^}/ { exit }' "$SRC"
 done | sed "s|/sys/class/net/wlan0/|$TMP/net/|g; s|/app/data/vbt/|$TMP/|g; s|/proc/sys/|$TMP/nosys/|g" > "$TMP/fns.sh"
 grep -q '^write_ids' "$TMP/fns.sh" || fail "write_ids not found in $SRC"
@@ -69,6 +69,17 @@ STICK=$TMP/stick; mkdir -p "$STICK"; : > "$STICK/iap2_noids"; : > "$STICK/iap2_o
 write_ids
 [ ! -e "$R/cpaac.ids" ] && [ -f "$R/cpaac.opus48" ] || fail "iap2_noids / iap2_opus48"
 STICK=""; : > "$OM/iap2/vs_listen"
+
+# --- at boot the hotspot does not wait for iap2vs; the first refresh of the same files does ---
+BLOG=$TMP/blog; CONF=$TMP/conf
+printf '#!/bin/sh\n' > "$B/iap2bt"; chmod +x "$B/iap2bt"
+command -v setsid > /dev/null || setsid() { "$@"; }
+start_vs() { sleep 1; echo vs >> "$TMP/vs"; }
+: > "$TMP/vs"; BOOT_VS_BG=1; start_iap2bt; BOOT_VS_BG=""
+[ ! -s "$TMP/vs" ] || fail "start_iap2bt waited for iap2vs at boot"
+vs_wait; [ -s "$TMP/vs" ] || fail "vs_wait did not wait for iap2vs"
+vs_wait
+: > "$TMP/vs"; start_iap2bt; [ -s "$TMP/vs" ] || fail "outside boot start_iap2bt returns before iap2vs is up"
 
 # --- 5. ap_finish: ready first when the IDs are already right, after write_ids otherwise ---
 for f in ap_fw_up ensure_ll6 dhcp_up ap_creds wl_ap_report power_save_off chanim_apply kill_pidfile start_ap_keeper wpa_st iw ip; do eval "$f() { :; }"; done

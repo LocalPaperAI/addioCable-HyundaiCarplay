@@ -19,7 +19,7 @@ echo '{"Default Device Name": "Elantra", "Device Name": "", "Device Address": "0
 echo 02:00:00:44:55:66 > "$WLAN_ADDR_FILE"
 for fn in vbt_name vbt_custom_name vbt_model_ssid refresh_vbt_name p2p_disabled_wanted band_24_wanted no_vht_wanted \
           ht40_only_wanted ap_idle_opt ap_conf_plain ap_start cpie_wanted cpie_str_hex carplay_ie_meta carplay_ie_subtlvs \
-          carplay_ap_vendor_elems vehicular_ie_wanted conf_24 conf_5 wireless_mode ap_up_saved; do
+          carplay_ap_vendor_elems vehicular_ie_wanted mode_of cpie_plain mac_hex conf_24 conf_5 wireless_mode ap_up_saved; do
     awk -v n="$fn" 'index($0, n "(){") == 1 { on = 1 } on { print } on && /}[[:space:]]*$/ && (/^}/ || index($0, n "(){") == 1) { exit }' "$SRC"
 done | sed "s|/usr/sbin/wpa_supplicant|$TMP/wpa|" > "$TMP/fns.sh"
 L() { :; }; R_() { :; }; usb_mounts() { :; }; ap_pids() { :; }; ip() { :; }; wl() { echo ok; }
