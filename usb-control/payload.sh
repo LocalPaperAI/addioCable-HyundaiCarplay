@@ -686,7 +686,7 @@ if has_marker corners-on || has_marker corners-maskonly || has_marker corners-vi
 	if has_marker deploy || has_marker deploy-all; then log "corners: a deploy is pending - continuing"; else exit 0; fi
 fi
 
-if has_marker lang-en || has_marker lang-de || has_marker lang-fr || has_marker lang-it || has_marker lang-sv || has_marker lang-tr || has_marker lang-pl; then
+if has_marker lang-en || has_marker lang-de || has_marker lang-fr || has_marker lang-it || has_marker lang-sv || has_marker lang-tr || has_marker lang-pl || has_marker lang-es; then
 	mkdir -p /rw_data/om/iap2
 	LV="en"
 	has_marker lang-de && LV="de"
@@ -695,13 +695,14 @@ if has_marker lang-en || has_marker lang-de || has_marker lang-fr || has_marker 
 	has_marker lang-sv && LV="sv"
 	has_marker lang-tr && LV="tr"
 	has_marker lang-pl && LV="pl"
+	has_marker lang-es && LV="es"
 	printf '%s\n' "$LV" > /rw_data/om/iap2/lang.conf
 	open_smack /rw_data/om/iap2/lang.conf
 	if [ -d /rw_data/ioniqapp ]; then
 		printf 'LANG=%s\n' "$LV" > /rw_data/ioniqapp/settings.conf
 		open_smack /rw_data/ioniqapp/settings.conf
 	fi
-	for m in lang-en lang-de lang-fr lang-it lang-sv lang-tr lang-pl; do consume_marker "$m"; done
+	for m in lang-en lang-de lang-fr lang-it lang-sv lang-tr lang-pl lang-es; do consume_marker "$m"; done
 	log "lang: CarPlay Car Page / pop-up language set to '$LV' (reconnect CarPlay to refresh Car Page)"
 	[ -f /rw_data/om/iap2/vs_listen ] && [ -f "$VSB" ] && sh "$VSB" vs-start
 	if has_marker deploy || has_marker deploy-all; then log "lang: deploy pending - continuing"; else exit 0; fi

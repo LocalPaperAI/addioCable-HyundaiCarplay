@@ -95,6 +95,7 @@ enum Lang {
     Sv,
     Tr,
     Pl,
+    Es,
 }
 
 impl Lang {
@@ -108,6 +109,7 @@ impl Lang {
             "sv" | "sv_se" | "sv-se" | "svenska" | "swedish" => Some(Self::Sv),
             "tr" | "tr_tr" | "tr-tr" | "turkce" | "türkçe" | "turkish" => Some(Self::Tr),
             "pl" | "pl_pl" | "pl-pl" | "polski" | "polish" => Some(Self::Pl),
+            "es" | "es_es" | "es-es" | "espanol" | "español" | "spanish" => Some(Self::Es),
             "en" | "en_us" | "en-us" | "en_gb" | "en-gb" | "english" => Some(Self::En),
             _ => None,
         }
@@ -122,6 +124,7 @@ impl Lang {
             Self::Sv => "sv",
             Self::Tr => "tr",
             Self::Pl => "pl",
+            Self::Es => "es",
         }
     }
 }
@@ -710,6 +713,22 @@ fn car_rows(p: &Profile) -> Vec<SettingRow> {
             "Przygotowanie baterii",
             "Wycisz ostrzeżenie o prędkości",
         ),
+        Lang::Es => (
+            "Pantalla de inicio del coche",
+            "Abrir IONIQ Tools",
+            "Batería",
+            "Autonomía",
+            "Temperatura de la batería",
+            "Exterior",
+            "Batería de 12 V",
+            "Kilometraje",
+            "Asientos (conductor · acompañante)",
+            "Controles",
+            "Luneta térmica trasera",
+            "Volante calefactable",
+            "Preacondicionamiento de la batería",
+            "Silenciar aviso de velocidad",
+        ),
         Lang::En => (
             "Car home screen",
             "Open IONIQ Tools",
@@ -922,6 +941,20 @@ fn comfort_rows(p: &Profile) -> Vec<SettingRow> {
             "Wentylacja fotela kierowcy",
             "Grzanie fotela pasażera",
             "Wentylacja fotela pasażera",
+        ],
+        Lang::Es => [
+            "Climatización",
+            "Climatización activada",
+            "Desempañado delantero (MAX)",
+            "Aire: cara",
+            "Aire: cara + pies",
+            "Aire: pies",
+            "Aire: pies + parabrisas",
+            "Asientos",
+            "Calefacción asiento conductor",
+            "Ventilación asiento conductor",
+            "Calefacción asiento acompañante",
+            "Ventilación asiento acompañante",
         ],
         Lang::En => [
             "Climate",
@@ -1902,6 +1935,10 @@ fn run(
                                                 "Ostrzeżenie o limicie prędkości",
                                                 "Wysłano wyciszenie do ustawień pojazdu.",
                                             ),
+                                            Lang::Es => (
+                                                "Aviso de límite de velocidad",
+                                                "Silencio enviado a los ajustes del vehículo.",
+                                            ),
                                             Lang::En => (
                                                 "Speed-limit warning",
                                                 "Mute sent to vehicle settings.",
@@ -1969,6 +2006,11 @@ fn run(
                                                     "Zlecono — grzanie zacznie się za ok. 1 min, jeśli bateria jest zimna.",
                                                 ),
                                                 (Lang::Pl, false) => ("Przygotowanie baterii", "Zatrzymane."),
+                                                (Lang::Es, true) => (
+                                                    "Preacondicionamiento de la batería",
+                                                    "Solicitado — la calefacción comienza en ~1 min si la batería está fría.",
+                                                ),
+                                                (Lang::Es, false) => ("Preacondicionamiento de la batería", "Detenido."),
                                                 (Lang::En, true) => (
                                                     "Battery pre-conditioning",
                                                     "Requested — heating starts within ~1 min if pack is cold.",
@@ -3117,5 +3159,16 @@ mod tests {
         let rows = car_rows(&p);
         assert!(rows.iter().any(|r| r.id == "battery" && r.label == "Bateria"));
         assert!(rows.iter().any(|r| r.id == "precond" && r.label == "Przygotowanie baterii"));
+
+        assert_eq!(Lang::parse("es"), Some(Lang::Es));
+        assert_eq!(Lang::parse("lang=Español"), Some(Lang::Es));
+        assert_eq!(Lang::Es.code(), "es");
+        let p_es = Profile {
+            lang: Lang::Es,
+            ..full_profile()
+        };
+        let rows_es = car_rows(&p_es);
+        assert!(rows_es.iter().any(|r| r.id == "range" && r.label == "Autonomía"));
+        assert!(rows_es.iter().any(|r| r.id == "precond" && r.label == "Preacondicionamiento de la batería"));
     }
 }

@@ -4,6 +4,21 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.59 — 2026-12-26 — Spanish (`Español`) Language Support & `IONIQ Tools v2.8.30` (`ioniqApp#34`)
+
+- **Spanish (`Español`) language support across CarPlay & `IONIQ Tools v2.8.30` (`ioniqApp#34`, contributed by `@zako-devops`):**
+  - CarPlay's **Vehicle / Car Page**, live seat/battery status lines, **Car Notices** (battery pre-conditioning & speed-limit mute), and head-unit diagnostic pop-ups are now localized into **Español** (`lang-es` USB marker or automatically synced when **Español** is selected in **IONIQ Control → Settings**).
+  - **Bundles [`IONIQ Tools v2.8.30`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.30)** in all `IONIQ-AIO-USB-*.zip` All-in-One packages — adding full **Español** (`es`) translation across **IONIQ Control**, the **Live EV Split-Screen Dashboard**, touch keyboard, and system pop-ups (`8` languages total, all visible in the 3-column language selector without scrolling).
+
+<details>
+<summary>Technical details</summary>
+
+- `build/iap2-bridge/iap2vs.rs`, `build/iap2-bridge/climate_can.rs`, `scripts/collect_logs.sh`, `usb-control/payload.sh`, `install.sh`, `.github/workflows/release.yml` (`ioniqApp#34`):
+  - Adds `Lang::Es` (`"es"` / `"español"` / `"spanish"`) across `iap2vs.rs` (`car_rows`, `comfort_labels`, SLI & pre-conditioning `Notice`s) and `climate_can.rs` (`car_lines_lang("es")`), `es*` D-Bus `"Logs Ready"` pop-ups in `scripts/collect_logs.sh`, `lang-es` USB marker support in `usb-control/payload.sh` / `install.sh`, and bumps `IONIQAPP_REF` to `98a9ee89243c800e9285682b8bc5f535f8765f6b` (`v2.8.30`).
+</details>
+
+---
+
 ## v1.2.58 — 2026-12-26 — Faster Cold-Boot Wi-Fi Startup & Earlier Phone Dialing (~3–5 s Sooner, `#85`)
 
 - **Brings the 5 GHz CarPlay / Android Auto Wi-Fi hotspot up and dials your paired phone ~3–5 seconds sooner after a cold start (`#85`, contributed by `@Adrixop95`):**

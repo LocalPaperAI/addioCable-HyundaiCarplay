@@ -326,7 +326,7 @@ ALL_MARKERS=(
 	margin-on margin-off rt-on rt-off
 	set-display clear-display display-stock finalize reboot reboot-hu
 	corners-on corners-viewarea corners-mask corners-off
-	lang-en lang-de lang-fr lang-it lang-sv lang-tr lang-pl
+	lang-en lang-de lang-fr lang-it lang-sv lang-tr lang-pl lang-es
 	theme-vehicle theme-sensor theme-dark theme-light
 	hud-demo capture-cluster pull-libs probe-wifi
 	hudshim-on hudshim-off flight-box flight-off

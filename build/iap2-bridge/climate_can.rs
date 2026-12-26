@@ -823,7 +823,7 @@ impl Frames {
         self.car_lines_lang("en")
     }
 
-    /// Localized text lines `(row_id, value)` for CarPlay's Car Page (`en`, `de`, `fr`, `it`, `sv`, `tr`, `pl`).
+    /// Localized text lines `(row_id, value)` for CarPlay's Car Page (`en`, `de`, `fr`, `it`, `sv`, `tr`, `pl`, `es`).
     pub fn car_lines_lang(&self, lang: &str) -> Vec<(&'static str, String)> {
         let (chg_word, off_word, heat_word, vent_word) = match lang {
             "de" => ("lädt", "Aus", "Heizung", "Belüftung"),
@@ -832,6 +832,7 @@ impl Frames {
             "sv" => ("laddar", "av", "värme", "ventilation"),
             "tr" => ("şarj oluyor", "kapalı", "ısıtma", "havalandırma"),
             "pl" => ("ładowanie", "wył.", "grzanie", "wentylacja"),
+            "es" => ("cargando", "apagado", "calefacción", "ventilación"),
             _ => ("charging", "off", "heating", "ventilation"),
         };
         let mut v = Vec::new();
@@ -1577,5 +1578,8 @@ mod tests {
         let lines_pl: Map<String, Value> = f_pl.car_lines_lang("pl").into_iter().map(|(k, v)| (k.into(), json!(v))).collect();
         assert_eq!(lines_pl["battery"], json!("15 % · ładowanie"));
         assert_eq!(lines_pl["seats"], json!("grzanie 2 · wentylacja 1"));
+        let lines_es: Map<String, Value> = f_pl.car_lines_lang("es").into_iter().map(|(k, v)| (k.into(), json!(v))).collect();
+        assert_eq!(lines_es["battery"], json!("15 % · cargando"));
+        assert_eq!(lines_es["seats"], json!("calefacción 2 · ventilación 1"));
     }
 }
