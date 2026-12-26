@@ -30,6 +30,11 @@
 //       0x135 (DATC_PE_06)   0.4 2 TempDisp_Sts (0 = TypeA, 1 = TypeB)  0.6 2 intake (1 = recirc, 2 = fresh)
 //       0x15E (GW_HU_PE_01)  7.0 2 rear defogger relay  7.2 2 steering wheel heater
 //       0x19E (GW_HU_PE_08)  0.0 3 drv seat opt  0.4 4 drv seat state  1.0 3 pas seat opt  1.4 4 pas seat state
+//     Petrol cars (Elantra CN7_PE), used once the engine's own 0x545 has been heard:
+//       0x50C (can1)  d3 | ((d4 & 3) << 8) range km
+//       0x383 (can1)  d3 / 2 - 40 outside C (on 3DHigh cars this id is climate, see above)
+//       0x545 (can1)  d3 * 0.1015625 board voltage
+//       0x56E (can0)  d1..d3 BE u24 / 10.0 odometer km
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -168,7 +173,7 @@ pub fn seat_highest(iid: i64) -> f64 {
 /// Canonical slot IDs used by `dump()` / `dump_kept()`.
 /// Slots 0..=15 cover 3Gen (both 29-bit and 11-bit); slots 16..=18 cover 2D EV frames;
 /// slots 19..=24 cover 2D (`VH_SecondeLowCanParser`) climate and seat/defog/wheel frames.
-const SLOT_COUNT: usize = 25;
+const SLOT_COUNT: usize = 29;
 pub const IDS: [u32; SLOT_COUNT] = [
     0x0E03_8001, // 0: climate temperatures (also 0x380)
     0x0E03_8201, // 1: vent mode, AUTO, A/C, intake (also 0x382)
@@ -195,6 +200,10 @@ pub const IDS: [u32; SLOT_COUNT] = [
     0x135,       // 22: 2D (DATC_PE_06) TempDisp_Sts + intake/recirculation
     0x15E,       // 23: 2D (GW_HU_PE_01) rear defogger + steering wheel heater
     0x19E,       // 24: 2D (GW_HU_PE_08) driver & passenger seat options + states
+    0x50C,       // 25: 2D petrol range
+    0x383,       // 26: 2D petrol outside temperature
+    0x545,       // 27: 2D petrol board voltage
+    0x56E,       // 28: 2D petrol odometer
 ];
 
 /// Base 3Gen wire CAN IDs accepted by the kernel SocketCAN filter.
@@ -232,9 +241,15 @@ pub const FILTER_IDS: [u32; 30] = [
 ];
 
 /// Additional 2D (`VH_SecondeLowCanParser`) wire CAN IDs subscribed only when `is_2d()` is true.
-pub const FILTER_2D_IDS: [u32; 9] = [
-    0x55D, 0x56A, 0x5AE, 0x131, 0x132, 0x134, 0x135, 0x15E, 0x19E,
+pub const FILTER_2D_IDS: [u32; 12] = [
+    0x55D, 0x56A, 0x5AE, 0x131, 0x132, 0x134, 0x135, 0x15E, 0x19E, 0x50C, 0x545, 0x56E,
 ];
+
+/// Frames a 2D petrol car repeats about 10 times a second although their values change slowly:
+/// one a second is enough, so that they do not keep waking the main loop.
+pub fn is_chatty(id: u32) -> bool {
+    is_2d() && matches!(id & 0x1FFF_FFFF, 0x50C | 0x383 | 0x545)
+}
 
 /// Quiet / event-driven climate & seat/defog/wheel slots persisted across reboots in
 /// `/rw_data/om/iap2/vs_kept` (fast-changing odometer/range/outside-temp slots 8, 12, 13 are
@@ -326,6 +341,9 @@ fn map_slot(id: u32) -> Option<(usize, bool)> {
         0x135 if is_2d() => Some((22, true)),
         0x15E if is_2d() => Some((23, true)),
         0x19E if is_2d() => Some((24, true)),
+        0x50C if is_2d() => Some((25, true)),
+        0x545 if is_2d() => Some((27, true)),
+        0x56E if is_2d() => Some((28, true)),
         _ => None,
     }
 }
@@ -352,6 +370,8 @@ fn min_len(slot: usize, id: u32) -> usize {
         22 => 1,
         23 => 8,
         24 => 2,
+        25 => 5,
+        26..=28 => 4,
         _ => 8,
     }
 }
@@ -398,9 +418,12 @@ impl Frames {
             }
             return self.take_batt_min(data[0]);
         }
-        let Some((n, is_11bit)) = map_slot(id) else {
+        let Some((mut n, is_11bit)) = map_slot(id) else {
             return false;
         };
+        if id == 0x383 && is_2d() && !self.has_3dhigh_anchor() {
+            n = 26;
+        }
         // On non-3DHigh 11-bit buses (e.g. CN7_PE Elantra -cv:5), 0x383/0x384 belong to non-HVAC
         // ECUs (such as 0x383 0000005C5C00016C). Require at least one 3DHigh DATC anchor (0x380 or
         // 0x382) before accepting 11-bit 0x383/0x384.
@@ -522,6 +545,24 @@ impl Frames {
             }
             24 => {
                 d = [d[0] & 0xF7, d[1] & 0xF7, 0, 0, 0, 0, 0, 0];
+            }
+            25 => {
+                d = [0, 0, 0, d[3], d[4] & 0x03, 0, 0, 0];
+            }
+            26 => {
+                d = [0, 0, 0, d[3], 0, 0, 0, 0];
+            }
+            27 => {
+                // the voltage always trembles a little: only a step of 0.3 V or more is news
+                let prev = self.raw[27].map(|p| p[3]).filter(|p| p.abs_diff(d[3]) < 3);
+                d = [0, 0, 0, prev.unwrap_or(d[3]), 0, 0, 0, 0];
+            }
+            28 => {
+                // 0 while the cluster starts: keep the last known one
+                if d[1..4] == [0, 0, 0] || d[1..4] == [0xFF, 0xFF, 0xFF] {
+                    return false;
+                }
+                d = [0, d[1], d[2], d[3], 0, 0, 0, 0];
             }
             _ => {}
         }
@@ -685,6 +726,25 @@ impl Frames {
         (raw <= 140).then(|| i32::from(raw) - 40)
     }
 
+    /// Board voltage from the engine control unit, which only a car with an engine has. The other petrol
+    /// frames count only after it, so an electric 2D car that uses their ids differently shows nothing wrong.
+    pub fn engine_volts(&self) -> Option<f64> {
+        let v = f64::from(self.raw[27]?[3]) * 0.1015625;
+        (6.0..=16.5).contains(&v).then_some(v)
+    }
+
+    /// `slot` of a petrol car, see engine_volts()
+    fn petrol(&self, slot: usize) -> Option<[u8; 8]> {
+        self.engine_volts()?;
+        self.raw[slot]
+    }
+
+    /// Outside temperature of a petrol car, in steps of 0.5 C
+    pub fn petrol_outside_c(&self) -> Option<f64> {
+        let raw = self.petrol(26)?[3];
+        (1..=200).contains(&raw).then(|| f64::from(raw) * 0.5 - 40.0)
+    }
+
     pub fn soc_pct(&self) -> Option<f64> {
         if let Some(d) = self.raw[9]
             && (1..=200).contains(&d[7])
@@ -762,12 +822,22 @@ impl Frames {
                 return Some(raw);
             }
         }
+        if let Some(d) = self.petrol(25) {
+            let raw = u16::from_le_bytes([d[3], d[4]]);
+            if (1..=1022).contains(&raw) {
+                return Some(raw);
+            }
+        }
         self.energy_wh().map(|wh| (f64::from(wh) / WH_PER_KM).round() as u16)
     }
 
     pub fn odometer_km(&self) -> Option<f64> {
-        let d = self.raw[13]?;
-        let tenths = u32::from_le_bytes([d[1], d[2], d[3], 0]);
+        let tenths = if let Some(d) = self.raw[13] {
+            u32::from_le_bytes([d[1], d[2], d[3], 0])
+        } else {
+            let d = self.petrol(28)?;
+            u32::from_be_bytes([0, d[1], d[2], d[3]])
+        };
         (tenths != 0 && tenths != 0xFF_FFFF).then(|| f64::from(tenths) / 10.0)
     }
 
@@ -853,9 +923,13 @@ impl Frames {
         }
         if let Some(c) = self.outside_c() {
             v.push(("outside", format!("{c} °C")));
+        } else if let Some(c) = self.petrol_outside_c() {
+            v.push(("outside", format!("{c:.1} °C")));
         }
         if let Some(p) = self.aux_soc() {
             v.push(("aux", format!("{p} %")));
+        } else if let Some(volts) = self.engine_volts() {
+            v.push(("aux", format!("{volts:.1} V")));
         }
         if let Some(km) = self.odometer_km() {
             v.push(("odometer", format!("{:.0} km", km.floor())));
@@ -1439,6 +1513,53 @@ mod tests {
         assert!(!loaded.climate().contains_key("zonesSynced"));
     }
 
+    // Frames of a parked 2024 Elantra CN7_PE (260820) with the engine running, 2026-12-26
+    #[test]
+    fn petrol_2d_car_page_lines() {
+        with_2d_for_test(true, || {
+            let line = |f: &Frames, row: &str| f.car_lines().into_iter().find(|(r, _)| *r == row).map(|(_, t)| t);
+            let mut f = Frames::default();
+            assert!(f.take(0x50C, &[0x88, 0x0F, 0x00, 0xB3, 0x05, 0x50, 0x80, 0xB2]));
+            assert!(f.take(0x383, &[0x00, 0x28, 0x52, 0x59, 0x5C, 0x00, 0x01, 0x7E]));
+            assert!(f.take(0x8000_056E, &[0x00, 0x05, 0xE7, 0x40, 0x00, 0x02, 0x00, 0x00]));
+            // nothing is believed before the engine has been heard
+            assert!(f.car_lines().is_empty());
+            assert!(f.gauges().is_empty());
+
+            assert!(f.take(0x545, &[0xD8, 0x66, 0x00, 0x89, 0x00, 0x00, 0x00, 0x00]));
+            assert_eq!(line(&f, "range").as_deref(), Some("435 km"));
+            assert_eq!(line(&f, "outside").as_deref(), Some("4.5 °C"));
+            assert_eq!(line(&f, "aux").as_deref(), Some("13.9 V"));
+            assert_eq!(line(&f, "odometer").as_deref(), Some("38688 km"));
+            assert_eq!(f.gauges()["rangeKm"], json!(435));
+            assert_eq!(f.gauges()["odometerKm"], json!(38688.0));
+            assert!(!f.gauges().contains_key("fuelPct"));
+            // 0x383 is no climate frame here
+            assert!(!f.has_climate_frames());
+
+            // counters, a trembling voltage and the zero odometer of a starting cluster are no news
+            assert!(!f.take(0x50C, &[0x88, 0x0F, 0x00, 0xB3, 0x05, 0x50, 0x80, 0x82]));
+            assert!(!f.take(0x383, &[0x00, 0x28, 0x62, 0x59, 0x5C, 0x00, 0x01, 0x4E]));
+            assert!(!f.take(0x545, &[0xD8, 0x68, 0x00, 0x8A, 0x00, 0x00, 0x00, 0x00]));
+            assert!(!f.take(0x545, &[0xD8, 0x68, 0x00, 0x88, 0x00, 0x00, 0x00, 0x00]));
+            assert!(!f.take(0x56E, &[0x00; 8]));
+            assert!(f.take(0x545, &[0xD8, 0x68, 0x00, 0x7C, 0x00, 0x00, 0x00, 0x00]));
+            assert_eq!(line(&f, "aux").as_deref(), Some("12.6 V"));
+
+            // survives a restart of iap2vs, but is not written to flash
+            assert_eq!(frames(&f.dump()).car_lines(), f.car_lines());
+            assert!(f.dump_kept().is_empty());
+            assert!(is_chatty(0x383) && is_chatty(0x50C) && is_chatty(0x545));
+            assert!(!is_chatty(0x56E) && !is_chatty(0x131));
+        });
+        with_2d_for_test(false, || {
+            let mut f = Frames::default();
+            assert!(!f.take(0x545, &[0xD8, 0x66, 0x00, 0x89, 0x00, 0x00, 0x00, 0x00]));
+            assert!(!f.take(0x50C, &[0x88, 0x0F, 0x00, 0xB3, 0x05, 0x50, 0x80, 0xB2]));
+            assert!(!is_chatty(0x383));
+        });
+    }
+
     // Live 2024 EU Hyundai Elantra CN7_PE (260820, -pvv:0x12, VH_SecondeLowCanParser) capture of 2026-12-24
     #[test]
     fn seconde_low_2d_climate_seats_and_precedence() {
@@ -1504,7 +1625,9 @@ mod tests {
 
         // dump_kept round-trip preserves 2D climate & blanked-off setpoints, without setting live_mask
         let kept_reloaded = frames(&f.dump_kept());
-        assert_eq!(kept_reloaded.dump(), f.dump());
+        // (0x383 is the outside temperature here, which is not kept)
+        assert_eq!(kept_reloaded.dump(), f.dump_kept());
+        assert_eq!(kept_reloaded.dump_kept(), f.dump_kept());
         assert!(!kept_reloaded.has_live_climate_frames());
         assert!(f.has_live_climate_frames());
         assert!(f.take(0x131, &[0, 0, 0, 0, 0, 0, 0, 0]));
