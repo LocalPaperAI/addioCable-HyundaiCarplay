@@ -73,6 +73,7 @@ jobs:
           sh third_party/ioniq5-mods/iap2-bridge/hudshim/test/run.sh
           sh tests/alsa-upmix.sh
           sh tests/glitch-log.sh
+          sh tests/fast-info.sh
 
       - name: Verify USB Wi-Fi selection & shell test suites
         run: |

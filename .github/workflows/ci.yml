@@ -93,6 +93,7 @@ jobs:
         run: |
           sh tests/alsa-upmix.sh
           sh tests/glitch-log.sh
+          sh tests/fast-info.sh
 
       - name: Install Rust (x86_64-unknown-linux-musl)
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
