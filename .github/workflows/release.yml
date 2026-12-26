@@ -72,6 +72,7 @@ jobs:
           cargo test --locked --all-targets --manifest-path third_party/ioniq5-mods/iap2-bridge/Cargo.toml
           sh third_party/ioniq5-mods/iap2-bridge/hudshim/test/run.sh
           sh tests/alsa-upmix.sh
+          sh tests/glitch-log.sh
 
       - name: Verify USB Wi-Fi selection & shell test suites
         run: |
