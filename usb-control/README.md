@@ -61,7 +61,7 @@ After the car runs your action, it automatically renames the file to `<name>.don
 ├── vs-on / vs-off      live: CarPlay Climate Bar, Vehicle/Car Page, Volume & Notices (default: off)
 ├── cmd-temp / cmd-all / cmd-off   live: CarPlay climate/seat/wheel/volume write permission
 ├── vs-classic / vs-ultra          live: Classic bottom-dock climate (default) vs Full CarPlay Ultra apps
-├── lang-en / lang-de / lang-fr / lang-it / lang-sv / lang-tr   live: localize CarPlay Car Page, Notices & diagnostic pop-ups
+├── lang-en / lang-de / lang-fr / lang-it / lang-sv / lang-tr / lang-pl   live: localize CarPlay Car Page, Notices & diagnostic pop-ups
 ├── probe-wifi          read-only Wi-Fi hardware/bus/driver probe -> WIFI-PROBE.log (no reboot)
 └── iap2/               bundle files for deploy
 ```

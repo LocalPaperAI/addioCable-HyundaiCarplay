@@ -53,7 +53,7 @@ See [docs/SUPPORTED.md](docs/SUPPORTED.md) for the full compatibility table.
 | **Music & audio quality** | **Working** | Glitch-free AAC-LC 48 kHz media, 48 kHz stereo Siri / Nav TTS / AltAudio prompts, and phone calls |
 | **Dashboard & HUD turn-by-turn directions** | **Working** | **CarPlay** (Apple Maps & Google Maps; iOS Waze does not send TBT) and **Android Auto** (Google Maps & Waze), in **km/m** or **miles/yards** |
 | **Apple Maps & Google Maps EV Routing** | **Working** | **CarPlay (Apple Maps)** & **Android Auto (Google Maps)**: automatic charging-stop planning, arrival battery %, live BMS `Wh` / SoC / outside & battery temp / HVAC load / charging state straight from SocketCAN (`can0`/`can1`; auto CCS2/CCS1 by region; custom `ev_battery_kwh` / `ev_plugs` supported) |
-| **CarPlay Climate Bar, Car Page, Volume & Notices** | **Opt-in** | Bottom climate bar in Full-Screen (`1920×720`) + automatic Side dock in Split-Screen (`1280×720`), live **Vehicle / Car Page** (`English`, `Deutsch`, `Français`, `Italiano`, `Svenska`, `Türkçe` — Battery/Range/Temps/12 V/Odometer, Rear Defogger, Heated Steering Wheel, Pre-conditioning, SLI Mute, Car Home & IONIQ Tools shortcuts), **Car Volume** sliders, and live Car Notices (`vs-on`, `cmd-temp`, `cmd-all`, or 1-tap in **IONIQ Control**; optional Full CarPlay Ultra `Climate` & `Vehicle` apps via `vs-ultra` after a one-time *Forget This Car* + re-pair with mobile data on; see [docs/VEHICLE-STATE.md](docs/VEHICLE-STATE.md)) |
+| **CarPlay Climate Bar, Car Page, Volume & Notices** | **Opt-in** | Bottom climate bar in Full-Screen (`1920×720`) + automatic Side dock in Split-Screen (`1280×720`), live **Vehicle / Car Page** (`English`, `Deutsch`, `Français`, `Italiano`, `Svenska`, `Türkçe`, `Polski` — Battery/Range/Temps/12 V/Odometer, Rear Defogger, Heated Steering Wheel, Pre-conditioning, SLI Mute, Car Home & IONIQ Tools shortcuts), **Car Volume** sliders, and live Car Notices (`vs-on`, `cmd-temp`, `cmd-all`, or 1-tap in **IONIQ Control**; optional Full CarPlay Ultra `Climate` & `Vehicle` apps via `vs-ultra` after a one-time *Forget This Car* + re-pair with mobile data on; see [docs/VEHICLE-STATE.md](docs/VEHICLE-STATE.md)) |
 | **Vehicle Light / Dark Theme Sync & Square Corners** | **Working** | Live CarPlay Day/Night appearance synced with the car's own GUI theme (`theme-vehicle` default), plus optional edge-to-edge square display corners (`corners-on` or 1-tap in **IONIQ Control**) |
 | **Now Playing & album art** | **Working** | Shows track info and album cover on the head unit and dashboard across **CarPlay & Wireless Android Auto** |
 | **Screen sharpness / layout** | **Working** | Matches wired CarPlay scaling (including iPhone Smart Display Zoom) |
@@ -64,7 +64,7 @@ See [docs/SUPPORTED.md](docs/SUPPORTED.md) for the full compatibility table.
 
 ## Optional On-Screen Companion App: IONIQ Tools
 
-Every release also publishes **`IONIQ-AIO-USB-Install.zip`**, an All-in-One USB package that installs **addioCable** together with [**IONIQ Tools (`ioniqApp`)**](https://github.com/LocalPaperAI/ioniqApp) — a native `1920×720` control suite integrated straight into your car's Home screen (Hyundai `eco3.0` & `new2.0`, Kia `new2.0`, and Genesis `qml_genesis`, automatic Day/Night theme, **6 languages**: English, Italiano, Français, Deutsch, Svenska, Türkçe).
+Every release also publishes **`IONIQ-AIO-USB-Install.zip`**, an All-in-One USB package that installs **addioCable** together with [**IONIQ Tools (`ioniqApp`)**](https://github.com/LocalPaperAI/ioniqApp) — a native `1920×720` control suite integrated straight into your car's Home screen (Hyundai `eco3.0` & `new2.0`, Kia `new2.0`, and Genesis `qml_genesis`, automatic Day/Night theme, **7 languages**: English, Italiano, Français, Deutsch, Svenska, Türkçe, Polski).
 
 <p align="center">
   <img src="docs/screenshots/ioniq-tools/00-control-dark.jpg" alt="IONIQ Control — Night Theme on Hyundai Gen5W" width="100%">
@@ -393,7 +393,7 @@ Drop an empty file with any of these names at the root of the USB stick and plug
 | `cmd-temp` / `cmd-all` / `cmd-off` | No | Controls permitted with `vs-on`: `cmd-temp` allows dual-zone set temperatures; `cmd-all` enables full HVAC, blower, AUTO, A/C, SYNC, defrost, vents, seat heating/ventilation, heated steering wheel & Car Volume sliders; `cmd-off` returns to read-only |
 | `vs-classic` / `vs-ultra` | No | `vs-classic` (default): rock-solid bottom-dock Climate & Car Page with zero re-pairing; `vs-ultra`: opt-in Full CarPlay Ultra theme (`Climate` & `Vehicle` apps; requires *Forget This Car* once on first activation) |
 | `dock-bottom` / `dock-default` | No | Pin the CarPlay dock along the bottom edge or restore the classic vertical side dock (reconnect CarPlay) |
-| `lang-en` / `lang-de` / `lang-fr` / `lang-it` / `lang-sv` / `lang-tr` | No | Set language (**English**, **Deutsch**, **Français**, **Italiano**, **Svenska**, **Türkçe**) for CarPlay's Vehicle / Car Page, Car Notices, and on-screen diagnostic pop-ups (automatically synced with **IONIQ Control**) |
+| `lang-en` / `lang-de` / `lang-fr` / `lang-it` / `lang-sv` / `lang-tr` / `lang-pl` | No | Set language (**English**, **Deutsch**, **Français**, **Italiano**, **Svenska**, **Türkçe**, **Polski**) for CarPlay's Vehicle / Car Page, Car Notices, and on-screen diagnostic pop-ups (automatically synced with **IONIQ Control**) |
 | `reboot` | Yes | Clean head-unit reboot without pressing the pinhole button |
 
 See [usb-control/README.md](usb-control/README.md) for details.
@@ -457,7 +457,7 @@ If you use **addioCable standalone**, you can configure the same options offline
 | `corners-on` / `corners-off` | Edge-to-edge square CarPlay corners (removes the 4 black rounded corner triangles) or stock iOS rounded corners |
 | `dock-bottom` / `dock-default` | Pin horizontal bottom dock or classic vertical side dock |
 | `theme-vehicle` / `theme-sensor` / `theme-dark` / `theme-light` | Sync CarPlay Day/Night mode with the car's GUI theme *(default)*, stock ambient light sensor, or pinned Dark / Light |
-| `lang-de` / `lang-fr` / `lang-it` / `lang-sv` / `lang-tr` / `lang-en` | Localize CarPlay's Vehicle / Car Page, Car Notices, and head-unit diagnostic pop-ups into **Deutsch**, **Français**, **Italiano**, **Svenska**, **Türkçe**, or **English** |
+| `lang-de` / `lang-fr` / `lang-it` / `lang-sv` / `lang-tr` / `lang-pl` / `lang-en` | Localize CarPlay's Vehicle / Car Page, Car Notices, and head-unit diagnostic pop-ups into **Deutsch**, **Français**, **Italiano**, **Svenska**, **Türkçe**, **Polski**, or **English** |
 
 Full protocol and CAN/D-Bus documentation: [docs/VEHICLE-STATE.md](docs/VEHICLE-STATE.md).
 

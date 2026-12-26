@@ -107,12 +107,26 @@ export TMPVBTD_HASH=bad
 refuse sh scripts/preflight.sh
 grep -q 'requires a supported active Bluetooth daemon' result
 unset TMPVBTD_HASH
-# EV6 260820 vbtd-63 (8de06ef7...) + update over running dynamic-patched vbtd-63:
+# EV6 260820 vbtd-63 (8de06ef7...) + FAT32/texfat non-executable iap2/iap2bt (0644, #49) + update over running dynamic-patched vbtd-63:
 rm -f tmp/vbtd; ln -s "$PWD/app/bin/vbtd-63" tmp/vbtd
+cat > iap2/iap2bt <<'SH'
+#!/bin/sh
+[ "$1" = "patch-vbtd" ] && [ "$2" = "--verify" ] && [ -f "$3" ] && [ "${MOCK_VERIFY_FAIL:-0}" = "0" ]
+SH
+chmod 0644 iap2/iap2bt
+[ ! -x iap2/iap2bt ]
 BT_HASH=36276845dce4d3ff0e7236d30b6e011762f57a3333e22708b37ada248b630b16 \
 FW_HASH=ac95ce65edf575d278f8d89ba4b7d054da28b623d83ccc6c745d489288fd1793 \
 BT63_HASH=8de06ef7039c7d48c824419df20448e328525ef50f3ecd34b3bd348cbd5ae75b \
 preflight 'bluetooth: vbtd-63 patch'
+[ -z "$(ls tmp/.preflight-iap2bt.* 2>/dev/null || true)" ]
+MOCK_VERIFY_FAIL=1 \
+BT_HASH=36276845dce4d3ff0e7236d30b6e011762f57a3333e22708b37ada248b630b16 \
+FW_HASH=ac95ce65edf575d278f8d89ba4b7d054da28b623d83ccc6c745d489288fd1793 \
+BT63_HASH=8de06ef7039c7d48c824419df20448e328525ef50f3ecd34b3bd348cbd5ae75b \
+refuse sh scripts/preflight.sh
+grep -q 'failed ELF patch anchor verification' result
+rm -f iap2/iap2bt
 rm -f tmp/vbtd; : > tmp/vbtd
 mkdir -p rw_data/om/iap2
 echo 1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff > rw_data/om/iap2/vbtd63-patched.sha

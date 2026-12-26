@@ -4,6 +4,26 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.57 — 2026-12-26 — Fix Kia EV6 `260820` (`vbtd-63`) USB Installer Preflight on FAT32 / exFAT Sticks, Polish (`Polski`) Language Support & `IONIQ Tools v2.8.29` (`#49`, `ioniqApp#32`, `ioniqApp#33`)
+
+- **Fixes `FAIL: iap2bt missing or not executable for vbtd-63 verify` when installing from a FAT32 or exFAT USB drive on Kia EV6 `260820` units (`#49`, reported with diagnostic logs by `@mad-it`):**
+  - **What happened:** On Gen5W_L Linux, the head unit mounts FAT32 and exFAT (`texfat`) USB flash drives under `/media/usb/*` without Unix `+x` execute permissions. On `260820` Kia EV6 units running `vbtd-63`, `scripts/preflight.sh` previously checked `[ -x ../iap2/iap2bt ]` and tried to run `iap2bt patch-vbtd --verify` directly from the USB drive before touching `/rw_data`, causing preflight to refuse the install with `FAIL: iap2bt missing or not executable for vbtd-63 verify`.
+  - **How it is fixed:** `scripts/preflight.sh` now checks `[ -f ../iap2/iap2bt ]`, stages a temporary executable copy into `/tmp` (`tmpfs`) just like the log collector's `fsync` helper, runs `iap2bt patch-vbtd --verify /app/bin/vbtd-63`, and cleans up the temporary copy immediately.
+- **Polish (`Polski`) language support across CarPlay & `IONIQ Tools v2.8.29` (`ioniqApp#32`, `ioniqApp#33`, contributed by `@Adrixop95`):**
+  - CarPlay's **Vehicle / Car Page**, live seat/battery status lines, **Car Notices** (battery pre-conditioning & speed-limit mute), and head-unit diagnostic pop-ups are now localized into **Polski** (`lang-pl` USB marker or automatically synced when **Polski** is selected in **IONIQ Control → Settings**).
+  - **Bundles [`IONIQ Tools v2.8.29`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.29)** in all `IONIQ-AIO-USB-*.zip` All-in-One packages — adding full **Polski** (`pl`) translation across **IONIQ Control**, the **Live EV Split-Screen Dashboard**, touch keyboard, and system pop-ups (`ioniqApp#32`), plus multi-core parallel privacy redaction for faster **Export All to USB** log exports (`ioniqApp#33`).
+
+<details>
+<summary>Technical details</summary>
+
+- `scripts/preflight.sh`, `tests/usb-wifi.sh` (`#49`):
+  - Stages `$(dirname "$0")/../iap2/iap2bt` to `${ROOT:-}/tmp/.preflight-iap2bt.$$` (`chmod 755`), runs `patch-vbtd --verify "$ROOT/app/bin/vbtd-63"`, removes the temporary binary unconditionally, and adds `0644` non-executable `iap2/iap2bt` pass + bad-anchor fail-closed regression tests in `tests/usb-wifi.sh`.
+- `build/iap2-bridge/iap2vs.rs`, `build/iap2-bridge/climate_can.rs`, `scripts/collect_logs.sh`, `usb-control/payload.sh`, `install.sh`, `.github/workflows/release.yml` (`ioniqApp#32`, `ioniqApp#33`):
+  - Adds `Lang::Pl` (`"pl"` / `"polski"` / `"polish"`) across `iap2vs.rs` (`car_rows`, `comfort_labels`, SLI & pre-conditioning `Notice`s) and `climate_can.rs` (`car_lines_lang("pl")`), `pl*` D-Bus `"Logs Ready"` pop-ups in `scripts/collect_logs.sh`, `lang-pl` USB marker support in `usb-control/payload.sh` / `install.sh`, and bumps `IONIQAPP_REF` to `d231211b1c78ec08135fab1a41859908e2d540e0` (`v2.8.29`).
+</details>
+
+---
+
 ## v1.2.56 — 2026-12-26 — Automatic Self-Disabling Safety Net for the Fast CarPlay Ultra `/info` Serializer (`#84`)
 
 - **Adds an automatic fallback safety net for the fast CarPlay Ultra `/info` plist writer (`#84`, contributed by `@Adrixop95`):**

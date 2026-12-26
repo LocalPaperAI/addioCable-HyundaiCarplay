@@ -823,7 +823,7 @@ impl Frames {
         self.car_lines_lang("en")
     }
 
-    /// Localized text lines `(row_id, value)` for CarPlay's Car Page (`en`, `de`, `fr`, `it`, `sv`, `tr`).
+    /// Localized text lines `(row_id, value)` for CarPlay's Car Page (`en`, `de`, `fr`, `it`, `sv`, `tr`, `pl`).
     pub fn car_lines_lang(&self, lang: &str) -> Vec<(&'static str, String)> {
         let (chg_word, off_word, heat_word, vent_word) = match lang {
             "de" => ("lädt", "Aus", "Heizung", "Belüftung"),
@@ -831,6 +831,7 @@ impl Frames {
             "it" => ("in carica", "off", "riscald.", "ventilaz."),
             "sv" => ("laddar", "av", "värme", "ventilation"),
             "tr" => ("şarj oluyor", "kapalı", "ısıtma", "havalandırma"),
+            "pl" => ("ładowanie", "wył.", "grzanie", "wentylacja"),
             _ => ("charging", "off", "heating", "ventilation"),
         };
         let mut v = Vec::new();
@@ -1571,5 +1572,10 @@ mod tests {
         // VEH-23: KEPT_SLOTS excludes fast-changing odometer (13), range (12), outside temp (8)
         let f_fast = frames("226#0000002E0010 2B7#E800 227#001C9D08");
         assert!(f_fast.dump_kept().is_empty(), "fast-changing slots must not persist in vs_kept");
+
+        let f_pl = frames("382#0000000100040900 383#0000001001000000 496#3E 475#1E 0C832001#2CDF6D400400011F");
+        let lines_pl: Map<String, Value> = f_pl.car_lines_lang("pl").into_iter().map(|(k, v)| (k.into(), json!(v))).collect();
+        assert_eq!(lines_pl["battery"], json!("15 % · ładowanie"));
+        assert_eq!(lines_pl["seats"], json!("grzanie 2 · wentylacja 1"));
     }
 }

@@ -128,9 +128,17 @@ if [ "$SKIP_WIFI" = "0" ]; then
 				"$VBTD63_SHA_260128") ;;
 				"$VBTD63_SHA_260820")
 					_iap2bt="$(dirname "$0")/../iap2/iap2bt"
-					if [ -z "$ROOT" ]; then
-						[ -x "$_iap2bt" ] || fail "iap2bt missing or not executable for vbtd-63 verify"
-						"$_iap2bt" patch-vbtd --verify "$ROOT/app/bin/vbtd-63" ||
+					if [ -z "$ROOT" ] || [ -f "$_iap2bt" ]; then
+						[ -f "$_iap2bt" ] || fail "iap2bt missing on USB stick for vbtd-63 verify"
+						# FAT32 / Tuxera texfat mounts USB sticks at /media/usb/* without +x / exec permission (#49):
+						# stage iap2bt into /tmp (tmpfs) and chmod 755 before running `patch-vbtd --verify`.
+						_run_iap2bt="${ROOT:-}/tmp/.preflight-iap2bt.$$"
+						cp -f "$_iap2bt" "$_run_iap2bt" 2>/dev/null && chmod 755 "$_run_iap2bt" 2>/dev/null ||
+							fail "cannot stage iap2bt into /tmp for vbtd-63 verify"
+						_vrc=0
+						"$_run_iap2bt" patch-vbtd --verify "$ROOT/app/bin/vbtd-63" || _vrc=$?
+						rm -f "$_run_iap2bt" 2>/dev/null || true
+						[ "$_vrc" -eq 0 ] ||
 							fail "stock vbtd-63 ($FW_BUILD $v63) failed ELF patch anchor verification"
 					fi ;;
 				*) fail "stock vbtd-63 ($FW_BUILD $v63) is not a supported daemon build yet" ;;
