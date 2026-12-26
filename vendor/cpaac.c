@@ -506,8 +506,10 @@ static uint32_t g_sess_display_width; /* Negotiated display width of active/star
 static void *g_cp_priv;
 static void *g_resize_sess;
 static int g_resize_reconnect;
+static int g_cp_started;
+static int g_pcl_split_reconn_done;
 static void sync_split_flag(uint32_t w);
-static void maybe_schedule_resize_reconnect(void *priv, void *sess_hint, const char *where);
+static void maybe_schedule_resize_reconnect(void *priv, void *sess_hint, const char *where, int allow_pcl);
 
 /* `displays` is the array AirPlayInfoArrayAddScreenDisplay has just appended a w x h entry to.
  * Note (#75): Square-corner `cornerMasks: true` + omitted `safeArea` applies strictly to single-display
@@ -1908,7 +1910,7 @@ static int session_command(void *session, const void *cmd, const void *params, c
 		pthread_mutex_unlock(&g_sess_mu);
 		cpaac_reset_screen_take_state();
 		tun_send(1, NULL, 0);
-		maybe_schedule_resize_reconnect(__atomic_load_n(&g_cp_priv, __ATOMIC_ACQUIRE), session, "startSession");
+		maybe_schedule_resize_reconnect(__atomic_load_n(&g_cp_priv, __ATOMIC_ACQUIRE), session, "startSession", 0);
 		return 0;
 	}
 	if (strcmp(name, "iAPSendMessage") != 0) return 0;
@@ -2168,11 +2170,13 @@ EXPORT int32_t _Z30CarPlayAppFrameworkChangeModesP26CarPlayAppFrameworkPrivate30
 	if (!real)
 		real = (CpChangeModesFn)next("_Z30CarPlayAppFrameworkChangeModesP26CarPlayAppFrameworkPrivate30CarPlayAppFrameworkModeChanges");
 	if (!real) return ERR_PARAM;
+	int is_screen_release = 0;
 	if (!disabled() && priv && changes) {
 		const CpFrameworkModeChanges *mc = (const CpFrameworkModeChanges *)changes;
 		int32_t cur_screen = *(const int32_t *)((const unsigned char *)priv + 0x1f0);
 		if (mc->screen.type == 2 || mc->screen.type == 4) {
 			/* Screen=Untake (2) or Screen=Unborrow (4): releasing screen to CarPlay (controller) */
+			is_screen_release = 1;
 			double now = mono_ms();
 			pthread_mutex_lock(&g_mode_mu);
 			if (cur_screen == 1) g_saw_screen_controller = 1;
@@ -2195,7 +2199,12 @@ EXPORT int32_t _Z30CarPlayAppFrameworkChangeModesP26CarPlayAppFrameworkPrivate30
 			pthread_mutex_unlock(&g_mode_mu);
 		}
 	}
-	return real(priv, changes);
+	int32_t rc = real(priv, changes);
+	if (rc >= 0 && is_screen_release && !disabled() && priv) {
+		__atomic_store_n(&g_cp_priv, priv, __ATOMIC_RELEASE);
+		maybe_schedule_resize_reconnect(priv, NULL, "ChangeModes", 1);
+	}
+	return rc;
 }
 
 EXPORT int32_t _Z28CarPlayAppFrameworkRequestUIP26CarPlayAppFrameworkPrivatePKc(
@@ -2257,19 +2266,85 @@ EXPORT int32_t _Z28CarPlayAppFrameworkRequestUIP26CarPlayAppFrameworkPrivatePKc(
 			  (int)cur_screen, since_ms);
 		}
 	}
-	return real(priv, in_url);
+	int32_t rc = real(priv, in_url);
+	if (rc >= 0 && !disabled() && priv) {
+		__atomic_store_n(&g_cp_priv, priv, __ATOMIC_RELEASE);
+		maybe_schedule_resize_reconnect(priv, NULL, "RequestUI", 1);
+	}
+	return rc;
 }
 
 #define NORESIZE_RECONN_FLAG CPAAC_RUNDIR "/cpaac.noresize_reconn"
 typedef int32_t (*SrvCtlFn)(void *server, uint32_t flags, const void *cmd, const void *qual, const void *params, void **out);
+typedef int32_t (*CpStartFn)(void *);
 typedef int32_t (*CpSetConfigFn)(void *, const void *);
 typedef int32_t (*CpSetRhdFn)(void *, int32_t);
+typedef int (*PclKeyReadDataFn)(unsigned int ldbid, const char *resource_id,
+                                unsigned int user_no, unsigned int seat_no,
+                                unsigned char *data, unsigned int size);
+
+/* Read APP_SETTING_CONNECTIVITY_APPLE_CARPLAY_SS from AppProjection's initialized PCL instance
+ * (same ldbid=0, user_no=0, seat_no=0 call AppProjection uses at 0x609dc / 0xd0c24 / 0xe5d55).
+ * When Wireless CarPlay connects during cold-boot Standby (~15 s uptime, before AppStandbyClock
+ * leaves Standby and CCarPlayCtrl::onStandbyStatus(11) runs at ~38-50 s), OEM AppProjection skips
+ * reading APP_SETTING_CONNECTIVITY_APPLE_CARPLAY_SS at 0xd0bf8 (`if (m_bSessionActive == 0)`)
+ * while still arming `m_bSplitConfigDirty = 1` at 0xd0cb0 — deferring SetConfig(1280),
+ * SetHIDInfoList(hid1280), mfxsink window-width=1280, and m_splitMode until the early session ends
+ * (`onCarplaySessionFinalized` at 0xe5d28; ioniqApp#30).
+ * Returns: 1 = Split-Screen enabled, 0 = Full-Screen, -1 = unavailable/unreadable. */
+static int pcl_carplay_split_wanted(void)
+{
+	static pthread_mutex_t pcl_mu = PTHREAD_MUTEX_INITIALIZER;
+	static int pcl_resolved;
+	static PclKeyReadDataFn pcl_read;
+	unsigned char buf[64];
+	int rc;
+
+	pthread_mutex_lock(&pcl_mu);
+	if (!pcl_resolved) {
+		pcl_read = (PclKeyReadDataFn)dlsym(RTLD_DEFAULT, "pclKeyReadData");
+		pcl_resolved = 1;
+	}
+	if (!pcl_read) {
+		pthread_mutex_unlock(&pcl_mu);
+		return -1;
+	}
+	memset(buf, 0, sizeof buf);
+	rc = pcl_read(0, "APP_SETTING_CONNECTIVITY_APPLE_CARPLAY_SS", 0, 0, buf, (unsigned int)(sizeof buf - 1));
+	pthread_mutex_unlock(&pcl_mu);
+	if (rc <= 0) return -1;
+	buf[sizeof buf - 1] = '\0';
+	const char *p = (const char *)buf;
+	while (*p == ' ' || *p == '\t') p++;
+	if (p[0] == '1' && (p[1] == '\0' || p[1] == '\r' || p[1] == '\n' || p[1] == ' ')) return 1;
+	if (p[0] == '0' && (p[1] == '\0' || p[1] == '\r' || p[1] == '\n' || p[1] == ' ')) return 0;
+	return -1;
+}
+
+static uint32_t resolve_reconnect_target_width(uint32_t old_w, int allow_pcl, int *out_from_pcl)
+{
+	if (out_from_pcl) *out_from_pcl = 0;
+	if (old_w < 320) return 0;
+	uint32_t eff_w = effective_display_width();
+	if (eff_w >= 320 && eff_w != old_w) return eff_w;
+	if (!allow_pcl || old_w <= 1360) return eff_w;
+	long ov_w = 0;
+	if (conf_get(DISPLAY_CONF, "n3", &ov_w) && ov_w >= 320 && ov_w <= 7680) return (uint32_t)ov_w;
+	if (!__atomic_load_n(&g_cp_started, __ATOMIC_ACQUIRE)) return eff_w;
+	if (__atomic_load_n(&g_pcl_split_reconn_done, __ATOMIC_ACQUIRE)) return eff_w;
+	if (pcl_carplay_split_wanted() == 1) {
+		if (out_from_pcl) *out_from_pcl = 1;
+		return 1280;
+	}
+	return eff_w;
+}
 
 typedef struct {
 	void       *priv;
 	void       *sess;
 	uint32_t    old_w;
 	const char *where;
+	int         allow_pcl;
 } ResizeReconnArg;
 
 static void *resize_reconn_thread(void *argp)
@@ -2278,7 +2353,8 @@ static void *resize_reconn_thread(void *argp)
 	/* Wait 200 ms so AppProjection finishes CarPlayAppFrameworkSetHIDInfoList (immediately after SetConfig)
 	 * and iap2vs observes any updated /run/iap2bt/cpaac.split before the phone reconnects (#78). */
 	usleep(200000);
-	uint32_t now_w = effective_display_width();
+	int from_pcl = 0;
+	uint32_t now_w = resolve_reconnect_target_width(a->old_w, a->allow_pcl, &from_pcl);
 	if (disabled() || access(NORESIZE_RECONN_FLAG, F_OK) == 0 || now_w < 320 || now_w == a->old_w) {
 		pthread_mutex_lock(&g_sess_mu);
 		if (g_resize_sess == a->sess) g_resize_sess = NULL;
@@ -2319,11 +2395,13 @@ static void *resize_reconn_thread(void *argp)
 		free(a);
 		return NULL;
 	}
+	if (from_pcl) __atomic_store_n(&g_pcl_split_reconn_done, 1, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_resize_reconnect, 1, __ATOMIC_RELEASE);
-	L("config: display width changed %u -> %u (%s) during wireless session -> requesting reconnect for Split-Screen update",
-	  a->old_w, now_w, a->where);
+	L("config: display width changed %u -> %u (%s%s) during wireless session -> requesting reconnect for Split-Screen update",
+	  a->old_w, now_w, a->where, from_pcl ? "/PCL" : "");
 	int32_t st = fn(cur_srv, 1 /* kCFObjectFlagAsync */, cmd, cur_sess, NULL, NULL);
 	if (st != 0) {
+		if (from_pcl) __atomic_store_n(&g_pcl_split_reconn_done, 0, __ATOMIC_RELEASE);
 		__atomic_store_n(&g_resize_reconnect, 0, __ATOMIC_RELEASE);
 		L("config: AirPlayReceiverServerControl(sessionDied) returned %d", (int)st);
 	}
@@ -2331,11 +2409,11 @@ static void *resize_reconn_thread(void *argp)
 	return NULL;
 }
 
-static void maybe_schedule_resize_reconnect(void *priv, void *sess_hint, const char *where)
+static void maybe_schedule_resize_reconnect(void *priv, void *sess_hint, const char *where, int allow_pcl)
 {
 	if (!priv || disabled() || access(NORESIZE_RECONN_FLAG, F_OK) == 0) return;
 	uint32_t old_w = __atomic_load_n(&g_sess_display_width, __ATOMIC_ACQUIRE);
-	uint32_t new_w = effective_display_width();
+	uint32_t new_w = resolve_reconnect_target_width(old_w, allow_pcl, NULL);
 	if (old_w < 320 || new_w < 320 || old_w == new_w) return;
 	void *srv = *(void * const *)((const unsigned char *)priv + 0x238);
 	void *sess = *(void * const *)((const unsigned char *)priv + 0x240);
@@ -2361,6 +2439,7 @@ static void maybe_schedule_resize_reconnect(void *priv, void *sess_hint, const c
 	a->sess = sess;
 	a->old_w = old_w;
 	a->where = where ? where : "SetConfig";
+	a->allow_pcl = allow_pcl;
 
 	pthread_attr_t attr;
 	pthread_attr_init(&attr);
@@ -2374,6 +2453,18 @@ static void maybe_schedule_resize_reconnect(void *priv, void *sess_hint, const c
 		pthread_mutex_unlock(&g_sess_mu);
 		free(a);
 	}
+}
+
+EXPORT int32_t _Z24CarPlayAppFrameworkStartP26CarPlayAppFrameworkPrivate(void *priv)
+{
+	static CpStartFn real;
+	if (!real)
+		real = (CpStartFn)next("_Z24CarPlayAppFrameworkStartP26CarPlayAppFrameworkPrivate");
+	if (!real) return ERR_PARAM;
+	if (priv) __atomic_store_n(&g_cp_priv, priv, __ATOMIC_RELEASE);
+	int32_t rc = real(priv);
+	if (rc >= 0) __atomic_store_n(&g_cp_started, 1, __ATOMIC_RELEASE);
+	return rc;
 }
 
 EXPORT int32_t _Z28CarPlayAppFrameworkSetConfigP26CarPlayAppFrameworkPrivateP25CarPlayAppFrameworkConfig(
@@ -2391,8 +2482,10 @@ EXPORT int32_t _Z28CarPlayAppFrameworkSetConfigP26CarPlayAppFrameworkPrivateP25C
 		uint32_t w = *(const uint32_t *)((const unsigned char *)cfg + 0x08);
 		if (w >= 320 && w <= 7680) {
 			__atomic_store_n(&g_cp_cfg_width, w, __ATOMIC_RELEASE);
+			if (w <= 1360) __atomic_store_n(&g_pcl_split_reconn_done, 0, __ATOMIC_RELEASE);
 			sync_split_flag(effective_display_width());
-			maybe_schedule_resize_reconnect(priv, NULL, "SetConfig");
+			maybe_schedule_resize_reconnect(priv, NULL, "SetConfig",
+			                                __atomic_load_n(&g_cp_started, __ATOMIC_ACQUIRE));
 		}
 		int32_t rhd = *(const int32_t *)((const unsigned char *)cfg + 0x3c);
 		if (rhd == 0 || rhd == 1) sync_rhd_flag(rhd);

@@ -4,6 +4,24 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.54 — 2026-12-26 — Fix Wireless CarPlay Split-View When the iPhone Connects Fast During Cold-Boot Standby (`ioniqApp#30`)
+
+- **Fixes Wireless CarPlay staying in Full-Screen (`1920×720`) without Split-View when your iPhone connects during early head-unit startup (`ioniqApp#30`, reported with diagnostic logs by `@tacjazo` on IONIQ 6 `260820`):**
+  - **Why fast cold-boot connections still missed Split-View on `v1.2.50`:** On `v1.2.50` (`#78`), `libcpaac.so` triggered a Split-View reconnect whenever Hyundai's `AppProjection` updated CarPlay's display width from `1920` to `1280` (`CarPlayAppFrameworkSetConfig`). However, when the iPhone connects very fast (~15 s after the bridge starts, while the head unit is still on the boot Standby screen before `onStandbyStatus` finishes), stock `AppProjection` sees that a CarPlay session is already active (`m_bSessionActive == 1`) and **skips** reading your saved `Use Apple CarPlay Split Screen` preference (`APP_SETTING_CONNECTIVITY_APPLE_CARPLAY_SS`) until that session disconnects — leaving CarPlay stuck at `1920×720` until you manually disconnected and reconnected.
+  - **How it is fixed:** Once startup finishes and `AppProjection` leaves boot Standby (either on its background post-Standby `SetConfig` tick or as soon as CarPlay UI is opened), `libcpaac.so` checks Hyundai's saved `APP_SETTING_CONNECTIVITY_APPLE_CARPLAY_SS` setting directly via `libpersistence_client_library` (`pclKeyReadData`). If Split-Screen is enabled in your car settings while the early cold-boot wireless session is still locked at `1920×720`, `libcpaac.so` triggers a single fast automatic wireless refresh (`sessionDied`), allowing `AppProjection` to immediately apply `1280×720` video, the `1280×720` touch digitizer map, and Hyundai's right-side Split-View panel as `iap2bt` reconnects automatically.
+
+<details>
+<summary>Technical details</summary>
+
+- **Post-Standby PCL Split-Screen Reconnect (`vendor/cpaac.c`, `tests/split-coldboot.sh`, `ioniqApp#30`):**
+  - Disassembly of `/app/bin/AppProjection` (`260128`/`260820`) showed `CCarPlayCtrl::onStandbyStatus(11)` (`0xd06a0`) guards `pclKeyReadData(0, "APP_SETTING_CONNECTIVITY_APPLE_CARPLAY_SS", 0, 0, ...)` behind `if (engine->m_bSessionActive == 0)` (`0xd0bf8`) while unconditionally arming `engine->m_bSplitConfigDirty = 1` (`0xd0cb0`). When Session T1 starts during Standby (`~15.3 s`), `onCarplaySessionCreated` (`0xe234b`) sets `m_bSessionActive = 1` early, so `onStandbyStatus(11)` leaves `m_bSplitScreenEnabled = 0` (`1920×720`, `/run/iap2bt/cpaac.split == 0`) until `onCarplaySessionFinalized` (`0xe5d28`) runs on teardown.
+  - Hooks `_Z24CarPlayAppFrameworkStartP26CarPlayAppFrameworkPrivate` (`g_cp_started = 1`), keeps `allow_pcl = 0` during `"startSession"` (avoiding premature reconnects while still in Standby before `0xd0cb0` sets `m_bSplitConfigDirty = 1`), and enables `allow_pcl = 1` on post-`Start` `CarPlayAppFrameworkSetConfig` (`0xec064`), `CarPlayAppFrameworkRequestUI`, and `CarPlayAppFrameworkChangeModes(Screen=Untake/Unborrow)`.
+  - `resolve_reconnect_target_width()` queries `pclKeyReadData(0, "APP_SETTING_CONNECTIVITY_APPLE_CARPLAY_SS", 0, 0, ...)` via `dlsym(RTLD_DEFAULT, "pclKeyReadData")` with a one-shot guard (`g_pcl_split_reconn_done`, reset once `SetConfig(<= 1360)` is observed) and honors `cpaac.display` `n3=`, `cpaac.noresize_reconn`, and `session_is_wireless()` guards.
+  - Adds host unit & concurrency regression suite `tests/split-coldboot.sh` to `.github/workflows/release.yml`.
+</details>
+
+---
+
 ## v1.2.53 — 2026-12-26 — Reliable Cold-Boot Auto-Open CarPlay / Android Auto Across Initial Session Resets (`#76`) via Bundled `IONIQ Tools v2.8.27`
 
 - **Bundles [`IONIQ Tools v2.8.27`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.27) in all `IONIQ-AIO-USB-*.zip` All-in-One packages (`#76`, reported with cold-boot logs by `@laserranger3000`):**

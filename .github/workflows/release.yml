@@ -87,6 +87,7 @@ jobs:
           sh tests/boot-recycle.sh
           sh tests/redact.sh
           sh tests/ultra-keepalive.sh
+          sh tests/split-coldboot.sh
 
       - name: Build zero-proprietary-input universal bundle & ready-to-unzip USB zips
         run: |
