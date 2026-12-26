@@ -44,7 +44,7 @@ use livi_helper_stack::bringup::{BringupEvent, CpConfig, run_accessory};
 use livi_helper_stack::driver::spawn_link_stream;
 use livi_helper_stack::ident::{Identity, Theme, Transport};
 use livi_helper_stack::mfi_async::SharedCoprocessor;
-use livi_helper_stack::vehicle::{Fuels, Plugs, Vehicle, VehicleFeed};
+use livi_helper_stack::vehicle::{Fuels, Plugs, Vehicle};
 use livi_wifi::{Channel, OnAir, Security};
 
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -1775,7 +1775,10 @@ async fn run(mut c: conf::Conf) {
         ev::clear_aa_ev_snapshot(ev::AA_EV_BIN_PATH);
         log!("ev: EV routing off (ev=0)");
     }
-    let feed = |on: bool| if on { vehicle.feed() } else { VehicleFeed::quiet() };
+    // Without EV routing nothing is ever sent, but the sender has to stay: VehicleFeed::quiet() drops it, and
+    // then run_accessory's loop never waits again (a whole CPU core for as long as the session lasts).
+    let silent = Vehicle::default();
+    let feed = |on: bool| if on { vehicle.feed() } else { silent.feed() };
 
     let Some(conn) = bus(&c).await else {
         log!("FATAL: no session bus");
@@ -4537,6 +4540,20 @@ mod tests {
         watch.set_preferred(phone.path.clone(), t_settled + Duration::from_secs(11));
         assert!(!watch.in_pairing_settle(t_settled + Duration::from_secs(11)));
         assert!(watch.observe(t_settled + Duration::from_secs(11), true, 0, 0, &[(&phone, Some(true))]).is_some());
+    }
+
+    #[tokio::test]
+    async fn feed_without_ev_routing_waits() {
+        let wait = Duration::from_millis(50);
+        // The library's own quiet feed: every changed() is over at once, with an error.
+        let mut gone = livi_helper_stack::vehicle::VehicleFeed::quiet();
+        assert!(matches!(tokio::time::timeout(wait, gone.status.changed()).await, Ok(Err(_))));
+
+        let silent = Vehicle::default();
+        let mut feed = silent.feed();
+        assert!(tokio::time::timeout(wait, feed.location.changed()).await.is_err());
+        assert!(tokio::time::timeout(wait, feed.status.changed()).await.is_err());
+        assert!(tokio::time::timeout(wait, feed.seek.changed()).await.is_err());
     }
 
     #[test]
