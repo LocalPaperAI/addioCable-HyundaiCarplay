@@ -58,6 +58,7 @@ jobs:
       - name: Run shell regression tests
         run: |
           sh tests/redact.sh
+          sh tests/cpu-sample.sh
           sh tests/collect-logs.sh
           if [ -d dist/usb-wifi-drivers/drivers ] && [ -f dist/usb-wifi-drivers/firmware/rt2870.bin ]; then
             ./tests/usb-wifi.sh
