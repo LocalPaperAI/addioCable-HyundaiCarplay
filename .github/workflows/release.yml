@@ -10,8 +10,8 @@ permissions:
   contents: read
 
 env:
-  # Pinned commit SHA for LocalPaperAI/ioniqApp (v2.8.27).
-  IONIQAPP_REF: '0a9cf2a18f60f6b726ef70e7364ca5cb3820d00b'
+  # Pinned commit SHA for LocalPaperAI/ioniqApp (v2.8.28).
+  IONIQAPP_REF: 'a81cb88cfaba1ef4a3ab9a6649500099a97523ca'
 
 jobs:
   build-usb-wifi-drivers:
@@ -88,6 +88,7 @@ jobs:
           ./tests/usb-failed.sh
           sh tests/boot-recycle.sh
           sh tests/boot-ids.sh
+          sh tests/carplay-ie.sh
           sh tests/redact.sh
           sh tests/cpu-sample.sh
           sh tests/collect-logs.sh

@@ -30,6 +30,7 @@ vin KM8ABCDEFGH123456 U5YABCDEFGH123456 KMHABCDEFGH123456
 backtrace ip=0x7f1234567890 sp=0x7fff12345678 bt_mac=0xAABBCCDDEEFF Device ID is 0x112233445566
 [[BSA][btm_acl.c:510] btm_acl_removed: ACL Removed - RemBdAddr: a1b2c3d4e5f6]
 bd_addr=0xA1B2C3D4E5F6 BdAddr a1b2c3d4e5f6
+ap_vendor_elements=6b03000a01dd2200a040000200210606aabbccddeeff0706112233445566
 uuid 669A0C20-0008-F4BD-E611-CB52007AE14D BdAddr: a1b2c3d4e5f60718 build_001_260812221718/x
 LOG
 cp "$om/iap2bt.log" "$om/history/prev-1/last-session/iap2bt.log"
@@ -44,6 +45,7 @@ if clean "$om/iap2bt.log"; then echo "test is blind"; exit 1; fi
 export COLLECT_RW_OM="$om" COLLECT_RUN_DIR="$run" COLLECT_LOG_DATA="$tmp/log_data"
 sh scripts/collect_logs.sh --redact-stdin < "$om/iap2bt.log" > "$tmp/out"
 clean "$tmp/out"
+grep -q '^ap_vendor_elements=<CARPLAY-IE-REDACTED>$' "$tmp/out"
 # Still useful: message ids, lengths and the car's own AP name.
 grep -q "TX len=96 $head<HEX-REDACTED>" "$tmp/out"
 grep -q 'TX len=20 ff5a0014400101010040400006ea00\.\.$' "$tmp/out"

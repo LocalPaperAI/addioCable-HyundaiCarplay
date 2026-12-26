@@ -280,6 +280,8 @@ redact_stream() {
 		gsub(/psk[[:space:]]*=[[:space:]]*[^[:space:];,"]+/, "psk=<PSK-REDACTED>", line)
 		gsub(/PSK[[:space:]]*=[[:space:]]*"[^"]*"/, "PSK=\"<PSK-REDACTED>\"", line)
 		gsub(/PSK[[:space:]]*=[[:space:]]*[^[:space:];,"]+/, "PSK=<PSK-REDACTED>", line)
+		gsub(/ap_vendor_elements[[:space:]]*=[[:space:]]*"?[0-9A-Fa-f]+"?/, "ap_vendor_elements=<CARPLAY-IE-REDACTED>", line)
+		gsub(/(add_ie|del_ie)[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+00:[Aa]0:40[[:space:]]+[0-9A-Fa-f]+/, "add_ie <CARPLAY-IE-REDACTED>", line)
 		gsub(/ chars \047.*\.\.\.\047 from /, " chars from ", line)
 		line = mask_hex_dump(line)
 		line = mask_macs(line)
@@ -446,8 +448,8 @@ STAGE="/tmp/addiocollect.$$"
 _job_pids=""
 trap 'rm -rf "$STAGE"' EXIT
 # Stopped from outside (time limit, stick pulled): end here, do not go on without the staging files.
-trap 'kill $_job_pids 2>/dev/null; exit 130' INT
-trap 'kill $_job_pids 2>/dev/null; exit 143' TERM
+trap 'kill $_job_pids 2>/dev/null; rm -rf "$STAGE" 2>/dev/null; exit 130' INT
+trap 'kill $_job_pids 2>/dev/null; rm -rf "$STAGE" 2>/dev/null; exit 143' TERM
 mkdir -p "$STAGE/logs" || exit 1
 
 # The filter is the slow part and runs on one core per file: redact_bg starts it in the background

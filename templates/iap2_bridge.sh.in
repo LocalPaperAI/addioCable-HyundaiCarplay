@@ -46,12 +46,14 @@ FW=/app/lib/libCarPlayAppFramework.so; CPAACLOG=$R/cpaac.log   # A=$(dirname $CP
 DLT=/usr/lib/libdlt.so.2.17.0; HUDSHIMLOG=$R/hud-shim.log
 SSID=Hyundai-CarPlay; PSK=change-me-carplay
 DEFAULT_SSID=Hyundai-CarPlay
+VBT_CONF=${IAP2_VBT_CONF:-/app/data/vbt/VBTConfig.json}
+WLAN_ADDR_FILE=${IAP2_WLAN_ADDR_FILE:-/sys/class/net/wlan0/address}
 # Auto-name the AP SSID from the car's custom Bluetooth "Device Name" when set in Hyundai Bluetooth
 # Settings (ioniqApp#25; opt-out: $OM/iap2/model_ssid or USB iap2_model_ssid), otherwise per vehicle
 # model (VBTConfig.json "Default Device Name"). LG firmware writes "Soul" as an early-boot placeholder:
 # trim it, treat empty/"Soul" as unknown, fall back to the generic name, and re-read once booted.
 vbt_name(){
-  _vbt_raw=$(tr -d '\r\n' < /app/data/vbt/VBTConfig.json 2>/dev/null | sed -n 's/.*"Default Device Name"[^"]*"\([^"]*\)".*/\1/p' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+  _vbt_raw=$(tr -d '\r\n' < "$VBT_CONF" 2>/dev/null | sed -n 's/.*"Default Device Name"[^"]*"\([^"]*\)".*/\1/p' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
   case "$_vbt_raw" in ''|[Ss][Oo][Uu][Ll]) return 0 ;; esac
   printf '%s\n' "$_vbt_raw"
 }
@@ -60,7 +62,7 @@ vbt_custom_name(){
   for _m in $(awk '$2 ~ "^/media/usb"||$2 ~ "^/run/media"||$2 ~ "^/mnt/usb"{print $2}' /proc/mounts 2>/dev/null); do
     [ -f "$_m/iap2_model_ssid" ] && return 0
   done
-  _vbt_c=$(sed -n 's/.*"Device Name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' /app/data/vbt/VBTConfig.json 2>/dev/null | head -1 | tr -cd '\40-\176' | tr -d '"\\' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | cut -c1-32 | sed 's/[[:space:]]*$//')
+  _vbt_c=$(sed -n 's/.*"Device Name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$VBT_CONF" 2>/dev/null | head -1 | tr -cd '\40-\176' | tr -d '"\\' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | cut -c1-32 | sed 's/[[:space:]]*$//')
   case "$_vbt_c" in ''|[Ss][Oo][Uu][Ll]) return 0 ;; esac
   printf '%s\n' "$_vbt_c"
 }
@@ -134,6 +136,7 @@ copy_usb(){
             -e 's/\([[:space:]]*passphrase[[:space:]]*=[[:space:]]*\).*/\1<redacted>/g' \
             -e 's/\([[:space:]]*wpa_psk[[:space:]]*=[[:space:]]*\).*/\1<redacted>/g' \
             -e 's/\([[:space:]]*psk[[:space:]]*=[[:space:]]*\).*/\1<redacted>/g' \
+            -e 's/\([[:space:]]*ap_vendor_elements[[:space:]]*=[[:space:]]*\).*/\1<redacted>/g' \
             -e 's/\([[:space:]]*wep_key[0-3]*[[:space:]]*=[[:space:]]*\).*/\1<redacted>/g' "$f" > "$m/$_bn" 2>/dev/null
       fi
     done
@@ -493,16 +496,101 @@ ampdu_lowlat_wanted(){ [ -f "$OM/iap2/ampdu_stock" ] && return 1; for m in $(usb
 ampdu_txaggr_off_wanted(){ [ -f "$OM/iap2/ampdu_txaggr_on" ] && return 1; for m in $(usb_mounts); do [ -f "$m/iap2_ampdu_txaggr_on" ] && return 1; done; return 0; }
 ampdu_tid_off_wanted(){ [ -f "$OM/iap2/ampdu_tid_off" ] && return 0; for m in $(usb_mounts); do [ -f "$m/iap2_ampdu_tid_off" ] && return 0; done; return 1; }
 band_24_wanted(){ [ -f "$OM/iap2/band_24" ] && return 0; for m in $(usb_mounts); do [ -f "$m/iap2_band_24" ] && return 0; done; return 1; }
+# Apple MFi Wireless CarPlay Vendor IE (OUI 00:A0:40) + IEEE 802.11u Vehicular Interworking IE
+# (0x6B = 6b:03:00:0a:01: Private network, Internet=0, Venue Group 0x0A Vehicular, Type 0x01
+# Automobile), matching OEM Gen5W_L connmand (wifi_apply_carplay) + wpa_supplicant (AddCarPlayIE).
+# Without these beacon/probe/assoc IEs, iOS treats the SoftAP as an ordinary non-vehicular router
+# and triggers periodic ~2.2-4.2 s full-band off-channel Wi-Fi positioning/roam scans every ~65-75 s
+# while navigating in Google Maps, draining the 830 ms AirPlay audio buffer (#34).
+# Opt-out: $OM/iap2/no_cpie or USB iap2_no_cpie; omitted automatically in Android-Auto-only mode.
+cpie_wanted(){
+  [ -f "$OM/iap2/no_cpie" ] && return 1
+  for m in $(usb_mounts); do [ -f "$m/iap2_no_cpie" ] && return 1; done
+  case "$(wireless_mode)" in aa) return 1 ;; esac
+  return 0
+}
+cpie_str_hex(){
+  _cs=$(printf '%s' "${1:-}" | tr -cd '\40-\176' | cut -c1-32)
+  [ -n "$_cs" ] || return 0
+  printf '%s' "$_cs" | od -An -v -tx1 2>/dev/null | tr -d ' \n\t' | tr A-F a-f
+}
+carplay_ie_meta(){
+  refresh_vbt_name
+  if [ -n "${_vbt_name:-}" ]; then
+    _cp_model=$(printf '%s' "$_vbt_name" | tr -cd '\40-\176' | cut -c1-32)
+  else
+    case "${SSID:-}" in
+      *[Ee][Vv]6*) _cp_model="EV6" ;;
+      *[Ii][Oo][Nn][Ii][Qq]*6*) _cp_model="IONIQ 6" ;;
+      *[Ii][Oo][Nn][Ii][Qq]*5*) _cp_model="IONIQ 5" ;;
+      *[Ii]nster*) _cp_model="Inster" ;;
+      *[Ii]30*) _cp_model="i30" ;;
+      *[Ee]lantra*|*[Aa]vante*) _cp_model="Elantra" ;;
+      *) _cp_model="Gen5W" ;;
+    esac
+  fi
+  case "${_vbt_name:-} ${_vbt_custom:-} ${SSID:-}" in
+    *[Ee][Vv][0-9]*|*[Kk][Ii][Aa]*|*[Nn][Ii][Rr][Oo]*|*[Ss]portage*|*[Ss]orento*|*[Cc]eed*|*[Ss]tonic*|*[Pp]icanto*)
+      _cp_mfg="Kia" ;;
+    *)
+      _cp_mfg="Hyundai" ;;
+  esac
+  _cp_dev="${_vbt_custom:-$_cp_model}"
+  _cp_bt_hex=$(tr -d '\r\n' < "$VBT_CONF" 2>/dev/null | sed -n 's/.*"Device Address"[^"]*"\([0-9A-Fa-f:]*\)".*/\1/p' | tr -d ':[:space:]' | tr A-F a-f)
+  case "$_cp_bt_hex" in
+    000000000000|ffffffffffff) _cp_bt_hex="" ;;
+    [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+    *) _cp_bt_hex="" ;;
+  esac
+  _cp_wl_raw=$(tr -d '\r\n ' < "$WLAN_ADDR_FILE" 2>/dev/null)
+  if [ -n "$_cp_wl_raw" ]; then
+    _cp_wl_up=$(printf '%s' "$_cp_wl_raw" | tr a-f A-F)
+    if [ "$(cat "$OM/iap2/wlan0.mac" 2>/dev/null)" != "$_cp_wl_up" ]; then
+      mkdir -p "$OM/iap2" 2>/dev/null
+      printf '%s\n' "$_cp_wl_up" > "$OM/iap2/wlan0.mac.tmp" 2>/dev/null && chmod 644 "$OM/iap2/wlan0.mac.tmp" 2>/dev/null && mv -f "$OM/iap2/wlan0.mac.tmp" "$OM/iap2/wlan0.mac" 2>/dev/null || true
+    fi
+  elif [ -s "$OM/iap2/wlan0.mac" ]; then
+    _cp_wl_raw=$(tr -d '\r\n ' < "$OM/iap2/wlan0.mac" 2>/dev/null)
+  fi
+  _cp_wl_hex=$(printf '%s' "${_cp_wl_raw:-}" | tr -d ':[:space:]' | tr A-F a-f)
+  case "$_cp_wl_hex" in
+    000000000000|ffffffffffff) _cp_wl_hex="" ;;
+    [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+    *) _cp_wl_hex="" ;;
+  esac
+}
+carplay_ie_subtlvs(){   # carplay_ie_subtlvs <is_5g: 1|0>
+  cpie_wanted || return 0
+  if [ "${1:-0}" = "1" ]; then _cp_fl="0021"; else _cp_fl="0022"; fi
+  carplay_ie_meta
+  _cp_out="0002${_cp_fl}"
+  _h=$(cpie_str_hex "$_cp_dev"); [ -n "$_h" ] && _cp_out="${_cp_out}$(printf '01%02x%s' "$(( ${#_h} / 2 ))" "$_h")"
+  _h=$(cpie_str_hex "$_cp_mfg"); [ -n "$_h" ] && _cp_out="${_cp_out}$(printf '02%02x%s' "$(( ${#_h} / 2 ))" "$_h")"
+  _h=$(cpie_str_hex "$_cp_model"); [ -n "$_h" ] && _cp_out="${_cp_out}$(printf '03%02x%s' "$(( ${#_h} / 2 ))" "$_h")"
+  _cp_out="${_cp_out}04036cd68a"
+  [ -n "$_cp_bt_hex" ] && _cp_out="${_cp_out}0606${_cp_bt_hex}"
+  [ -n "$_cp_wl_hex" ] && _cp_out="${_cp_out}0706${_cp_wl_hex}"
+  printf '%s\n' "$_cp_out"
+}
+carplay_ap_vendor_elems(){   # carplay_ap_vendor_elems <is_5g: 1|0>
+  _cp_sub=$(carplay_ie_subtlvs "${1:-0}")
+  [ -n "$_cp_sub" ] || return 0
+  _cp_dd_len=$(( 3 + ${#_cp_sub} / 2 ))
+  printf '6b03000a01dd%02x00a040%s\n' "$_cp_dd_len" "$_cp_sub"
+}
 conf_24(){
+  _ve24=$(carplay_ap_vendor_elems 0)
   if [ ! -d "$USB_WIFI" ] && [ -f "$OWNER_AP_CONF" ]; then
     { p2p_disabled_wanted && echo "p2p_disabled=1"
-      sed -e '/^p2p_disabled=/d' "$OWNER_AP_CONF"
+      [ -n "$_ve24" ] && echo "ap_vendor_elements=$_ve24"
+      sed -e '/^p2p_disabled=/d' -e '/^ap_vendor_elements=/d' "$OWNER_AP_CONF"
     } > "$R/wpa_ap.conf"
     echo "$R/wpa_ap.conf"
     return
   fi
   refresh_vbt_name
   { p2p_disabled_wanted && echo "p2p_disabled=1"
+    [ -n "$_ve24" ] && echo "ap_vendor_elements=$_ve24"
     printf 'ctrl_interface=%s\nap_scan=2\nnetwork={\n    ssid="%s"\n    mode=2\n    frequency=2437\n    key_mgmt=WPA-PSK\n    proto=RSN\n    pairwise=CCMP\n    psk="%s"\n}\n' "$WPA_CTRL" "$SSID" "$PSK"
   } > "$R/wpa_ap.conf"
   echo "$R/wpa_ap.conf"
@@ -530,13 +618,15 @@ ht40_only_wanted(){
   return 1
 }
 conf_5(){
+  _ve5=$(carplay_ap_vendor_elems 1)
   { [ "${2:-}" = alt ] || echo "country=$AP_COUNTRY"
     p2p_disabled_wanted && echo "p2p_disabled=1"
+    [ -n "$_ve5" ] && echo "ap_vendor_elements=$_ve5"
     if ! no_vht_wanted; then
       echo "p2p_go_ht40=1"
       ht40_only_wanted || echo "p2p_go_vht=1"
     fi
-    sed -e '/^[[:space:]]*frequency=/d' -e '/^country=/d' -e '/^[[:space:]]*group=/d' -e '/^p2p_disabled=/d' -e '/^p2p_go_ht40=/d' -e '/^p2p_go_vht=/d' "$(conf_24)" |
+    sed -e '/^[[:space:]]*frequency=/d' -e '/^country=/d' -e '/^[[:space:]]*group=/d' -e '/^p2p_disabled=/d' -e '/^ap_vendor_elements=/d' -e '/^p2p_go_ht40=/d' -e '/^p2p_go_vht=/d' "$(conf_24)" |
       if [ "${2:-}" = alt ]; then sed -e 's/^ap_scan=.*/ap_scan=1/'; else cat; fi |
       AWK_F="$1" AWK_G="${2:-}" awk '1; /^[[:space:]]*mode=2/{print "    frequency=" ENVIRON["AWK_F"]}
                                     /^[[:space:]]*pairwise=/{ if (ENVIRON["AWK_G"] == "alt") print "    group=CCMP" }'
@@ -675,7 +765,7 @@ ap_probe(){   # ap_probe <conf> <label>
   if grep -q '^[[:space:]]*frequency=5' "$1" 2>/dev/null; then apply_wl_ap_pre 1; else apply_wl_ap_pre 0; fi
   ip link set wlan0 up 2>/dev/null
   echo "===== probe $2: $1 ($(date '+%H:%M:%S' 2>/dev/null)) =====" >> "$WPA5"
-  sed 's/psk=.*/psk=<hidden>/' "$1" >> "$WPA5"
+  sed -e 's/psk=.*/psk=<hidden>/' -e 's/^ap_vendor_elements=.*/ap_vendor_elements=<carplay-ie-hidden>/' "$1" >> "$WPA5"
   setsid /usr/sbin/wpa_supplicant -i wlan0 -c "$1" -dd -t >> "$WPA5" 2>&1 < /dev/null &
   echo $! > "$R/wpa5.pid"
   ip addr show wlan0 2>/dev/null | grep -q 'inet 10.42.0.1/' || ip addr add 10.42.0.1/24 dev wlan0 2>/dev/null
@@ -772,6 +862,26 @@ chanim_apply(){
         for _tid in 0 1 2 3 4 5 6 7; do "$_wln" -i wlan0 ampdu_tid "$_tid" 0 >/dev/null 2>&1 || true; done
       fi
       "$_wln" -i wlan0 roam_off 1 >/dev/null 2>&1 || true
+    fi
+    if cpie_wanted; then
+      on_5g && _cp_is5=1 || _cp_is5=0
+      _cp_sub=$(carplay_ie_subtlvs "$_cp_is5")
+      if [ -n "$_cp_sub" ]; then
+        _cp_len=$(( 3 + ${#_cp_sub} / 2 ))
+        _vie=$("$_wln" -i wlan0 vndr_ie 2>/dev/null || true)
+        if printf '%s' "$_vie" | grep -qi '00:a0:40'; then
+          "$_wln" -i wlan0 del_ie 4 "$_cp_len" 00:A0:40 "$_cp_sub" >/dev/null 2>&1 || true
+          "$_wln" -i wlan0 add_ie 4 "$_cp_len" 00:A0:40 "$_cp_sub" >/dev/null 2>&1 || true
+        else
+          "$_wln" -i wlan0 del_ie 7 "$_cp_len" 00:A0:40 "$_cp_sub" >/dev/null 2>&1 || true
+          "$_wln" -i wlan0 add_ie 7 "$_cp_len" 00:A0:40 "$_cp_sub" >/dev/null 2>&1 || true
+        fi
+        _hw_cpie=no
+        "$_wln" -i wlan0 vndr_ie 2>/dev/null | grep -qi '00:a0:40' && _hw_cpie=yes
+        carplay_ie_meta
+        [ "$_cp_is5" = "1" ] && _cp_fl="0x0021(5G)" || _cp_fl="0x0022(2.4G)"
+        L "carplay_ie: 802.11u vehicular (6b03000a01) + Apple CarPlay (00:A0:40, flags=$_cp_fl, mfg=$_cp_mfg, model='$_cp_model', len=$_cp_len, hw_vndr_ie=$_hw_cpie)"
+      fi
     fi
   fi
   L "channel: chanspec $(wl_ chanspec) / chanim_mode $(wl_ chanim_mode) / scansuppress $(wl_ scansuppress) / ampdu_mpdu $(wl_ ampdu_mpdu) / ba_wsize $(wl_ ampdu_ba_wsize) / ampdu_tx $(wl_ ampdu_tx) / ampdu_rx $(wl_ ampdu_rx) / manual_mode $(wl_ ampdu_manual_mode) / txaggr $(wl_ ampdu_txaggr) / txbf $(wl_ txbf) / PM $(wl_ PM)"
@@ -951,6 +1061,7 @@ capture_ap_recipe(){
       -e 's/\([[:space:]]*passphrase[[:space:]]*=[[:space:]]*\).*/\1<redacted>/g' \
       -e 's/\([[:space:]]*wpa_psk[[:space:]]*=[[:space:]]*\).*/\1<redacted>/g' \
       -e 's/\([[:space:]]*psk[[:space:]]*=[[:space:]]*\).*/\1<redacted>/g' \
+      -e 's/\([[:space:]]*ap_vendor_elements[[:space:]]*=[[:space:]]*\).*/\1<redacted>/g' \
       -e 's/\([[:space:]]*wep_key[0-3]*[[:space:]]*=[[:space:]]*\).*/\1<redacted>/g' \
       -e 's/\([A-Za-z_]*\(PSK\|PASS\)[A-Za-z_]*[[:space:]]*=[[:space:]]*\).*/\1<redacted>/g' > "$AP_RECIPE"
   chmod 600 "$AP_RECIPE" 2>/dev/null || true
@@ -1140,6 +1251,11 @@ ap_finish(){
   else write_ids; ap_ready_set; fi
   power_save_off
   chanim_apply
+  if [ -d "$USB_WIFI" ] && cpie_wanted; then
+    carplay_ie_meta
+    on_5g && _cp_fl="0x0021(5G)" || _cp_fl="0x0022(2.4G)"
+    L "carplay_ie: 802.11u vehicular (6b03000a01) + Apple CarPlay (00:A0:40, flags=$_cp_fl, mfg=$_cp_mfg, model='$_cp_model', nl80211 ap_vendor_elements)"
+  fi
   cp "$0" "$B/iap2_bridge.sh" 2>/dev/null   # the helpers below exec it: never a stale or absent copy
   kill_pidfile "$R/chanmon.pid" chanmon
   if [ ! -d "$USB_WIFI" ] && diag_wanted; then
@@ -2016,6 +2132,11 @@ ap_up_saved(){
   else
     sed -e '/^p2p_disabled=/d' "$c" > "$c.p2p" && mv -f "$c.p2p" "$c"
   fi
+  [ "$c" = "$R/5g-wpa_ap.conf" ] && _ve_is5=1 || _ve_is5=0
+  _ves=$(carplay_ap_vendor_elems "$_ve_is5")
+  { [ -n "$_ves" ] && echo "ap_vendor_elements=$_ves"
+    sed -e '/^ap_vendor_elements=/d' "$c"
+  } > "$c.ve" && mv -f "$c.ve" "$c"
   if [ "$c" = "$R/5g-wpa_ap.conf" ]; then
     if no_vht_wanted; then
       sed -e '/^p2p_go_ht40=/d' -e '/^p2p_go_vht=/d' "$c" > "$c.bw" && mv -f "$c.bw" "$c"

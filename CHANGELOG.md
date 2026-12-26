@@ -4,6 +4,40 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.55 — 2026-12-26 — Stop Periodic iOS Wi-Fi Off-Channel Audio Dropouts While Navigating (`#34`), Faster Cold-Boot & Ultra `/info` Startup (`#79`, `#80`, `#82`), Faster USB Log Collection & CPU/Glitch Diagnostics (`#81`, `#83`) & Bundled `IONIQ Tools v2.8.28` (`ioniqApp#31`)
+
+- **Stops periodic ~1–2 s Wireless CarPlay audio dropouts every ~65–80 s while driving with Google Maps + music (`#34`, reported with 13 exact stopwatch timestamps and a 15-minute driving log by `@Fikatje` on 2021 Kia EV6 EU `260128` + iPhone 15 Pro `iOS 27.3`):**
+  - **What the 13 stopwatch timestamps proved:** Correlating every stopwatch timestamp against the head unit's monotonic clocks showed zero Broadcom Wi-Fi driver errors, zero channel switches, and zero ALSA/CPU hiccups on `v1.2.52` — yet at every single dropout (`8:08`, `9:19`, `10:24` + `10:26`, `11:48`, `13:02`, `13:58`), **both** UDP AirPlay audio and the iPhone's 1-Hz TCP Google Maps route-guidance stream paused simultaneously over the air for **2.18 s** (or two back-to-back 2.18 s scans = **3.9–4.2 s**), followed by all queued packets arriving in a 1–3 ms burst.
+  - **Why the iPhone scanned off-channel while navigating:** Firmware disassembly of Gen5W_L's OEM `/usr/sbin/connmand` (`wifi_apply_carplay`), `/usr/sbin/wpa_supplicant` (`AddCarPlayIE`), and `bcmdhd.ko` revealed two official Wi-Fi beacon tags that Hyundai/Kia's wireless stack broadcasts on CarPlay networks and that our SoftAP config was missing:
+    1. **IEEE 802.11u Vehicular Interworking tag (`0x6B` = `6b:03:00:0a:01`):** explicitly marks the Wi-Fi network as a **Vehicular / Automobile** private network with `Internet = 0`.
+    2. **Apple MFi Wireless CarPlay Vendor tag (`0xDD`, Apple OUI `00:A0:40`):** identifies the access point to iOS at the 802.11 MAC layer as an official in-car Wireless CarPlay receiver (5 GHz `0x0021` / 2.4 GHz `0x0022`, vehicle manufacturer `Kia`/`Hyundai`, model, LG head-unit OUI `6C:D6:8A`, and paired Bluetooth/Wi-Fi IDs).
+    Without those beacon tags, iOS treated `EV6-CarPlay` at the Wi-Fi MAC layer as an ordinary stationary no-internet router and triggered ~2.18 s full-band off-channel Wi-Fi positioning/roam scans across 2.4 GHz + 5 GHz DFS channels every ~65–75 s whenever Google Maps requested high-accuracy navigation positioning — draining CarPlay's 830 ms audio buffer.
+  - **How it is fixed:** The CarPlay SoftAP now broadcasts both the **IEEE 802.11u Vehicular Interworking IE** and the **Apple MFi CarPlay `00:A0:40` Vendor IE** in Beacons, Probe Responses, and Association Responses on both 5 GHz and 2.4 GHz (including existing installs upgrading from a saved `boot-ap.conf`, and external USB Wi-Fi adapters).
+- **Faster cold-boot connection (~4–6 s sooner), linear-time CarPlay Ultra `/info` serializer, atomic Ultra startup, and 1-second Bluetooth paging guard (`#79`, `#80`, `#82`, contributed by `@Adrixop95`):**
+  - Keeps CarPlay Ultra / receiver identity files in `/run/iap2bt` atomically in place during boot refreshes, opens the `ap.ready` dial gate ~4 s earlier when early-boot IDs already match `wlan0`, logs `/info` before attaching the 68 KB vehicle description (`~1.27 s` saved on the first connection), serializes the `/info` binary plist in linear time without CF-lite's quadratic dictionary comparison (`~1.2 s` saved on every CarPlay Ultra / Vehicle State connection), and tightens the Bluetooth `AutoConnectable` paging guard from 5 s to 1 s (`#79`, `#80`, `#82`).
+- **Per-glitch audio + CPU diagnostics & 4–5× smaller `iap2bt.log` with faster multi-core USB log export (`#80`, `#81`, `#83`, contributed by `@Adrixop95`):**
+  - Logs an immediate diagnostic line (`audio glitch: count X -> Y, margin ..., newest packet ... ms ago, read gap ...`) + per-process CPU usage sample (`/tmp/flight_watch/cpu-top.log`, zero radio ioctls or idle flash writes) whenever an audio glitch occurs (`#80`, `#83`), summarizes high-rate 0.45 s / 1 s iAP2 status frames once per minute (including `longest silence` tracking) so `iap2bt.log` covers multi-hour drives, and parallelizes USB log privacy filtering across cores while exiting cleanly if interrupted (`#81`).
+- **Bundles [`IONIQ Tools v2.8.28`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.28) in all `IONIQ-AIO-USB-*.zip` All-in-One packages (`ioniqApp#31`, contributed by `@Adrixop95`):**
+  - Atomic USB bug-report writing, a 300-second export window for multi-MB CAN captures on slower USB sticks, localized timeout/error reporting across all 6 languages, and privacy redaction for raw CarPlay beacon vendor-element hex lines.
+
+<details>
+<summary>Technical details</summary>
+
+- **IEEE 802.11u Vehicular Interworking IE (`0x6B`) + Apple MFi CarPlay Vendor IE (`00:A0:40`) (`templates/iap2_bridge.sh.in`, `scripts/collect_logs.sh`, `tests/carplay-ie.sh`, `tests/redact.sh`, `#34`):**
+  - Reconstructs the exact byte-for-byte IE payload generated by Gen5W_L `/usr/sbin/connmand` (`wifi_apply_carplay` @ `0x31cb0..0x3203f`) and `/usr/sbin/wpa_supplicant` (`AddCarPlayIE` @ `0xe8d30`): `6b 03 00 0a 01` (Element ID `0x6B` Interworking, Access Network Type `0` Private with `Internet=0`, Venue Group `0x0A` Vehicular, Venue Type `0x01` Automobile) + `dd <len> 00 a0 40` with sub-TLVs `0x00` (`0x0021` 5 GHz / `0x0022` 2.4 GHz), `0x01` (`CarPlayDeviceName`), `0x02` (`Kia` / `Hyundai`), `0x03` (`CarPlayModelName`), `0x04` (`6c d6 8a` LG Head Unit OUI), `0x06` (6-byte BT MAC from `VBTConfig.json`), and `0x07` (6-byte `wlan0` MAC).
+  - Injects `ap_vendor_elements=<hex>` into `conf_24()`, `conf_5()`, and `ap_up_saved()` (refreshing cached `boot-ap.conf` across upgrades; opt-out via `/rw_data/om/iap2/no_cpie` or USB `iap2_no_cpie`, omitted automatically when `wireless_mode == aa`).
+  - In `chanim_apply()` on `bcmdhd.ko`, checks `/usr/sbin/wl -i wlan0 vndr_ie` and idempotently pushes `wl -i wlan0 add_ie 4 <len> 00:A0:40 <subtlvs>` (`Bit 2` = Assoc/Reassoc Rsp, or `7` = Beacon+ProbeRsp+AssocRsp fallback), and redacts `ap_vendor_elements=` / `add_ie` across `ap_probe()`, `capture_ap_recipe()`, `copy_usb()`, and `scripts/collect_logs.sh`.
+- **Atomic `write_ids`, Fast `ap.ready` & Linear-Time `CFBinaryPlistV0Create` `/info`, Glitch + Per-Process CPU Logger, and `FrameLog` + Parallel Collector (`#79`, `#80`, `#81`, `#82`, `#83`):**
+  - Stages `/run/iap2bt/cpaac.*` in `ids.stage.$$` (`ids_commit`, `ids_ready`, `tests/boot-ids.sh`), lowers `BT_DEFER_MS` (`500 ms`) and `BT_PAUSE_GUARD_TICKS` (`5` = `1 s`) in `src/main.rs` (`#79`).
+  - Moves `dump_plist("/info reply")` ahead of `vs_info()` (`#80`) and interposes `CFBinaryPlistV0Create` / `CFBinaryPlistV0CreateData` / `CFPropertyListCreateData` for `g_vs_info` in `vendor/cpaac.c` (`fp_write()`, verified against Gen5W_L `/app/lib/libAirPlay.so` `0xc878` PLT call and `/app/lib/libCoreUtils.so` `0x3a6f6` / `CFLNumberIsFloatType` / `CFLNumberGetByteSize` / `CFNumberGetValue` / `CFStringGetCStringPtr` ABIs; `tests/fast-info.sh`, `#82`).
+  - Adds `glitch_line()` (`#80`) + `note_glitches()` and `/proc` per-process `cpu_sample()` (`/tmp/flight_watch/cpu-top.log`, `tests/cpu-sample.sh`, `#83`) in `scripts/flight_watch.sh` (`tests/glitch-log.sh`).
+  - Adds `src/framelog.rs` (`FrameLog` 60 s summary with `longest silence`) and multi-core `redact_bg` + single-pass FIFO DLT decode + `INT`/`TERM` exit traps in `scripts/collect_logs.sh` (`tests/collect-logs.sh`, `#81`).
+- **Bundled `IONIQ Tools v2.8.28` (`.github/workflows/release.yml`, `ioniqApp#31`):**
+  - Bumps `IONIQAPP_REF` to `a81cb88cfaba1ef4a3ab9a6649500099a97523ca` (`v2.8.28`).
+</details>
+
+---
+
 ## v1.2.54 — 2026-12-26 — Fix Wireless CarPlay Split-View When the iPhone Connects Fast During Cold-Boot Standby (`ioniqApp#30`)
 
 - **Fixes Wireless CarPlay staying in Full-Screen (`1920×720`) without Split-View when your iPhone connects during early head-unit startup (`ioniqApp#30`, reported with diagnostic logs by `@tacjazo` on IONIQ 6 `260820`):**
