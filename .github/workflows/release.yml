@@ -246,7 +246,10 @@ jobs:
             echo "error: release $REL_TAG already exists; refusing to clobber published assets" >&2
             exit 1
           fi
-          gh release create "$REL_TAG" dist/zips/*.zip dist/zips/usb-wifi-source.tar.gz dist/zips/SHA256SUMS.txt \
+          # A tag like v1.2.3-beta1 is a pre-release: "Latest" stays on the last normal version
+          pre=""
+          case "$REL_TAG" in *-*) pre=--prerelease ;; esac
+          gh release create "$REL_TAG" $pre dist/zips/*.zip dist/zips/usb-wifi-source.tar.gz dist/zips/SHA256SUMS.txt \
             --target "${{ github.sha }}" \
             --title "addioCable $REL_TAG — Ready-to-Install USB Packages" \
             --notes-file /tmp/release-notes.md
