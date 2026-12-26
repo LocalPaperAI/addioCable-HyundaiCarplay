@@ -4,6 +4,20 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.64-beta1 — 2026-12-26 — Faster Cold-Boot Phone Dialling (`ap.ready` Before Radio Readbacks, `#102`)
+
+- **Faster cold-boot CarPlay & Android Auto dialling (`#102`, contributed by `@Adrixop95`):**
+  - Reuses the already-built CarPlay Beacon IE in `chanim_apply()`, replaces ~20 early-boot `awk` invocations in `usb_mounts()` with an in-shell `/proc/mounts` reader, and defers diagnostic read-back logging (`power save`, `carplay_ie`, `CIM after`) to `radio_report()` *after* `ap.ready` opens — keeping every radio setting applied in the exact same order before `ap.ready` while shaving ~3–4 seconds off cold-boot `ConnectSPP` timing.
+
+<details>
+<summary>Technical details</summary>
+
+- `templates/iap2_bridge.sh.in`, `tests/boot-ids.sh`, `tests/carplay-ie.sh` (`#102`):
+  - Adds zero-fork `usb_mounts()` (`while read -r ... < "$MOUNTS"`), reuses `_ves` (`6b03000a01dd??00a040*`) across `ap_up_saved` -> `chanim_apply`, moves read-only `iw`/`wl` status logging to `radio_report()` after `ap.ready` (with standalone `_wln` fallback), and verifies `ap_finish` ordering + BusyBox `/bin/sh` execution on the Gen5W_L VM.
+</details>
+
+---
+
 ## v1.2.63 — 2026-12-26 — 0% Idle CPU on Non-EV Cars, Persistent Fast `/info` CarPlay Handshake & Bundled `IONIQ Tools v2.8.33` (`#100`, `#101`, `ioniqApp#41`)
 
 - **Eliminates 100%-of-one-core CPU spin in `iap2bt` on petrol/hybrid cars and `ev=0` setups (`#100`, found on Elantra CN7 `260820` & fixed by `@Adrixop95`):**

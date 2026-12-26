@@ -964,8 +964,9 @@ radio_report(){
   L "power save: $(iw dev wlan0 get power_save 2>&1 | tr '\n' ' ')"
   [ ! -d "$USB_WIFI" ] || return 0
   if [ -n "${_cp_sub:-}" ]; then
+    _wln=${_wln:-$(wl_native_bin || true)}
     _hw_cpie=no
-    "$_wln" -i wlan0 vndr_ie 2>/dev/null | grep -qi '00:a0:40' && _hw_cpie=yes
+    [ -n "$_wln" ] && "$_wln" -i wlan0 vndr_ie 2>/dev/null | grep -qi '00:a0:40' && _hw_cpie=yes
     carplay_ie_meta
     [ "$_cp_is5" = "1" ] && _cp_fl="0x0021(5G)" || _cp_fl="0x0022(2.4G)"
     L "carplay_ie: 802.11u vehicular (6b03000a01) + Apple CarPlay (00:A0:40, flags=$_cp_fl, mfg=$_cp_mfg, model='$_cp_model', len=$_cp_len, hw_vndr_ie=$_hw_cpie)"
