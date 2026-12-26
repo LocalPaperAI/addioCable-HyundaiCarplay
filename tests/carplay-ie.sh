@@ -23,7 +23,7 @@ export IAP2_VBT_CONF IAP2_WLAN_ADDR_FILE
 mkdir -p "$OM/iap2" "$R" "$B"
 
 for fn in vbt_name vbt_custom_name vbt_model_ssid refresh_vbt_name \
-          p2p_disabled_wanted band_24_wanted no_vht_wanted ht40_only_wanted \
+          mode_of cpie_plain mac_hex p2p_disabled_wanted band_24_wanted no_vht_wanted ht40_only_wanted \
           ap_idle_opt cpie_wanted cpie_str_hex carplay_ie_meta carplay_ie_subtlvs carplay_ap_vendor_elems \
           conf_24 conf_5 wireless_mode ap_up_saved chanim_apply radio_report; do
   awk -v n="$fn" 'index($0, n "(){") == 1 { on = 1 } on { print } on && /^}/ { exit }' "$SRC"
@@ -172,5 +172,39 @@ c5_aa=$(conf_5 5745 owner)
 grep -q '^ap_vendor_elements=6b03000a01$' "$c5_aa" || fail "mode=aa should emit 802.11u vehicular IE (6b03000a01) without Apple CarPlay 00a040 IE: $(grep '^ap_vendor_elements=' "$c5_aa" || true)"
 grep -q '^    ap_max_inactivity=86400$' "$c5_aa" || fail "missing ap_max_inactivity=86400 in 5g-wpa_ap.conf"
 rm -f "$OM/iap2/mode.conf"
+
+# --- names: the shell's own conversion and the filter for other characters give the same bytes ---
+hex_of() { printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n\t'; }
+for n in "IONIQ 5" "EV6" "i30" "My-Car_1.0" "ABCDEFGHIJKLMNOPQRSTUVWXYZ abcde"; do
+  [ "$(cpie_str_hex "$n")" = "$(hex_of "$n")" ] || fail "cpie_str_hex '$n': $(cpie_str_hex "$n")"
+done
+[ "$(cpie_str_hex 'A*[b]"$c')" = "$(hex_of 'A*[b]"$c')" ] || fail "cpie_str_hex, punctuation"
+[ "$(cpie_str_hex '1234567890123456789012345678901234567890')" = "$(hex_of 12345678901234567890123456789012)" ] || fail "cpie_str_hex, more than 32 characters"
+[ -z "$(cpie_str_hex '')" ] || fail "cpie_str_hex, empty"
+mac_hex "AA:0b:CC:1d:EE:ff"; [ "$_mh" = aa0bcc1deeff ] || fail "mac_hex: $_mh"
+mac_hex ""; [ -z "$_mh" ] || fail "mac_hex, empty"
+
+# --- wireless mode: line ends, spaces, first value wins, no newline at the end ---
+for m in 'mode=both' ' mode= both ' '# x\nmode=both\r\nmode=aa' 'x=1\nmode=ALL\n'; do
+  printf "$m" > "$OM/iap2/mode.conf"; [ "$(wireless_mode)" = both ] || fail "wireless_mode '$m': $(wireless_mode)"
+done
+printf 'nomode=both\n' > "$OM/iap2/mode.conf"; [ "$(wireless_mode)" = carplay ] || fail "wireless_mode without a mode line"
+rm -f "$OM/iap2/mode.conf"; [ "$(wireless_mode)" = carplay ] || fail "wireless_mode without a file"
+
+# --- processes started to build the element at boot: each costs ~60 ms there and the phone waits ---
+cat > "$VBT_CONF" <<'EOF'
+{"Default Device Name": "Elantra", "Device Name": "SOUL", "Device Address": "AA:BB:CC:DD:EE:FE"}
+EOF
+echo "aa:bb:cc:dd:ee:ff" > "$WLAN_ADDR_FILE"; echo "mode=both" > "$OM/iap2/mode.conf"
+refresh_vbt_name; want=$(carplay_ap_vendor_elems 1)
+mkdir "$TMP/count"
+for c in tr sed cut head od cat awk grep; do
+  printf '#!/bin/sh\necho %s >> "%s"\nexec %s "$@"\n' "$c" "$TMP/execs" "$(command -v "$c")" > "$TMP/count/$c"; chmod +x "$TMP/count/$c"
+done
+: > "$TMP/execs"; _vbt_fresh=1
+got=$(PATH=$TMP/count:$PATH; carplay_ap_vendor_elems 1)
+[ "$got" = "$want" ] || fail "element with the names already read: $got, not $want"
+n=$(wc -l < "$TMP/execs" | tr -d ' ')
+[ "$n" -le 5 ] || fail "$n processes to build the CarPlay element"
 
 echo "carplay-ie: ok"
