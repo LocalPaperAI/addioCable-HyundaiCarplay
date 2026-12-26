@@ -3025,7 +3025,8 @@ static void enable_features(void *session, const void *request, void **response)
 		g_setup_was_vs_dock = (vs || has_dock);
 		pthread_mutex_unlock(&g_sess_mu);
 	}
-	if ((cva || has_dock || themed) && !strstr(want, "viewAreas"))
+	/* the same sessions for which AirPlayCopyServerInfo described view areas: every VS session has a dock */
+	if ((cva || has_dock || vs) && !strstr(want, "viewAreas"))
 		snprintf(want + strlen(want), sizeof want - strlen(want), ",viewAreas");
 	if (cfeat && !strstr(want, "cornerMasks"))
 		snprintf(want + strlen(want), sizeof want - strlen(want), ",cornerMasks");

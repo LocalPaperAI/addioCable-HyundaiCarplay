@@ -4,7 +4,8 @@
 #
 # Extracts corners_view_areas(), corners_apply(), struct cfl, dock_info(), ultra_info(), vs_panels(), and
 # AirPlayCopyServerInfo() directly from vendor/cpaac.c, links them against an in-memory CoreUtils stand-in,
-# and verifies all 16 combinations of:
+# and verifies that the session SETUP reply (enable_features()) enables "viewAreas" exactly when /info describes
+# them, for all 16 combinations of:
 #   {1920x720 Full-Screen, 1280x720 Split-Screen} x {Stock, Classic+VS, Apps, Ultra} x {Stock Corners, Square Corners}
 set -eu
 
@@ -20,17 +21,24 @@ awk '/^static void corners_apply\(/ { on = 1 } /^typedef int32_t \(\*AddScreenFn
 awk '/^struct cfl \{/ { on = 1 } /^static void \*cfl_vspi_holder\(/ { exit } on' "$SRC" > "$TMP/cfl.inc"
 awk '/^static void dock_info\(/ { on = 1 } /^EXPORT uint64_t AirPlayGetFeatures\(/ { exit } on' "$SRC" > "$TMP/layout.inc"
 
+awk '/^static int is_type\(/ { on = 1 } on { print } on && /^}/ { exit }' "$SRC" > "$TMP/setup.inc"
+awk '/^static void enable_features\(/ { on = 1 } on { print } on && /^}/ { exit }' "$SRC" >> "$TMP/setup.inc"
+
 grep -q 'corners_apply(' "$TMP/corners2.inc" || fail "missing corners_apply"
 grep -q 'dock_info(' "$TMP/layout.inc" || fail "missing dock_info"
+grep -q 'enable_features(' "$TMP/setup.inc" || fail "missing enable_features"
 grep -q 'AirPlayCopyServerInfo(' "$TMP/layout.inc" || fail "missing AirPlayCopyServerInfo"
 
 cat > "$TMP/test_layout.c" <<'EOF'
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define EXPORT __attribute__((visibility("default")))
 #define STREAM_TYPE_ALT_SCREEN 111
@@ -163,6 +171,14 @@ EXPORT void *CFDictionaryCreateMutableCopy(void *a, long cap, const O *src)
 	return cp;
 }
 
+EXPORT int32_t CFArrayEnsureCreatedAndAppendCString(O **arr, const char *s, size_t n)
+{
+	(void)n;
+	if (!*arr) *arr = CFArrayCreateMutable(NULL, 0, NULL);
+	CFArrayAppendValue(*arr, CFStringCreateWithCString(NULL, s, 0));
+	return 0;
+}
+
 /* Test state controls */
 static uint32_t g_w, g_h;
 static int g_mode; /* 0 = stock, 1 = classic+VS, 2 = apps, 3 = ultra */
@@ -217,6 +233,33 @@ static void *next(const char *name)
 
 #include "layout.inc"
 
+/* enable_features(): no cpaac.ids file, so it starts from its default list */
+#define IDS_FILE "/nonexistent/cpaac.ids"
+static pthread_mutex_t g_sess_mu = PTHREAD_MUTEX_INITIALIZER;
+static void *g_setup_session;
+static double g_setup_start_ms;
+static int g_setup_was_ultra, g_setup_was_corners, g_setup_was_vs_dock, g_phone_uisync;
+static double mono_ms(void) { return 0; }
+static int ultra_on(void) { return g_mode == 3; }
+static int ultra_backoff_active(void) { return 0; }
+static uint32_t effective_display_width(void) { return g_w; }
+#include "setup.inc"
+
+/* Does the reply to a phone that offers everything (uiSync only with a fresh Ultra pairing) enable `name`? */
+static int setup_enables(const char *name, int uisync)
+{
+	void *req = CFDictionaryCreateMutable(0, 0, 0, 0), *resp = CFDictionaryCreateMutable(0, 0, 0, 0);
+	static const char *const offer[] = {"iAPChannel", "vehicleStateProtocol", "altScreen", "viewAreas", "cornerMasks", "uiSync"};
+	void *list = NULL;
+	for (int i = 0; i < 5 + uisync; i++) CFArrayEnsureCreatedAndAppendCString((O **)&list, offer[i], (size_t)-1);
+	CFDictionarySetValue(req, CFStringCreateWithCString(0, "features", 0), list);
+	enable_features(NULL, req, &resp);
+	const O *on = CFDictionaryGetValue(resp, CFStringCreateWithCString(0, "enabledFeatures", 0));
+	for (long i = 0; i < CFArrayGetCount(on); i++)
+		if (!strcmp(((const O *)CFArrayGetValueAtIndex(on, i))->s, name)) return 1;
+	return 0;
+}
+
 #define ASSERT_MSG(cond, fmt, ...) do { \
 	if (!(cond)) { \
 		fprintf(stderr, "FAIL [%ux%u mode=%d sq=%d]: " fmt "\n", g_w, g_h, g_mode, g_sq_corners, ##__VA_ARGS__); \
@@ -270,6 +313,10 @@ int main(void)
 
 				/* 4. viewAreas & safeArea & statusBarEdge overlap-prevention invariants (#68, #75, #90, #95) */
 				const void *vas = cfl_get(&c, d0, "viewAreas");
+				for (int uisync = 0; uisync < 2; uisync++)
+					ASSERT_MSG(setup_enables("viewAreas", uisync) == (vas != NULL),
+					           "/info %s viewAreas but the SETUP reply %s them (phone uiSync=%d)",
+					           vas ? "describes" : "has no", vas ? "does not enable" : "enables", uisync);
 				if (!is_vs && !sq) {
 					ASSERT_MSG(vas == NULL, "Stock without corners/dock should omit viewAreas");
 				} else {
