@@ -504,6 +504,7 @@ static void *corners_view_areas(uint32_t w, uint32_t h)
 	return arr;
 }
 
+static int vs_effective(void);
 static int ultra_effective(void);
 static int apps_effective(void);
 static uint32_t g_cp_cfg_width; /* CarPlayAppFrameworkConfig::inWidthPixels (1920 full-screen, 1280 split-screen) */
@@ -564,7 +565,7 @@ static void corners_apply(const void *displays, uint32_t w, uint32_t h)
 	if (!k) return;
 	set((void *)entry, k, yes);
 	rel(k);
-	int va = 0, has_dock = dock_edge() >= 0 || ultra_effective() || apps_effective();
+	int va = 0, has_dock = dock_edge() >= 0 || vs_effective() || ultra_effective() || apps_effective();
 	if (viewarea && !has_dock && mnum) {
 		int64_t zero = 0;
 		void *areas = corners_view_areas(w, h), *ka = str(NULL, "viewAreas", 0x08000100),
@@ -2027,11 +2028,10 @@ EXPORT void *AirPlayCopyServerInfo(void *a, void *b, void *c, void *d, void *e, 
 	}
 	int vs = info && vs_effective();
 	int ultra = vs && ultra_effective();
-	int apps = vs && !ultra && apps_effective();
 	if (info && !disabled()) fix_ids(info);
 	int edge = info && !disabled() ? dock_edge() : -1;
 	if (edge < 0 && ultra) edge = 2; /* Side dock default so Center_Display has viewAreas when SETUP enables viewAreas (#62) */
-	else if (edge < 0 && apps) edge = 0; /* Auto dock so 44C9FA31EC Apps mode always gets viewAreas + safeArea (#90) */
+	else if (edge < 0 && vs) edge = 0; /* Auto dock whenever vehicleStateProtocol is active so Classic+VS & Apps always get viewAreas + safeArea + Split-Screen edge=2 (#68, #90, #95) */
 	if (edge >= 0) dock_info(info, edge, vs);
 	if (ultra) ultra_info(info);
 	if (vs) vs_panels(info, ultra);

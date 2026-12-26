@@ -100,6 +100,7 @@ jobs:
           sh tests/alsa-upmix.sh
           sh tests/glitch-log.sh
           sh tests/fast-info.sh
+          sh tests/display-layout.sh
           sh tests/session-lock.sh
 
       - name: Install Rust (x86_64-unknown-linux-musl)
