@@ -14,19 +14,24 @@ trap 'rm -rf "$TMP"' EXIT
 fail() { echo "FAIL: $*"; exit 1; }
 
 awk '/^\/\* ---- the \/info reply as a binary plist/ { on = 1 } /^\/\* \/info gets VS_INFO/ { exit } on' "$SRC" > "$TMP/writer.inc"
+grep -A 1 'strcmp(name, "startSession") == 0' "$SRC" | grep -q 'fp_confirmed();' || fail "startSession does not confirm the reply"
 grep -q 'fp_write(' "$TMP/writer.inc" || fail "could not take the writer out of $SRC"
 grep -A 1 'set(info, k, plist);' "$SRC" | grep -q 'g_vs_info = info;' || fail "vs_info does not hand its /info to the writer"
 
 cat > "$TMP/t.c" <<'EOF2'
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #define EXPORT __attribute__((visibility("default")))
 #define ERR_PARAM (-1)
+#define CPAAC_RUNDIR "."
 #define V void
 typedef void *(*PlistDataFn)(void *, const void *, long, unsigned long, void **);
 /* the stand-in: 1 string, 2 integer, 3 double, 4 float, 5 boolean, 6 data, 7 array, 8 dictionary, 9 a type nobody knows */
@@ -69,8 +74,8 @@ EXPORT void *CFDataCreate(void *a, const void *p, long n)
 	return o;
 }
 static int original;
-static const void *orig_create(const void *p, size_t *n, int32_t *e) { (void)p, (void)n, (void)e; original++; return "original"; }
-static void *orig_data(const void *p, int32_t *e) { (void)p, (void)e; original++; return "original"; }
+static const void *orig_create(const void *p, size_t *n, int32_t *e, void *x, void *y, void *z) { (void)p, (void)n, (void)e; if (x != (void *)4 || y != (void *)5 || z != (void *)6) abort(); original++; return "original"; }
+static void *orig_data(const void *p, int32_t *e, void *x, void *y, void *z, void *q) { (void)p, (void)e, (void)q; if (x != (void *)4 || y != (void *)5 || z != (void *)6) abort(); original++; return "original"; }
 static void *orig_list(void *a, const void *p, long f, unsigned long o, void **e) { (void)a, (void)p, (void)f, (void)o, (void)e; original++; return "original"; }
 static void *next(const char *n)
 {
@@ -79,6 +84,8 @@ static void *next(const char *n)
 static double mono_ms(void) { return 0; }
 static void L(const char *f, ...) { va_list a; va_start(a, f); vfprintf(stderr, f, a); va_end(a); fputc('\n', stderr); }
 #include "writer.inc"
+#define CREATE(p, n, e) CFBinaryPlistV0Create(p, n, e, (void *)4, (void *)5, (void *)6)
+#define DATA(p, e) CFBinaryPlistV0CreateData(p, e, (void *)4, (void *)5, (void *)6, NULL)
 
 /* one object per line: type, then count / value / hex bytes; members follow */
 static O *rd(FILE *f)
@@ -101,33 +108,49 @@ static O *rd(FILE *f)
 }
 static void save(const char *name, const void *p, size_t n) { FILE *f = fopen(name, "wb"); fwrite(p, 1, n, f); fclose(f); }
 #define CHECK(c) do { if (!(c)) { printf("FAIL: line %d: %s\n", __LINE__, #c); return 1; } } while (0)
-int main(void)
+int main(int argc, char **argv)
 {
 	O *info = rd(fopen("in.txt", "r")), *d;
 	size_t n = 0;
 	int32_t err = 7;
 	void *perr = &err;
+	if (argc > 1) {	/* a process that takes the reply and, for "ok", goes on to startSession */
+		g_vs_info = info;
+		puts(strcmp(CREATE(info, &n, &err), "original") ? "fast" : "original");
+		if (!strcmp(argv[1], "ok")) fp_confirmed();
+		return 0;
+	}
 	/* not the marked one: original */
-	CHECK(!strcmp(CFBinaryPlistV0Create(info, &n, &err), "original") && original == 1);
+	CHECK(!strcmp(CREATE(info, &n, &err), "original") && original == 1);
+	fp_confirmed();
 	g_vs_info = info;
-	const void *p = CFBinaryPlistV0Create(info, &n, &err);
+	const void *p = CREATE(info, &n, &err);
 	CHECK(p && original == 1 && err == 0);
+	fp_confirmed();
 	save("1.bp", p, n);
-	CHECK((d = CFBinaryPlistV0CreateData(info, NULL)) && original == 1);
+	CHECK((d = DATA(info, NULL)) && original == 1);
+	fp_confirmed();
 	save("2.bp", d->s, (size_t)d->n);
 	CHECK((d = CFPropertyListCreateData(NULL, info, 200, 0, &perr)) && original == 1 && !perr);
+	fp_confirmed();
 	save("3.bp", d->s, (size_t)d->n);
 	/* another plist, another format, and things the writer does not know */
-	CHECK(!strcmp(CFBinaryPlistV0Create(info->v[1], &n, NULL), "original") && original == 2);
+	CHECK(!strcmp(CREATE(info->v[1], &n, NULL), "original") && original == 2);
+	fp_confirmed();
 	CHECK(!strcmp(CFPropertyListCreateData(NULL, info, 100, 0, NULL), "original") && original == 3);
+	fp_confirmed();
 	info->v[1]->t = 9;
-	CHECK(!strcmp(CFBinaryPlistV0Create(info, &n, NULL), "original") && original == 4);
-	CHECK(!strcmp(CFBinaryPlistV0CreateData(info, NULL), "original") && original == 5);
+	CHECK(!strcmp(CREATE(info, &n, NULL), "original") && original == 4);
+	fp_confirmed();
+	CHECK(!strcmp(DATA(info, NULL), "original") && original == 5);
+	fp_confirmed();
 	info->v[1]->t = 1, info->v[1]->s = "bad \xc3 utf-8";
-	CHECK(!strcmp(CFBinaryPlistV0Create(info, &n, NULL), "original") && original == 6);
+	CHECK(!strcmp(CREATE(info, &n, NULL), "original") && original == 6);
+	fp_confirmed();
 	O loop = {.t = 7, .n = 1, .v = (O *[]){&loop}};
 	g_vs_info = info, info->v[1] = &loop;
-	CHECK(!strcmp(CFBinaryPlistV0Create(info, &n, NULL), "original") && original == 7);
+	CHECK(!strcmp(CREATE(info, &n, NULL), "original") && original == 7);
+	fp_confirmed();
 	return 0;
 }
 EOF2
@@ -166,4 +189,17 @@ python3 -I make.py make
 ./t 2>t.err || { cat t.err; exit 1; }
 grep -q '^vehicle state: /info written in ' t.err && grep -q "left to CoreUtils' plist writer (not writable here)" t.err || { cat t.err; fail "log lines"; }
 python3 -I make.py check
+
+# the safety net, one process per connection (= AppProjection started again after a crash)
+says() { [ "$(./t "$1" 2>/dev/null)" = "$2" ] || fail "$3"; }
+rm -f cpaac.fastinfo
+says ok fast "first connection"
+says crash fast "after a good one"
+says ok fast "one failure is not enough"
+says crash fast "count starts again after a session"
+says crash fast "second failure"
+says ok original "after two failures the original writes"
+says ok original "and stays: its sessions prove nothing about ours"
+rm -f cpaac.fastinfo; mkdir cpaac.fastinfo
+says ok original "no fast writer without its file"
 echo "fast-info: ok"
