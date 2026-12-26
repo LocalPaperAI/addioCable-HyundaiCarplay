@@ -4,6 +4,35 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.49 — 2026-12-26 — CarPlay Ultra Climate Quick-Access Stability & Automatic Classic Recovery (`#75`), Auto-Open CarPlay Fix (`#76`), and Bundled `IONIQ Tools v2.8.23`
+
+- **Fixes CarPlay Ultra crashing after opening the Climate Quick Access Menu and failing to reconnect / showing a black screen (`#75`)** *(reported with full logs by `@laserranger3000` on 2023 Hyundai IONIQ 6 `260820`)*:
+  - **Why CarPlay Ultra crashed and got stuck on a black screen:**
+    1. A `v1.2.47` Square-Corners display change accidentally applied single-display `cornerMasks: true` and omitted the `safeArea` layout dictionary on CarPlay Ultra's `Center_Display` and `Cluster_Display` (where Apple's `44C9FA31EC` Ultra theme expects `cornerMasks: false` and a full `safeArea` rectangle when laying out overlays like the Climate Quick Access Menu).
+    2. After iOS's CarPlay Ultra UI agent crashed on the iPhone, every reconnect attempt offering `altScreen, uiSync` timed out inside iOS after 5.0 seconds. Because `v1.2.47` spent the first 2 retries stepping down Square Corners and the next 2 retries stepping down CarPlay Ultra, the automatic fallback to Classic CarPlay triggered on **attempt 4** — the exact moment `iap2bt` hit its 4-attempt Bluetooth retry limit (`BT_RETRY_MAX = 4`) and stopped dialing! Tapping the CarPlay icon during those stalled 5-second setup attempts then landed on a black screen before video had started.
+  - **How it is fixed:**
+    1. **Restores canonical CarPlay Ultra display & `safeArea` descriptors:** When CarPlay Ultra is active, `Center_Display` and `Cluster_Display` always report `cornerMasks: false` with full LIVI-compliant `safeArea` dictionaries (keeping Square Corners strictly on single-display non-Ultra sessions).
+    2. **Fast, guaranteed automatic recovery if iOS's Ultra agent ever wedges:** CarPlay Ultra now steps down in **2** rapid teardowns (~10 s) instead of 4, and `iap2bt` automatically resets its Bluetooth retry budget whenever Ultra steps down to Classic (`cpaac.ultra.backoff`) so the Classic fallback session connects immediately instead of stopping after 4 retries.
+    3. **Live restart consistency:** Clearing `cpaac.ultra.backoff` when toggling CarPlay off/on in **IONIQ Control** now also clears `AppProjection`'s in-memory backoff flag so `libcpaac.so`, `iap2bt`, and `iap2vs` always stay in sync.
+- **Bundles [`IONIQ Tools v2.8.23`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.23) in all `IONIQ-AIO-USB-*.zip` All-in-One packages (`#76`, `ioniqApp#24`)**:
+  - **Fixes "Auto-Open CarPlay / Android Auto" not switching away from the Home Screen after boot (`#76`, reported by `@laserranger3000`):** Queries `ApplicationManager`'s active front-screen application with the required display-plane argument (`int32:1`) and waits until wireless CarPlay stream startup (`tunnel_start`) has completed before switching, while standing down immediately if you have already opened another screen.
+  - **CarPlay `Ultra` Setup Checklist Dialog & Hot-Weather `Smart` Summer Vent-Only CAN Readback (`ioniqApp#24`, `#74`):** Adds pre-flight `addioCable` version + Split-Screen checks when enabling CarPlay `Ultra` in **IONIQ Control**, and verifies live `A/C OFF` + `AUTO OFF` status over CAN (`0x382`) during Bluelink Summer Vent-Only sessions.
+
+<details>
+<summary>Technical details</summary>
+
+- **Canonical LIVI `Center_Display` & `Cluster_Display` `safeArea` / `cornerMasks` in CarPlay Ultra (`vendor/cpaac.c`, `#75`):**
+  - Verified against LIVI `livi-cp/src/info.rs` (`display()` & `area()`) and `livi-core/src/projection/carplay.rs` (`insets(0, 0, 0, 0)`): `corners_apply()` now skips setting `cornerMasks = true` whenever `ultra_effective()` is true; `ultra_info()` forces `Center_Display["cornerMasks"] = false`, ensures `Center_Display.viewAreas[0]` carries `safeArea` (`{widthPixels, heightPixels, originXPixels: 0, originYPixels: 0, drawUIOutsideSafeArea: false}`), `viewAreaTransitionControl: false`, and `viewAreaSupportsFocusTransfer: false`, and builds `Cluster_Display.viewAreas[0]` with `safeArea` (`{widthPixels, heightPixels, originXPixels: 0, originYPixels: 0}`), `viewAreaTransitionControl: false`, and `viewAreaSupportsFocusTransfer: false` instead of `corners_view_areas()`.
+- **2-strike Ultra step-down, `BtReconnectWatch::on_protocol_stepdown()`, and `ULTRA_BACKOFF_FLAG` sync (`vendor/cpaac.c`, `third_party/ioniq5-mods/iap2-bridge/src/main.rs`, `#75`):**
+  - `g_setup_was_corners` is now `(!ultra && cm != 0)` and `end_tracked_session()` checks `was_ultra` before `was_corners`, cutting Ultra backoff from 4 failed `SETUP` attempts to 2.
+  - Added `ultra_backoff_active()` with `g_ultra_backoff_file_written` in `vendor/cpaac.c` so external removal of `/run/iap2bt/cpaac.ultra.backoff` across live `iap2_bridge.sh` restarts re-enables Ultra cleanly inside `AppProjection` without process restart, and extended `AirPlayReceiverSessionTearDown` logging to `TearDown (rtsp=%d, reason=%d)`.
+  - In `iap2bt` (`src/main.rs`), `tunnel::Up::SetupFailed` (and `end_rx` / `sess_deadline`) tracks `ultra_backoff_seen` via `ultra_backoff_present(&c.shim_identity)` and calls `bt_watch.on_protocol_stepdown(now)` (clearing `attempts` with a 2 s cooldown) whenever `cpaac.ultra.backoff` newly appears, preventing `BT_RETRY_MAX = 4` starvation before the Classic fallback dial.
+- **Bundled `IONIQ Tools v2.8.23` (`.github/workflows/release.yml`, `#76`):**
+  - Bumps `IONIQAPP_REF` to `1a5cc1721992f8e295efe31c5bcf4247e34098ee` (`v2.8.23`).
+</details>
+
+---
+
 ## v1.2.48 — 2026-12-26 — Automatic Split-Screen Adaptation in CarPlay Ultra (`#74`) & Bundled `IONIQ Tools v2.8.20` (`ioniqApp#24`)
 
 - **Fixes CarPlay not adapting its layout when Hyundai's right-side Split Screen (`1280×720` + `640×720`) is open in CarPlay `Ultra` mode (`#74`)** *(reported by `@MMMZZZZ` on 2021 Hyundai IONIQ 5 `260820`)*:

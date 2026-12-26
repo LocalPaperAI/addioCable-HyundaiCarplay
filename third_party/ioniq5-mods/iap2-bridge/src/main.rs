@@ -356,6 +356,19 @@ async fn ap_has_no_stations_async(iface: &str) -> bool {
 
 const ULTRA_THEME_SPEC: &str = "44C9FA31EC:985:19.0";
 
+fn ultra_run_dir(shim_identity_path: &str) -> &std::path::Path {
+    std::path::Path::new(shim_identity_path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("/run/iap2bt"))
+}
+
+fn ultra_backoff_present(shim_identity_path: &str) -> bool {
+    ultra_run_dir(shim_identity_path)
+        .join("cpaac.ultra.backoff")
+        .exists()
+}
+
 /// Advertise the CarPlay Automaker theme (`44C9FA31EC:985:19.0`) in iAP2 Identification &
 /// CarPlayStartSession when (`cpaac.ultra` OR `cpaac.apps`) AND `cpaac.vspi` are staged in
 /// `/run/iap2bt`:
@@ -363,10 +376,7 @@ const ULTRA_THEME_SPEC: &str = "44C9FA31EC:985:19.0";
 /// - `cpaac.apps`  -> single-display "Apps" ("Ultra Light") mode: standalone Climate & Vehicle apps
 ///                    on the standard CarPlay Home Screen (custom wallpapers, no persistent sidebar)
 fn current_ultra_theme(shim_identity_path: &str) -> Option<Theme> {
-    let run_dir = std::path::Path::new(shim_identity_path)
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("/run/iap2bt"));
+    let run_dir = ultra_run_dir(shim_identity_path);
     let ultra_on =
         run_dir.join("cpaac.ultra").exists() && !run_dir.join("cpaac.ultra.backoff").exists();
     let theme_on = ultra_on || run_dir.join("cpaac.apps").exists();
@@ -1861,6 +1871,7 @@ async fn run(mut c: conf::Conf) {
     }
     let mut pending_uipc_ch: Option<(u16, Instant)> = None;
     let mut aa_same_peer_verify: Option<(u16, Instant, Vec<Vec<u8>>)> = None;
+    let mut ultra_backoff_seen = ultra_backoff_present(&c.shim_identity);
     let cleanup_uuids: Vec<&str> = match c.mode {
         conf::WirelessMode::CarPlay => vec![c.phone_uuid.as_str()],
         conf::WirelessMode::AndroidAuto => vec![c.aa_phone_uuid.as_str()],
@@ -2609,18 +2620,34 @@ async fn run(mut c: conf::Conf) {
                 }
                 tunnel::Up::SetupFailed => {
                     if tun.is_none() {
+                        let now = Instant::now();
+                        let now_backoff = ultra_backoff_present(&c.shim_identity);
+                        let stepped_down = now_backoff && !ultra_backoff_seen;
+                        ultra_backoff_seen = now_backoff;
                         if let Some(mut old) = session.take() {
                             log!(
-                                "tunnel: RTSP session torn down during SETUP before startSession - closing BT iAP2 session #{} for fast retry",
-                                old.sid
+                                "tunnel: RTSP session torn down during SETUP before startSession - closing BT iAP2 session #{} for fast retry{}",
+                                old.sid,
+                                if stepped_down { " (CarPlay Ultra stepped down to Classic -> resetting retry budget)" } else { "" }
                             );
                             state("setup_teardown");
                             let _ = old.wr.shutdown().await;
                             resyncs = 0;
                             dropped_idle = 0;
-                            bt_watch.on_bringup_failed(Instant::now());
+                            if stepped_down {
+                                bt_watch.on_protocol_stepdown(now);
+                            } else {
+                                bt_watch.on_bringup_failed(now);
+                            }
+                        } else if stepped_down {
+                            log!(
+                                "tunnel: RTSP session torn down during SETUP before startSession (CarPlay Ultra stepped down to Classic -> resetting retry budget)"
+                            );
+                            state("setup_teardown");
+                            bt_watch.on_protocol_stepdown(now);
                         } else {
                             log!("tunnel: RTSP session torn down during SETUP before startSession (no active BT session)");
+                            bt_watch.shorten_cooldown(now, TUNNEL_END_COOLDOWN_SECS);
                         }
                     }
                 }
@@ -3377,6 +3404,9 @@ async fn run(mut c: conf::Conf) {
                 }
             }
             _ = bt_poll.tick(), if bt_armed && bt_idle && bt_due.is_none() => {
+                if ultra_backoff_seen && !ultra_backoff_present(&c.shim_identity) {
+                    ultra_backoff_seen = false;
+                }
                 if !bt_poll_slow && listened.elapsed() > Duration::from_secs(120) {
                     bt_poll = tokio::time::interval(Duration::from_millis(1500));
                     bt_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -3675,6 +3705,22 @@ impl BtReconnectWatch {
         self.pending = None;
         self.attempts.clear();
         self.cooldown_until = Some(now + Duration::from_secs(secs));
+    }
+
+    /// When CarPlay Ultra steps down to Classic (`cpaac.ultra.backoff` newly written after rapid
+    /// pre-`startSession` teardowns, #75), clear per-device `attempts` so the Classic fallback
+    /// session is always dialed immediately even if prior Ultra attempts reached `BT_RETRY_MAX`.
+    fn on_protocol_stepdown(&mut self, now: Instant) {
+        self.on_cooldown(now, 2);
+    }
+
+    /// Shorten an active `HANDOVER_WAIT_SECS` cooldown when RTSP `SETUP` already failed after the
+    /// BT SPP channel closed, without resetting `attempts`.
+    fn shorten_cooldown(&mut self, now: Instant, max_secs: u64) {
+        let cap = now + Duration::from_secs(max_secs);
+        if self.cooldown_until.is_some_and(|until| until > cap) {
+            self.cooldown_until = Some(cap);
+        }
     }
 
     /// Called when an SPP bring-up fails or stalls before `CarPlayStartSession`.
@@ -4579,5 +4625,50 @@ mod tests {
                      1: 0100007F:1B59 0100007F:C000 01 00000000:00000000\n";
         assert!(super::tcp_table_has_listen_port(tcp, 7000));
         assert!(!super::tcp_table_has_listen_port(tcp, 7001));
+    }
+
+    #[test]
+    fn protocol_stepdown_resets_exhausted_bt_retry_budget_for_classic_fallback() {
+        let mut watch = super::BtReconnectWatch::new(Some(1));
+        let dev = crate::vbtd::Obj {
+            bus: ":1.57".into(),
+            path: "/dev_60_0F_6B_11_22_EE".into(),
+            iface: "org.bluez.Device.Device.v2_0".into(),
+            methods: vec!["ConnectSPP".into()],
+        };
+        let mut t = std::time::Instant::now();
+        let states = [(&dev, Some(true))];
+
+        // Exhaust all BT_RETRY_MAX (4) attempts on failing Ultra SETUP handshakes
+        for expected_attempt in 1..=super::BT_RETRY_MAX {
+            assert!(
+                watch.observe(t, true, 1, 1, &states).is_some(),
+                "attempt {expected_attempt} should schedule"
+            );
+            t += std::time::Duration::from_secs(2);
+            assert!(watch.take_due(t, true).is_some());
+            assert_eq!(watch.attempt_count(&dev.path), expected_attempt);
+            watch.on_bringup_failed(t);
+            t += std::time::Duration::from_secs(super::TUNNEL_END_COOLDOWN_SECS + 1);
+        }
+        // Without protocol step-down, attempt 5 is blocked by BT_RETRY_MAX = 4
+        assert!(
+            watch.observe(t, true, 1, 1, &states).is_none(),
+            "BT_RETRY_MAX must cap ordinary failed bringups"
+        );
+
+        // When cpaac.ultra.backoff trips (Ultra -> Classic protocol step-down, #75),
+        // on_protocol_stepdown resets attempts and schedules the Classic fallback dial after 2 s.
+        watch.on_protocol_stepdown(t);
+        assert_eq!(watch.attempt_count(&dev.path), 0);
+        assert!(
+            watch.observe(t + std::time::Duration::from_secs(1), true, 1, 1, &states).is_none(),
+            "still inside 2 s step-down cooldown"
+        );
+        t += std::time::Duration::from_secs(2);
+        assert!(
+            watch.observe(t, true, 1, 1, &states).is_some(),
+            "Classic fallback session must schedule immediately after step-down cooldown"
+        );
     }
 }

@@ -504,14 +504,17 @@ static int ultra_effective(void);
 static uint32_t g_cp_cfg_width; /* CarPlayAppFrameworkConfig::inWidthPixels (1920 full-screen, 1280 split-screen) */
 static void sync_split_flag(uint32_t w);
 
-/* `displays` is the array AirPlayInfoArrayAddScreenDisplay has just appended a w x h entry to */
+/* `displays` is the array AirPlayInfoArrayAddScreenDisplay has just appended a w x h entry to.
+ * Note (#75): Square-corner `cornerMasks: true` + omitted `safeArea` applies strictly to single-display
+ * non-Ultra CarPlay. Apple's `44C9FA31EC` CarPlay Ultra theme requires `cornerMasks: false` and a full
+ * `safeArea` dictionary on both `Center_Display` and `Cluster_Display` (matching LIVI `livi-cp/src/info.rs`). */
 static void corners_apply(const void *displays, uint32_t w, uint32_t h)
 {
 	long masks, viewarea;
 	static int said = -1;
 	corners_cfg(&masks, &viewarea, NULL);
-	if (!masks) {
-		if (said > 0) L("corners: off - the display entry is the SDK's again"), said = 0;
+	if (!masks || ultra_effective()) {
+		if (said > 0) L("corners: off%s - the display entry is the SDK's again", ultra_effective() ? " (Ultra active)" : ""), said = 0;
 		return;
 	}
 	void *(*str)(void *, const char *, uint32_t) = (void *(*)(void *, const char *, uint32_t))dlsym(RTLD_DEFAULT, "CFStringCreateWithCString");
@@ -926,6 +929,7 @@ EXPORT int32_t TXTRecordSetValue(void *txt, const char *key, uint8_t len, const 
 #define VS_INFO_MAX (512 * 1024)
 static int g_phone_uisync = -1; /* -1 unknown, 0 phone SETUP lacked uiSync, 1 phone SETUP offered uiSync */
 static int g_ultra_backoff;     /* 1 after >=2 rapid (<8 s) Ultra teardowns -> auto-fallback to Classic */
+static int g_ultra_backoff_file_written;
 static int g_ultra_rapid_fails;
 static void *g_setup_session;
 static double g_setup_start_ms;
@@ -940,6 +944,7 @@ static int vs_on(void)
 		    __atomic_load_n(&g_ultra_backoff, __ATOMIC_ACQUIRE)) {
 			__atomic_store_n(&g_vs_backoff, 0, __ATOMIC_RELEASE);
 			__atomic_store_n(&g_ultra_backoff, 0, __ATOMIC_RELEASE);
+			__atomic_store_n(&g_ultra_backoff_file_written, 0, __ATOMIC_RELEASE);
 			g_vs_rapid_fails = 0;
 			g_ultra_rapid_fails = 0;
 			(void)unlink(ULTRA_BACKOFF_FLAG);
@@ -957,12 +962,31 @@ static int ultra_on(void)
 	if (!vs_effective() || access(ULTRA_FLAG, R_OK) != 0) {
 		if (__atomic_load_n(&g_ultra_backoff, __ATOMIC_ACQUIRE)) {
 			__atomic_store_n(&g_ultra_backoff, 0, __ATOMIC_RELEASE);
+			__atomic_store_n(&g_ultra_backoff_file_written, 0, __ATOMIC_RELEASE);
 			g_ultra_rapid_fails = 0;
 			(void)unlink(ULTRA_BACKOFF_FLAG);
 		}
 		return 0;
 	}
 	return 1;
+}
+/* Keep AppProjection's in-memory g_ultra_backoff synchronized with ULTRA_BACKOFF_FLAG (#75):
+ * when iap2_bridge.sh or IONIQ Control removes /run/iap2bt/cpaac.ultra.backoff on a live restart
+ * or mode switch, clear g_ultra_backoff so libcpaac.so, iap2bt, and iap2vs never split-brain. */
+static int ultra_backoff_active(void)
+{
+	if (access(ULTRA_BACKOFF_FLAG, F_OK) == 0) return 1;
+	if (__atomic_load_n(&g_ultra_backoff, __ATOMIC_ACQUIRE)) {
+		if (__atomic_load_n(&g_ultra_backoff_file_written, __ATOMIC_ACQUIRE)) {
+			__atomic_store_n(&g_ultra_backoff, 0, __ATOMIC_RELEASE);
+			__atomic_store_n(&g_ultra_backoff_file_written, 0, __ATOMIC_RELEASE);
+			g_ultra_rapid_fails = 0;
+			L("ultra: %s cleared externally - re-enabling CarPlay Ultra", ULTRA_BACKOFF_FLAG);
+			return 0;
+		}
+		return 1;
+	}
+	return 0;
 }
 static uint32_t effective_display_width(void)
 {
@@ -987,8 +1011,7 @@ static int ultra_effective(void)
 {
 	return ultra_on() &&
 	       !ultra_split_stepdown() &&
-	       !__atomic_load_n(&g_ultra_backoff, __ATOMIC_ACQUIRE) &&
-	       access(ULTRA_BACKOFF_FLAG, F_OK) != 0 &&
+	       !ultra_backoff_active() &&
 	       __atomic_load_n(&g_phone_uisync, __ATOMIC_ACQUIRE) != 0;
 }
 
@@ -1416,7 +1439,30 @@ static void ultra_info(void *info)
 		int64_t app_mode = resolve_night_mode(1) ? 1 : 0;
 		cfl_put(&c, main_d, "uuid", c.str(NULL, "Center_Display", 0x08000100));
 		cfl_int(&c, main_d, "features", dfeat ? (dfeat | 0x02) : 10);
-		if (!cfl_get(&c, main_d, "cornerMasks")) cfl_set(&c, main_d, "cornerMasks", *c.no);
+		/* CarPlay Ultra (`44C9FA31EC`) always uses cornerMasks=false and canonical safeArea on both
+		 * Center_Display and Cluster_Display (matching LIVI livi-cp/src/info.rs; #75). */
+		cfl_set(&c, main_d, "cornerMasks", *c.no);
+		const void *mvas = cfl_get(&c, main_d, "viewAreas");
+		if (mvas && c.tid(mvas) == c.atid() && c.count(mvas) > 0) {
+			const void *mva0 = c.at(mvas, 0);
+			if (mva0 && c.tid(mva0) == c.dtid() && !cfl_get(&c, mva0, "safeArea")) {
+				void *mva_cp = c.mdcopy(NULL, 0, mva0), *msafe = cfl_dict(&c), *mvas_out = cfl_arr(&c);
+				if (mva_cp && msafe && mvas_out) {
+					cfl_int(&c, msafe, "widthPixels", w), cfl_int(&c, msafe, "heightPixels", h);
+					cfl_int(&c, msafe, "originXPixels", 0), cfl_int(&c, msafe, "originYPixels", 0);
+					cfl_set(&c, msafe, "drawUIOutsideSafeArea", *c.no);
+					cfl_set(&c, mva_cp, "safeArea", msafe);
+					cfl_set(&c, mva_cp, "viewAreaTransitionControl", *c.no);
+					cfl_set(&c, mva_cp, "viewAreaSupportsFocusTransfer", *c.no);
+					c.add(mvas_out, mva_cp);
+					for (long i = 1; i < c.count(mvas); i++) c.add(mvas_out, c.at(mvas, i));
+					cfl_set(&c, main_d, "viewAreas", mvas_out);
+				}
+				if (mva_cp) c.rel(mva_cp);
+				if (msafe) c.rel(msafe);
+				if (mvas_out) c.rel(mvas_out);
+			}
+		}
 		if (!cfl_get(&c, main_d, "adjacentViewAreas")) cfl_put(&c, main_d, "adjacentViewAreas", cfl_arr(&c));
 		cfl_int(&c, main_d, "uiAppearanceMode", app_mode), cfl_int(&c, main_d, "uiAppearanceSetting", 0);
 		cfl_int(&c, main_d, "mapAppearanceMode", app_mode), cfl_int(&c, main_d, "mapAppearanceSetting", 0);
@@ -1432,11 +1478,22 @@ static void ultra_info(void *info)
 		cfl_put(&c, clus_d, "adjacentViewAreas", cfl_arr(&c));
 		cfl_int(&c, clus_d, "uiAppearanceMode", app_mode), cfl_int(&c, clus_d, "uiAppearanceSetting", 0);
 		cfl_int(&c, clus_d, "mapAppearanceMode", app_mode), cfl_int(&c, clus_d, "mapAppearanceSetting", 0);
-		void *cva = corners_view_areas((uint32_t)w, (uint32_t)h);
-		if (cva) {
-			cfl_put(&c, clus_d, "viewAreas", cva);
+		void *cva = cfl_arr(&c), *carea = cfl_dict(&c), *csafe = cfl_dict(&c);
+		if (cva && carea && csafe) {
+			cfl_int(&c, carea, "widthPixels", w), cfl_int(&c, carea, "heightPixels", h);
+			cfl_int(&c, carea, "originXPixels", 0), cfl_int(&c, carea, "originYPixels", 0);
+			cfl_int(&c, csafe, "widthPixels", w), cfl_int(&c, csafe, "heightPixels", h);
+			cfl_int(&c, csafe, "originXPixels", 0), cfl_int(&c, csafe, "originYPixels", 0);
+			cfl_set(&c, carea, "safeArea", csafe);
+			cfl_set(&c, carea, "viewAreaTransitionControl", *c.no);
+			cfl_set(&c, carea, "viewAreaSupportsFocusTransfer", *c.no);
+			c.add(cva, carea);
+			cfl_set(&c, clus_d, "viewAreas", cva);
 			cfl_int(&c, clus_d, "initialViewArea", 0);
 		}
+		if (csafe) c.rel(csafe);
+		if (carea) c.rel(carea);
+		if (cva) c.rel(cva);
 
 		c.add(out_ds, main_d);
 		c.add(out_ds, clus_d);
@@ -1839,7 +1896,7 @@ static int session_command(void *session, const void *cmd, const void *params, c
 			g_setup_session = session;
 			g_setup_start_ms = mono_ms();
 			g_setup_was_ultra = ultra_effective();
-			g_setup_was_corners = (cm_now != 0);
+			g_setup_was_corners = (!g_setup_was_ultra && cm_now != 0);
 			g_setup_was_vs_dock = (vs_effective() || dock_edge() >= 0);
 		}
 		pthread_mutex_unlock(&g_sess_mu);
@@ -1938,16 +1995,11 @@ static void end_tracked_session(void *session, const char *why)
 	if (had_setup && sstart > 0.0) {
 		double dur = mono_ms() - sstart;
 		if (dur < 8000.0) {
-			/* Step down opt-in display corners BEFORE CarPlay Ultra (#74): if an experimental corner
-			 * option triggers a rapid teardown on an Ultra-paired phone, back off corners first so we
-			 * never falsely trip cpaac.ultra.backoff. */
-			if (was_corners && !__atomic_load_n(&g_corners_backoff, __ATOMIC_ACQUIRE)) {
-				if (++g_corners_rapid_fails >= 2) {
-					__atomic_store_n(&g_corners_backoff, 1, __ATOMIC_RELEASE);
-					L("corners: %d rapid teardowns (<8 s, last %.0f ms) - auto-falling back to rounded corners",
-					  g_corners_rapid_fails, dur);
-				}
-			} else if (was_ultra && !__atomic_load_n(&g_ultra_backoff, __ATOMIC_ACQUIRE)) {
+			/* When Ultra was active (`was_ultra == 1`), Square Corners was not applied to Ultra's displays
+			 * (`was_corners == 0`), so step Ultra down in 2 rapid teardowns (~10 s) instead of wasting 2
+			 * attempts on corners and exhausting iap2bt's BT_RETRY_MAX = 4 (#75). On non-Ultra sessions,
+			 * opt-in Square Corners still steps down before Classic vehicleStateProtocol (#74). */
+			if (was_ultra && !ultra_backoff_active()) {
 				if (++g_ultra_rapid_fails >= 2) {
 					__atomic_store_n(&g_ultra_backoff, 1, __ATOMIC_RELEASE);
 					int bfd = open(ULTRA_BACKOFF_FLAG, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -1955,9 +2007,16 @@ static void end_tracked_session(void *session, const char *why)
 						(void)fchmod(bfd, 0644);
 						(void)fsetxattr(bfd, "security.SMACK64", "*", 1, 0);
 						close(bfd);
+						__atomic_store_n(&g_ultra_backoff_file_written, 1, __ATOMIC_RELEASE);
 					}
 					L("ultra: %d rapid teardowns (<8 s, last %.0f ms) - auto-falling back to Classic vehicleStateProtocol",
 					  g_ultra_rapid_fails, dur);
+				}
+			} else if (was_corners && !__atomic_load_n(&g_corners_backoff, __ATOMIC_ACQUIRE)) {
+				if (++g_corners_rapid_fails >= 2) {
+					__atomic_store_n(&g_corners_backoff, 1, __ATOMIC_RELEASE);
+					L("corners: %d rapid teardowns (<8 s, last %.0f ms) - auto-falling back to rounded corners",
+					  g_corners_rapid_fails, dur);
 				}
 			} else if (was_vs_dock && !__atomic_load_n(&g_vs_backoff, __ATOMIC_ACQUIRE)) {
 				if (++g_vs_rapid_fails >= 2) {
@@ -1992,7 +2051,9 @@ EXPORT void AirPlayReceiverSessionTearDown(void *session, const void *request, i
 	static SessTearDownFn real;
 	if (!real) real = (SessTearDownFn)next("AirPlayReceiverSessionTearDown");
 	if (session && !teardown_has_streams(request)) {
-		end_tracked_session(session, "TearDown");
+		char why[48];
+		snprintf(why, sizeof why, "TearDown (rtsp=%d, reason=%d)", request != NULL ? 1 : 0, (int)reason);
+		end_tracked_session(session, why);
 	}
 	if (real) real(session, request, reason, out_done);
 }
@@ -2250,9 +2311,7 @@ static void enable_features(void *session, const void *request, void **response)
 		snprintf(want, sizeof want, "iAPChannel");
 	}
 	int split_stepdown = ultra_split_stepdown();
-	int ultra_raw = ultra_on() &&
-			!__atomic_load_n(&g_ultra_backoff, __ATOMIC_ACQUIRE) &&
-			access(ULTRA_BACKOFF_FLAG, F_OK) != 0;
+	int ultra_raw = ultra_on() && !ultra_backoff_active();
 	int ultra_cfg = ultra_raw && !split_stepdown;
 	if (ultra_raw && split_stepdown) {
 		static uint32_t last_split_w;
@@ -2308,7 +2367,7 @@ static void enable_features(void *session, const void *request, void **response)
 		g_setup_session = session;
 		g_setup_start_ms = mono_ms();
 		g_setup_was_ultra = ultra;
-		g_setup_was_corners = (cm != 0);
+		g_setup_was_corners = (!ultra && cm != 0);
 		g_setup_was_vs_dock = (vs || has_dock);
 		pthread_mutex_unlock(&g_sess_mu);
 	}
