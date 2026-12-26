@@ -20,7 +20,7 @@ echo "aa:bb:cc:dd:ee:ff" > "$TMP/net/address"
 echo "bplist00 description" > "$OM/iap2/vspi.bplist"
 : > "$OM/iap2/vs_listen"; : > "$OM/iap2/vs_ultra"
 
-for f in ids_commit ids_ready write_ids ap_finish; do
+for f in ids_commit ids_ready write_ids ap_finish aa_env_ready; do
 	awk -v n="$f" 'index($0, n "(){") == 1 { on = 1 } on { print } on && /^}/ { exit }' "$SRC"
 done | sed "s|/sys/class/net/wlan0/|$TMP/net/|g; s|/app/data/vbt/|$TMP/|g; s|/proc/sys/|$TMP/nosys/|g" > "$TMP/fns.sh"
 grep -q '^write_ids' "$TMP/fns.sh" || fail "write_ids not found in $SRC"
@@ -71,8 +71,9 @@ write_ids
 STICK=""; : > "$OM/iap2/vs_listen"
 
 # --- 5. ap_finish: ready first when the IDs are already right, after write_ids otherwise ---
-for f in ap_fw_up ensure_ll6 dhcp_up ap_creds write_aa_env power_save_off chanim_apply kill_pidfile start_ap_keeper wpa_st iw ip; do eval "$f() { :; }"; done
+for f in ap_fw_up ensure_ll6 dhcp_up ap_creds wl_ap_report power_save_off chanim_apply kill_pidfile start_ap_keeper wpa_st iw ip; do eval "$f() { :; }"; done
 diag_wanted() { return 1; }
+write_aa_env() { [ -z "${SHOW_ENV:-}" ] || echo env >> "$TMP/order"; }
 ap_ready_set() { echo ready >> "$TMP/order"; }
 write_ids() { echo ids >> "$TMP/order"; }
 order() { : > "$TMP/order"; ap_finish; tr '\n' ' ' < "$TMP/order"; }
@@ -85,5 +86,18 @@ ids 11:22:33:44:55:66
 [ "$(order)" = "ids ready " ] || fail "another adapter's MAC staged: ready before write_ids"
 ids AA:BB:CC:DD:EE:FF; rm -f "$R/cpaac.vspi"
 [ "$(order)" = "ids ready " ] || fail "no vehicle description: ready before write_ids"
+
+# --- 6. at boot the saved AP config is on air and aa.env was staged from it: ready before both refreshes ---
+SHOW_ENV=1; ids AA:BB:CC:DD:EE:FF; echo x > "$R/cpaac.vspi"
+printf 'network={\n  ssid="My Car"\n  psk="made up pass"\n}\n' > "$R/5g.conf"; echo "$R/5g.conf" > "$R/ap_conf"
+env_file() { printf 'ssid=%s\npsk=%s\nbssid=%s\nip=10.42.0.1\n' "$1" "$2" "$3" > "$R/aa.env"; }
+env_file "My Car" "made up pass" aa:bb:cc:dd:ee:ff
+AP_SAVED=1; [ "$(order)" = "ready env ids " ] || fail "saved AP, same aa.env: ready waits"
+AP_SAVED=""; [ "$(order)" = "env ready ids " ] || fail "AP not from the saved config: ready before aa.env"
+AP_SAVED=1
+env_file "My Car" "old pass" aa:bb:cc:dd:ee:ff; [ "$(order)" = "env ready ids " ] || fail "other password in aa.env"
+env_file "My Ca." "made up pass" aa:bb:cc:dd:ee:ff; [ "$(order)" = "env ready ids " ] || fail "other name in aa.env"
+env_file "My Car" "made up pass" 11:22:33:44:55:66; [ "$(order)" = "env ready ids " ] || fail "other adapter in aa.env"
+rm -f "$R/aa.env"; [ "$(order)" = "env ready ids " ] || fail "no aa.env"
 
 echo "boot-ids: receiver files never missing, ap.ready order right"

@@ -88,6 +88,7 @@ jobs:
           ./tests/usb-failed.sh
           sh tests/boot-recycle.sh
           sh tests/boot-ids.sh
+          sh tests/boot-wifi.sh
           sh tests/carplay-ie.sh
           sh tests/redact.sh
           sh tests/cpu-sample.sh

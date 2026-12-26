@@ -460,7 +460,8 @@ ap_on_air(){
 ap_ssid(){ s=$(wpa_st | sed -n 's/^ssid=//p' | head -1); [ -n "$s" ] && echo "$s" || iw dev wlan0 info 2>/dev/null | sed -n 's/^[[:space:]]*ssid //p' | head -1; }
 ap_chan(){ wpa_st | awk -F= '$1=="freq"{f=$2} END{if(f==2484)print 14; else if(f>=2412&&f<=2472)print (f-2407)/5; else if(f>=5000)print (f-5000)/5}'; }
 ap_brief(){ echo "ctl=$([ -n "$(wpa_st)" ] && echo ok || echo NONE) mode=$(wpa_st | sed -n 's/^mode=//p') state=$(wpa_st | sed -n 's/^wpa_state=//p') ssid='$(ap_ssid)' ch=$(ap_chan) iw=$(iw dev wlan0 info 2>/dev/null | awk '/type/{print $2}')"; }
-wait_ap(){ i=0; while [ $i -lt "$1" ]; do ap_on_air && return 0; sleep 1; i=$((i+1)); done; return 1; }
+# wait_ap <seconds>: looks four times a second - with one look a second every other boot lost ~1 s
+wait_ap(){ i=0; while [ $i -lt $(($1 * 4)) ]; do ap_on_air && return 0; sleep 0.25 2>/dev/null || { sleep 1; i=$((i+3)); }; i=$((i+1)); done; return 1; }
 ap_pids(){
   for p in $(pidof wpa_supplicant 2>/dev/null); do
     if [ -d "$USB_WIFI" ]; then
@@ -477,11 +478,15 @@ sta_pids(){ for p in $(pidof wpa_supplicant 2>/dev/null); do case "$(tr '\0' ' '
 # network scan uses, and evicting it did not make the AP any more visible (EV6, 2026-12-23).
 evict_oem_wifi(){
   [ ! -d "$USB_WIFI" ] || return 0
+  oem_wifi_stop
+  connmanctl tether wifi off >/dev/null 2>&1
+}
+# without connmanctl: early at boot it could wait for a connman that is not up yet
+oem_wifi_stop(){
   systemctl mask --runtime supplicantmanager.service supplicantmanager.path >/dev/null 2>&1
   systemctl stop supplicantmanager.path supplicantmanager.service >/dev/null 2>&1
   pkill -f /app/bin/supplicantmanager 2>/dev/null
   for p in $(sta_pids); do kill "$p" 2>/dev/null; done
-  connmanctl tether wifi off >/dev/null 2>&1
 }
 
 # The 2.4 GHz config wifi-up.sh uses (the proven one); ours with the same shape if it is missing.
@@ -660,9 +665,31 @@ wl_native_bin(){
   command -v wl >/dev/null 2>&1 && { command -v wl; return 0; }
   return 1
 }
+# wl_ap_report: log what the chip runs with after apply_wl_ap_pre (in the same shell)
+wl_ap_report(){
+  [ ! -d "$USB_WIFI" ] || return 0
+  _wlc=$(wl_native_bin) || return 0
+  _cur_mpc=$("$_wlc" -i wlan0 mpc 2>&1 | tr '\n' ' ')
+  _cur_apsd=$("$_wlc" -i wlan0 wme_apsd 2>&1 | tr '\n' ' ')
+  _cur_ss=$("$_wlc" -i wlan0 scansuppress 2>&1 | tr '\n' ' ')
+  _cur_mpdu=$("$_wlc" -i wlan0 ampdu_mpdu 2>&1 | tr '\n' ' ')
+  _cur_wsize=$("$_wlc" -i wlan0 ampdu_ba_wsize 2>&1 | tr '\n' ' ')
+  _cur_atx=$("$_wlc" -i wlan0 ampdu_tx 2>&1 | tr '\n' ' ')
+  _cur_arx=$("$_wlc" -i wlan0 ampdu_rx 2>&1 | tr '\n' ' ')
+  _cur_aman=$("$_wlc" -i wlan0 ampdu_manual_mode 2>&1 | tr '\n' ' ')
+  _cur_txaggr=$("$_wlc" -i wlan0 ampdu_txaggr 2>&1 | tr '\n' ' ')
+  _cur_txbf=$("$_wlc" -i wlan0 txbf 2>&1 | tr '\n' ' ')
+  if [ -n "${_lbl:-}" ]; then
+    _cur_bw=$("$_wlc" -i wlan0 bw_cap 5g 2>&1 | tr '\n' ' ')
+    _cur_vm=$("$_wlc" -i wlan0 vhtmode 2>&1 | tr '\n' ' ')
+    L "5 GHz firmware after AP start: $_lbl (wl bw_cap=${_cur_bw:-${_r1:-}}vhtmode=${_cur_vm:-${_r2:-}}mpc=${_cur_mpc}wme_apsd=${_cur_apsd}scansuppress=${_cur_ss}ampdu_mpdu=${_cur_mpdu}ba_wsize=${_cur_wsize}ampdu_tx=${_cur_atx}ampdu_rx=${_cur_arx}manual_mode=${_cur_aman}txaggr=${_cur_txaggr}txbf=${_cur_txbf})"
+  else
+    L "2.4 GHz firmware after AP start: (wl mpc=${_cur_mpc}wme_apsd=${_cur_apsd}scansuppress=${_cur_ss}ampdu_mpdu=${_cur_mpdu}ba_wsize=${_cur_wsize}ampdu_tx=${_cur_atx}ampdu_rx=${_cur_arx}manual_mode=${_cur_aman}txaggr=${_cur_txaggr}txbf=${_cur_txbf})"
+  fi
+}
 apply_wl_ap_pre(){   # apply_wl_ap_pre <is_5g: 1|0>
   [ ! -d "$USB_WIFI" ] || return 0   # Broadcom bcmdhd tuning only
-  _is5=${1:-0}
+  _is5=${1:-0}; _lbl=""
   _wlc=$(wl_native_bin || true)
   _apsd=0; apsd_off_wanted || _apsd=1
   _llat=0; ampdu_lowlat_wanted && _llat=1
@@ -731,23 +758,8 @@ apply_wl_ap_pre(){   # apply_wl_ap_pre <is_5g: 1|0>
     "$_wlc" -i wlan0 mpc 0 >/dev/null 2>&1 || true
     "$_wlc" -i wlan0 PM 0 >/dev/null 2>&1 || true
     wl "SETROAMMODE 1" >/dev/null 2>&1 || true
-    _cur_mpc=$("$_wlc" -i wlan0 mpc 2>&1 | tr '\n' ' ')
-    _cur_apsd=$("$_wlc" -i wlan0 wme_apsd 2>&1 | tr '\n' ' ')
-    _cur_ss=$("$_wlc" -i wlan0 scansuppress 2>&1 | tr '\n' ' ')
-    _cur_mpdu=$("$_wlc" -i wlan0 ampdu_mpdu 2>&1 | tr '\n' ' ')
-    _cur_wsize=$("$_wlc" -i wlan0 ampdu_ba_wsize 2>&1 | tr '\n' ' ')
-    _cur_atx=$("$_wlc" -i wlan0 ampdu_tx 2>&1 | tr '\n' ' ')
-    _cur_arx=$("$_wlc" -i wlan0 ampdu_rx 2>&1 | tr '\n' ' ')
-    _cur_aman=$("$_wlc" -i wlan0 ampdu_manual_mode 2>&1 | tr '\n' ' ')
-    _cur_txaggr=$("$_wlc" -i wlan0 ampdu_txaggr 2>&1 | tr '\n' ' ')
-    _cur_txbf=$("$_wlc" -i wlan0 txbf 2>&1 | tr '\n' ' ')
-    if [ "$_is5" = "1" ]; then
-      _cur_bw=$("$_wlc" -i wlan0 bw_cap 5g 2>&1 | tr '\n' ' ')
-      _cur_vm=$("$_wlc" -i wlan0 vhtmode 2>&1 | tr '\n' ' ')
-      L "5 GHz firmware bw_cap -> $_lbl (wl bw_cap=${_cur_bw:-$_r1}vhtmode=${_cur_vm:-$_r2}mpc=${_cur_mpc}wme_apsd=${_cur_apsd}scansuppress=${_cur_ss}ampdu_mpdu=${_cur_mpdu}ba_wsize=${_cur_wsize}ampdu_tx=${_cur_atx}ampdu_rx=${_cur_arx}manual_mode=${_cur_aman}txaggr=${_cur_txaggr}txbf=${_cur_txbf})"
-    else
-      L "2.4 GHz firmware AP tuning -> (wl mpc=${_cur_mpc}wme_apsd=${_cur_apsd}scansuppress=${_cur_ss}ampdu_mpdu=${_cur_mpdu}ba_wsize=${_cur_wsize}ampdu_tx=${_cur_atx}ampdu_rx=${_cur_arx}manual_mode=${_cur_aman}txaggr=${_cur_txaggr}txbf=${_cur_txbf})"
-    fi
+    # What the chip answers is read back by wl_ap_report once the AP is on air: twelve reads here only delay it.
+    if [ "$_is5" = "1" ]; then L "5 GHz firmware bw_cap -> $_lbl"; fi
   elif [ "$_is5" = "1" ]; then
     wl "vhtmode $_vm" >/dev/null 2>&1 || true
     wl "bw_cap 5g $_bw" >/dev/null 2>&1 || true
@@ -1200,10 +1212,14 @@ ap_fw_up(){
   fi
   for t in iptables ip6tables; do
     command -v "$t" >/dev/null 2>&1 || continue
+    # Old rules are there only when the AP is set up again; at boot looking once saves a dozen failing -D calls.
+    _fw=$("$t" -S INPUT 2>/dev/null) || _fw=wlan0
     "$t" -C INPUT -i wlan0 -j ACCEPT 2>/dev/null || "$t" -I INPUT 1 -i wlan0 -j ACCEPT 2>>"$LOG"
-    for _p in $AP_FW_DROP_PORTS 2222; do
-      while "$t" -D INPUT -i wlan0 -p tcp --dport "$_p" -j DROP 2>/dev/null; do :; done
-    done
+    case "$_fw" in *wlan0*)
+      for _p in $AP_FW_DROP_PORTS 2222; do
+        while "$t" -D INPUT -i wlan0 -p tcp --dport "$_p" -j DROP 2>/dev/null; do :; done
+      done ;;
+    esac
     for _p in $_drop_ports; do
       "$t" -I INPUT 1 -i wlan0 -p tcp --dport "$_p" -j DROP 2>>"$LOG"
     done
@@ -1243,12 +1259,17 @@ ap_finish(){
   ap_fw_up
   ensure_ll6
   dhcp_up
+  # iap2bt dials the phone once ap.ready exists. ap_creds + write_aa_env take 1-2 s and write_ids 4-5 s
+  # on a booting unit, so when the early boot part has already staged the same values, open the gate
+  # first and only refresh them after (each file is replaced with a rename).
+  _gate=""
+  if aa_env_ready && ids_ready; then ap_ready_set; _gate=1; fi
   ap_creds
   write_aa_env
-  # iap2bt dials the phone once ap.ready exists. write_ids takes 4-5 s on a booting unit, so when the
-  # early boot part has already staged the same IDs, open the gate first and only refresh them after.
-  if ids_ready; then ap_ready_set; write_ids
+  if [ -n "$_gate" ]; then write_ids
+  elif ids_ready; then ap_ready_set; write_ids
   else write_ids; ap_ready_set; fi
+  wl_ap_report
   power_save_off
   chanim_apply
   if [ -d "$USB_WIFI" ] && cpie_wanted; then
@@ -1563,6 +1584,17 @@ EOF
   chsmack -a '*' "$R/aa.env.tmp" 2>/dev/null
   mv -f "$R/aa.env.tmp" "$R/aa.env" 2>/dev/null
   L "AA env staged: ssid='$AP_SSID' bssid=${_bssid:-?} freq=$_freq ($R/aa.env)"
+}
+# aa_env_ready: the saved AP config is on air (ap_up_saved) and aa.env was staged from it for this adapter
+aa_env_ready(){
+  [ -n "${AP_SAVED:-}" ] && [ -s "$R/aa.env" ] || return 1
+  _ae=$(tr A-F a-f < /sys/class/net/wlan0/address 2>/dev/null)
+  [ -n "$_ae" ] && grep -qx "bssid=$_ae" "$R/aa.env" 2>/dev/null || return 1
+  _ac=$(cat "$R/ap_conf" 2>/dev/null)
+  for _k in ssid psk; do
+    _ae=$(sed -n 's/^[[:space:]]*'$_k'="\(.*\)"[[:space:]]*$/\1/p' "$_ac" 2>/dev/null | head -1)
+    [ -n "$_ae" ] && grep -qxF "$_k=$_ae" "$R/aa.env" 2>/dev/null || return 1
+  done
 }
 prestage_aa_env_saved(){
   _ps_ssid=$(sed -n 's/^ssid=//p' "$CONF" 2>/dev/null | head -1)
@@ -2118,7 +2150,7 @@ load_wifi(){
 }
 # The AP from the config that last went on air (boot-ap.conf), without the 5 GHz probing.
 ap_up_saved(){
-  rm -f "$R/ap.ready"
+  AP_SAVED=""; rm -f "$R/ap.ready"
   [ -s "$BOOTAP" ] || return 1
   if grep -q '^[[:space:]]*frequency=5' "$BOOTAP"; then
     band_24_wanted && { L "band_24 requested - skipping cached 5 GHz boot-ap.conf"; return 1; }
@@ -2156,6 +2188,7 @@ ap_up_saved(){
   fi
   ap_start >> "$LOG" 2>&1
   wait_ap 15 || { L "the saved AP config did not come up: $(ap_brief)"; return 1; }
+  AP_SAVED=1
   L "AP on air from the saved config: $(ap_brief)"
 }
 # Come-up check for boot.trial: the shim in a live AppProjection (when the shim is bound) and vbtd
@@ -2552,6 +2585,12 @@ bootrun)   # start at boot, the rest - in the background, while the unit keeps b
   BOOT_CONNECT="connect_after_bt=1
 connect_early=20"
   UP=1; LOG=$BOOTLOG; : > "$BLOG"; : > "$APLOG"
+  # The Wi-Fi driver needs neither vbtd nor the session bus: load it while we wait for them and start iap2bt.
+  _wifi_bg=""
+  if [ "${USB_EARLY:-0}" != 1 ] && [ ! -d "$USB_WIFI" ] && [ ! -e /sys/class/net/wlan0 ]; then
+    { oem_wifi_stop; load_wifi; } < /dev/null > /dev/null 2>&1 &
+    _wifi_bg=$!
+  fi
   L "bootrun: waiting for vbtd and the session bus"
   i=0; while [ $i -lt 240 ] && { [ -z "$(vbtd_pid)" ] || [ ! -s /tmp/session_appmgr.env ]; }; do sleep 0.25; i=$((i+1)); done
   L "vbtd pid $(vbtd_pid || true), session bus $([ -s /tmp/session_appmgr.env ] && echo ready || echo 'NOT ready')"
@@ -2613,7 +2652,8 @@ connect_early=20"
   else
     L "no saved config yet (no good \`on\` since the install) - iap2bt starts once the AP is up"
   fi
-  # Wi-Fi: the OEM station stack off, the driver in, then the AP
+  # Wi-Fi: the OEM station stack off, the driver in (again, if the early load did not make it), then the AP
+  [ -z "$_wifi_bg" ] || wait "$_wifi_bg"
   evict_oem_wifi
   if [ "${USB_EARLY:-0}" = 1 ]; then
     # USB adapter present at boot (usb_enter boot): its driver instead of bcmdhd
