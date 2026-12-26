@@ -482,7 +482,7 @@ wait_ap(){ i=0; while [ $i -lt $(($1 * 4)) ]; do ap_on_air && return 0; sleep 0.
 ap_pids(){
   for p in $(pidof wpa_supplicant 2>/dev/null); do
     if [ -d "$USB_WIFI" ]; then
-      case "$(proc_conf "$p")" in "$R/wpa_ap.conf"|"$R/5g-wpa_ap.conf") echo "$p" ;; esac
+      case "$(proc_conf "$p")" in "$R/wpa_ap.conf"|"$R/5g-wpa_ap.conf"|"$R/plain-wpa_ap.conf") echo "$p" ;; esac
     else
       case "$(tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null)" in *"-u"*|*"-e /rw_data/wifi"*) ;; *) echo "$p";; esac
     fi
@@ -818,6 +818,15 @@ probe_stop(){ kill_pidfile "$R/wpa5.pid" wpa_supplicant; rm -f "$R/wpa5.pid"; sl
 # the lines that say why an AP did or did not start
 probe_why(){ sed -n "/===== probe $1:/,\$p" "$WPA5" | grep -E 'AP|ap_|[Ff]req|channel|hw_mode|Unsupported|disabled|not allowed|Could not|[Ff]ail|nl80211: (Set|Driver|.*err)|country|Mode|state|exit|Terminat' | grep -v 'psk' | head -40; }
 
+# Only what an AP needs: name, password, channel. Everything else we add to the config is an extra.
+ap_conf_plain(){
+  awk '/^[[:space:]]*network=/ {n=1; print; next}
+       /^}/ {n=0; print; next}
+       {k=$0; sub(/^[[:space:]]*/, "", k); sub(/=.*/, "", k)}
+       !n && k ~ /^(country|ctrl_interface|ap_scan)$/ {print}
+       n && k ~ /^(ssid|mode|frequency|key_mgmt|proto|pairwise|group|psk)$/ {print}' "$1"
+}
+
 # (Re)start the AP supplicant with the chosen config ($R/ap_conf), the way wifi-up.sh does.
 ap_start(){
   c=$(cat "$R/ap_conf" 2>/dev/null); [ -f "$c" ] || c=$(conf_24)
@@ -829,7 +838,15 @@ ap_start(){
   ip link set wlan0 up 2>/dev/null
   if grep -q '^[[:space:]]*frequency=5' "$c" 2>/dev/null; then apply_wl_ap_pre 1; else apply_wl_ap_pre 0; fi
   ip link set wlan0 up 2>/dev/null
-  /usr/sbin/wpa_supplicant -B -i wlan0 -c "$c" 2>&1 | tail -8   # the reason comes before the last two lines
+  _wrc=0; _wo=$(/usr/sbin/wpa_supplicant -B -i wlan0 -c "$c" 2>&1) || _wrc=$?
+  [ -z "$_wo" ] || echo "$_wo" | tail -8   # the reason comes before the last two lines
+  if [ "$_wrc" -ne 0 ]; then
+    # One line it does not know makes wpa_supplicant refuse the whole file (v1.2.60). A hotspot without the
+    # extras is better than none. $R/ap_conf stays as it is, so the next start tries the full config again.
+    L "wpa_supplicant did not start (rc=$_wrc) - trying once more with a plain config"
+    ap_conf_plain "$c" > "$R/plain-wpa_ap.conf"; chmod 600 "$R/plain-wpa_ap.conf"
+    /usr/sbin/wpa_supplicant -B -i wlan0 -c "$R/plain-wpa_ap.conf" 2>&1 | tail -8
+  fi
   ip addr show wlan0 2>/dev/null | grep -q 'inet 10.42.0.1/' || ip addr add 10.42.0.1/24 dev wlan0 2>/dev/null
 }
 
