@@ -4,6 +4,21 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.53 — 2026-12-26 — Reliable Cold-Boot Auto-Open CarPlay / Android Auto Across Initial Session Resets (`#76`) via Bundled `IONIQ Tools v2.8.27`
+
+- **Bundles [`IONIQ Tools v2.8.27`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.27) in all `IONIQ-AIO-USB-*.zip` All-in-One packages (`#76`, reported with cold-boot logs by `@laserranger3000`):**
+  - **Why cold-boot Auto-Open occasionally missed the final CarPlay connection:** On a cold boot (`~60–64 s` uptime), wireless CarPlay Session #1 connects right as `AppProjection` and `UserProfileManager` finish loading your saved driver profile (including Split-View display geometry sync `#78`), which briefly tears down Session #1 (`48.3 tunnel_end` → returning the display to the Home Screen) before Session #2 reconnects permanently ~8 seconds later (`~71.7 s` uptime). Previously, `ioniq-autoproj.sh` read the first line of `/run/iap2bt/state` instead of the latest timestamped line and exited immediately after its first foreground request, so it did not re-open Session #2 after the cold-boot reset.
+  - **How it is fixed:** `ioniq-autoproj.sh` now parses the latest timestamped milestone in `/run/iap2bt/state`, widens the cold-boot watch window to ~120 s, and monitors ~15 s after opening projection so if a cold-boot session reset drops the screen back to the Home Screen, it automatically opens Session #2 once the Wi-Fi tunnel stabilizes — while standing down immediately if you manually return to **Home** while projection is active or open any other app.
+
+<details>
+<summary>Technical details</summary>
+
+- **Bundled `IONIQ Tools v2.8.27` (`.github/workflows/release.yml`, `#76`):**
+  - Bumps `IONIQAPP_REF` to `0a9cf2a18f60f6b726ef70e7364ca5cb3820d00b` (`v2.8.27`): `latest_iap2_stage()` parses `tail -n 1 /run/iap2bt/state` (stripping leading `<elapsed_s> ` timestamps), `cp_session_ready()` whitelists active `tunnel_*` stages (excluding `tunnel_end*` / `tunnel_session_closed*`), and `stabilize_after_open()` re-arms foreground open across cold-boot Session #1 teardowns while honoring manual user navigation back to `APP_HOME (11)`.
+</details>
+
+---
+
 ## v1.2.52 — 2026-12-26 — Non-Bluelink IONIQ 6 `can0` 12V Battery Fallback (`%`) & Bundled `IONIQ Tools v2.8.26` (`ioniqApp#28`)
 
 - **Adds `can0` 12V auxiliary battery fallback (`0x410` `ICU_BS2SoC` `%`) for non-Bluelink IONIQ 6 trims (`ioniqApp#28`, reported with CAN captures by `@formalistanbul`):**
