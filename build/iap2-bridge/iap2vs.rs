@@ -1252,9 +1252,17 @@ fn listen_to_car(to: Sender<Event>, initial_prog: Option<String>) {
             Ok(can) => {
                 vs_log!("[iap2vs] {} listening on every CAN interface (read only)", uptime());
                 spawn_initial_can_query(initial_prog.clone(), "socket open");
+                let mut chatty: Vec<(u32, Instant)> = Vec::new();
                 loop {
                     match can.read() {
                         Ok((id, data)) => {
+                            if climate_can::is_chatty(id) {
+                                match chatty.iter_mut().find(|(i, _)| *i == id) {
+                                    Some((_, at)) if at.elapsed() < Duration::from_secs(1) => continue,
+                                    Some((_, at)) => *at = Instant::now(),
+                                    None => chatty.push((id, Instant::now())),
+                                }
+                            }
                             if to.send(Event::Car(id, data)).is_err() {
                                 return;
                             }
