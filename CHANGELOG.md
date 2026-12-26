@@ -4,6 +4,30 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.63 — 2026-12-26 — 0% Idle CPU on Non-EV Cars, Persistent Fast `/info` CarPlay Handshake & Bundled `IONIQ Tools v2.8.33` (`#100`, `#101`, `ioniqApp#41`)
+
+- **Eliminates 100%-of-one-core CPU spin in `iap2bt` on petrol/hybrid cars and `ev=0` setups (`#100`, found on Elantra CN7 `260820` & fixed by `@Adrixop95`):**
+  - **What happened:** When Apple Maps EV routing was inactive (on petrol/hybrid vehicles or when `ev=0` was set), `iap2bt` passed `VehicleFeed::quiet()` into the CarPlay session loop. Because `VehicleFeed::quiet()` immediately dropped its internal sender, `changed().await` returned an error without waiting on every iteration — keeping one of the head unit's two CPU cores pinned near 100% for the entire Wireless CarPlay session.
+  - **How it is fixed:** Keeps a silent `Vehicle` instance alive so the CarPlay accessory loop sleeps at ~0% CPU when EV routing is off, without sending any EV messages to the iPhone.
+- **Keeps the fast 26 ms CarPlay `/info` handshake active across reconnects (`#101`, contributed by `@Adrixop95`):**
+  - Consumes the marked `/info` dictionary address once (`fp_marked()` atomic compare-and-clear) and clears it again on `startSession`, preventing small post-`startSession` `SETUP` plists that reuse the freed heap address from being miscounted as failed `/info` attempts and turning off the fast 26 ms binary-plist serializer (`1.3 s → 26 ms`) for subsequent reconnections in the same drive.
+- **Bundled `IONIQ Tools v2.8.33` in All-in-One (`IONIQ-AIO-USB-*.zip`) packages (`ioniqApp#41`, contributed by `@Gust3n`, reviewed by `@Adrixop95`):**
+  - **Automatic Kia (`Kia Control`) & Hyundai (`IONIQ Control`) Neon Dark / Night themes:** Automatically detects Kia vs Hyundai head units and adapts the app name (**Kia Control** / **Kia Tools** vs **IONIQ Control** / **IONIQ Tools**), **Kia Connect** vs **Bluelink** labels, purple/magenta Neon Dark palette, Home Screen tiles & icons, split-screen widgets, Terminal header, and system pop-ups across all 8 languages (with a manual **Auto / Hyundai / Kia** selector in Settings).
+  - **Automatic vehicle language detection (`Auto (Car)`):** Automatically syncs with the car's active infotainment language (**DE**, **EN**, **ES**, **FR**, **IT**, **PL**, **SV**, **TR**) on install, at boot, and on live language changes, plus lighter tab-aware background polling and atomic `settings.conf` writes.
+
+<details>
+<summary>Technical details</summary>
+
+- `third_party/ioniq5-mods/iap2-bridge/src/main.rs` (`#100`):
+  - Replaces `VehicleFeed::quiet()` (whose dropped `tokio::sync::watch::Sender` caused `Receiver::changed().await` inside `livi_helper_stack::bringup::run_accessory` to return `Err(RecvError)` immediately on every loop turn) with `let silent = Vehicle::default(); silent.feed()` (+ async regression test `feed_without_ev_routing_waits`).
+- `vendor/cpaac.c`, `tests/fast-info.sh` (`#101`):
+  - Adds `fp_marked()` (`__atomic_compare_exchange_n(&g_vs_info, &want, NULL, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)`) and clears `g_vs_info = NULL` in `fp_confirmed()` so recycled `CFDictionary` pointers after `CFRelease(info)` never re-enter `fp_info()` / `fp_count()`, with heap-reuse regression tests in `tests/fast-info.sh`.
+- `.github/workflows/release.yml`:
+  - Pins `IONIQAPP_REF` to `7badc3bbd648aeed4ddc8f3231dec072b63f450b` (`LocalPaperAI/ioniqApp` `v2.8.33`).
+</details>
+
+---
+
 ## v1.2.62 — 2026-12-26 — Split-Screen Climate Bar Overlap Fix (`Classic + VS`), Plain Hotspot Safety Net + Real `wpa_supplicant 2.5` CI Verification, and Post-Pairing Bluetooth Settle Guard (`#95`, `#96`, `#97`, `#98`)
 
 - **Fixes CarPlay climate bar overlapping navigation & media controls in Hyundai `1280×720` Split-Screen (`#95`, `#96`, reported by `@MMMZZZZ`, `SETUP` sync contributed by `@Adrixop95`):**
