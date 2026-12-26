@@ -35,6 +35,10 @@
 //       0x383 (can1)  d3 / 2 - 40 outside C (on 3DHigh cars this id is climate, see above)
 //       0x545 (can1)  d3 * 0.1015625 board voltage
 //       0x56E (can0)  d1..d3 BE u24 / 10.0 odometer km
+//       0x50C (can1)  ((d0 >> 6) | (d1 << 2)) / 10.0 average use, l/100 km
+//       0x329 (can1)  d1 * 0.75 - 48 coolant C
+//       0x111 (can1)  d4 - 40 gearbox oil C
+//       0x1D5 (can0)  d6..d7 BE u16 km to the next service (sent once in some minutes)
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -173,7 +177,7 @@ pub fn seat_highest(iid: i64) -> f64 {
 /// Canonical slot IDs used by `dump()` / `dump_kept()`.
 /// Slots 0..=15 cover 3Gen (both 29-bit and 11-bit); slots 16..=18 cover 2D EV frames;
 /// slots 19..=24 cover 2D (`VH_SecondeLowCanParser`) climate and seat/defog/wheel frames.
-const SLOT_COUNT: usize = 29;
+const SLOT_COUNT: usize = 32; // no more: live_mask is a u32
 pub const IDS: [u32; SLOT_COUNT] = [
     0x0E03_8001, // 0: climate temperatures (also 0x380)
     0x0E03_8201, // 1: vent mode, AUTO, A/C, intake (also 0x382)
@@ -200,10 +204,13 @@ pub const IDS: [u32; SLOT_COUNT] = [
     0x135,       // 22: 2D (DATC_PE_06) TempDisp_Sts + intake/recirculation
     0x15E,       // 23: 2D (GW_HU_PE_01) rear defogger + steering wheel heater
     0x19E,       // 24: 2D (GW_HU_PE_08) driver & passenger seat options + states
-    0x50C,       // 25: 2D petrol range
+    0x50C,       // 25: 2D petrol range + average use
     0x383,       // 26: 2D petrol outside temperature
     0x545,       // 27: 2D petrol board voltage
     0x56E,       // 28: 2D petrol odometer
+    0x329,       // 29: 2D petrol coolant temperature
+    0x111,       // 30: 2D petrol gearbox temperature
+    0x1D5,       // 31: 2D petrol km to service
 ];
 
 /// Base 3Gen wire CAN IDs accepted by the kernel SocketCAN filter.
@@ -241,14 +248,15 @@ pub const FILTER_IDS: [u32; 30] = [
 ];
 
 /// Additional 2D (`VH_SecondeLowCanParser`) wire CAN IDs subscribed only when `is_2d()` is true.
-pub const FILTER_2D_IDS: [u32; 12] = [
+pub const FILTER_2D_IDS: [u32; 15] = [
     0x55D, 0x56A, 0x5AE, 0x131, 0x132, 0x134, 0x135, 0x15E, 0x19E, 0x50C, 0x545, 0x56E,
+    0x329, 0x111, 0x1D5,
 ];
 
 /// Frames a 2D petrol car repeats about 10 times a second although their values change slowly:
 /// one a second is enough, so that they do not keep waking the main loop.
 pub fn is_chatty(id: u32) -> bool {
-    is_2d() && matches!(id & 0x1FFF_FFFF, 0x50C | 0x383 | 0x545)
+    is_2d() && matches!(id & 0x1FFF_FFFF, 0x50C | 0x383 | 0x545 | 0x329 | 0x111)
 }
 
 /// Quiet / event-driven climate & seat/defog/wheel slots persisted across reboots in
@@ -344,6 +352,9 @@ fn map_slot(id: u32) -> Option<(usize, bool)> {
         0x50C if is_2d() => Some((25, true)),
         0x545 if is_2d() => Some((27, true)),
         0x56E if is_2d() => Some((28, true)),
+        0x329 if is_2d() => Some((29, true)),
+        0x111 if is_2d() => Some((30, true)),
+        0x1D5 if is_2d() => Some((31, true)),
         _ => None,
     }
 }
@@ -372,6 +383,8 @@ fn min_len(slot: usize, id: u32) -> usize {
         24 => 2,
         25 => 5,
         26..=28 => 4,
+        29 => 2,
+        30 => 5,
         _ => 8,
     }
 }
@@ -547,7 +560,7 @@ impl Frames {
                 d = [d[0] & 0xF7, d[1] & 0xF7, 0, 0, 0, 0, 0, 0];
             }
             25 => {
-                d = [0, 0, 0, d[3], d[4] & 0x03, 0, 0, 0];
+                d = [d[0] & 0xC0, d[1], 0, d[3], d[4] & 0x03, 0, 0, 0];
             }
             26 => {
                 d = [0, 0, 0, d[3], 0, 0, 0, 0];
@@ -556,6 +569,18 @@ impl Frames {
                 // the voltage always trembles a little: only a step of 0.3 V or more is news
                 let prev = self.raw[27].map(|p| p[3]).filter(|p| p.abs_diff(d[3]) < 3);
                 d = [0, 0, 0, prev.unwrap_or(d[3]), 0, 0, 0, 0];
+            }
+            // temperatures count as changed from about 2 C, they move all the time while driving
+            29 => {
+                let prev = self.raw[29].map(|p| p[1]).filter(|p| p.abs_diff(d[1]) < 3);
+                d = [0, prev.unwrap_or(d[1]), 0, 0, 0, 0, 0, 0];
+            }
+            30 => {
+                let prev = self.raw[30].map(|p| p[4]).filter(|p| p.abs_diff(d[4]) < 2);
+                d = [0, 0, 0, 0, prev.unwrap_or(d[4]), 0, 0, 0];
+            }
+            31 => {
+                d = [0, 0, 0, 0, 0, 0, d[6], d[7]];
             }
             28 => {
                 // 0 while the cluster starts: keep the last known one
@@ -737,6 +762,30 @@ impl Frames {
     fn petrol(&self, slot: usize) -> Option<[u8; 8]> {
         self.engine_volts()?;
         self.raw[slot]
+    }
+
+    pub fn coolant_c(&self) -> Option<i32> {
+        let raw = self.petrol(29)?[1];
+        (1..=254).contains(&raw).then(|| (f64::from(raw) * 0.75 - 48.0).round() as i32)
+    }
+
+    pub fn gearbox_c(&self) -> Option<i32> {
+        let raw = self.petrol(30)?[4];
+        (1..=254).contains(&raw).then(|| i32::from(raw) - 40)
+    }
+
+    /// Average use in l/100 km
+    pub fn average_use(&self) -> Option<f64> {
+        let d = self.petrol(25)?;
+        let raw = u16::from(d[0] >> 6) | (u16::from(d[1]) << 2);
+        (1..=1022).contains(&raw).then(|| f64::from(raw) * 0.1)
+    }
+
+    /// Only a distance still to go: how the car tells an overdue service has not been seen yet
+    pub fn service_km(&self) -> Option<u16> {
+        let d = self.petrol(31)?;
+        let km = u16::from_be_bytes([d[6], d[7]]);
+        (1..=60_000).contains(&km).then_some(km)
     }
 
     /// Outside temperature of a petrol car, in steps of 0.5 C
@@ -933,6 +982,18 @@ impl Frames {
         }
         if let Some(km) = self.odometer_km() {
             v.push(("odometer", format!("{:.0} km", km.floor())));
+        }
+        if let Some(c) = self.coolant_c() {
+            v.push(("coolant", format!("{c} °C")));
+        }
+        if let Some(c) = self.gearbox_c() {
+            v.push(("gearbox", format!("{c} °C")));
+        }
+        if let Some(l) = self.average_use() {
+            v.push(("average_use", format!("{l:.1} l/100 km")));
+        }
+        if let Some(km) = self.service_km() {
+            v.push(("service", format!("{km} km")));
         }
         if self.has_3dhigh_climate_frames() {
             let seat_desc = |n: usize| -> Option<String> {
@@ -1536,6 +1597,19 @@ mod tests {
             assert!(!f.gauges().contains_key("fuelPct"));
             // 0x383 is no climate frame here
             assert!(!f.has_climate_frames());
+
+            assert!(f.take(0x329, &[0x84, 0x9C, 0x7F, 0x8C, 0x31, 0x2B, 0x00, 0x10]));
+            assert!(f.take(0x111, &[0x00, 0x80, 0x00, 0xFF, 0x4D, 0xA9, 0x0C, 0x28]));
+            assert!(f.take(0x1D5, &[0x12, 0x30, 0x75, 0x30, 0x01, 0x94, 0x11, 0xFB]));
+            assert_eq!(line(&f, "coolant").as_deref(), Some("69 °C"));
+            assert_eq!(line(&f, "gearbox").as_deref(), Some("37 °C"));
+            assert_eq!(line(&f, "average_use").as_deref(), Some("6.2 l/100 km"));
+            assert_eq!(line(&f, "service").as_deref(), Some("4603 km"));
+            // a small step is no news, a bigger one is
+            assert!(!f.take(0x329, &[0x0F, 0x9D, 0x7F, 0x8C, 0x31, 0x2B, 0x00, 0x10]));
+            assert!(!f.take(0x111, &[0x00, 0x80, 0x00, 0xFF, 0x4E, 0x9B, 0x0C, 0x90]));
+            assert!(f.take(0x329, &[0x0F, 0x9F, 0x7F, 0x8C, 0x31, 0x2B, 0x00, 0x10]));
+            assert_eq!(line(&f, "coolant").as_deref(), Some("71 °C"));
 
             // counters, a trembling voltage and the zero odometer of a starting cluster are no news
             assert!(!f.take(0x50C, &[0x88, 0x0F, 0x00, 0xB3, 0x05, 0x50, 0x80, 0x82]));

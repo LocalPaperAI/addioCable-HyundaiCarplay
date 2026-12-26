@@ -598,6 +598,20 @@ impl Profile {
     }
 }
 
+/// Coolant, gearbox, average use, km to service: rows of a 2D petrol car (climate_can.rs)
+fn petrol_labels(lang: Lang) -> [&'static str; 4] {
+    match lang {
+        Lang::En => ["Coolant", "Gearbox", "Average consumption", "Next service in"],
+        Lang::De => ["Kühlmittel", "Getriebe", "Durchschnittsverbrauch", "Nächster Service in"],
+        Lang::Fr => ["Liquide de refroidissement", "Boîte de vitesses", "Consommation moyenne", "Prochain entretien dans"],
+        Lang::It => ["Liquido di raffreddamento", "Cambio", "Consumo medio", "Prossimo tagliando tra"],
+        Lang::Sv => ["Kylvätska", "Växellåda", "Medelförbrukning", "Nästa service om"],
+        Lang::Tr => ["Motor soğutma suyu", "Şanzıman", "Ortalama tüketim", "Sonraki bakıma kalan"],
+        Lang::Pl => ["Płyn chłodniczy", "Skrzynia biegów", "Średnie spalanie", "Do przeglądu"],
+        Lang::Es => ["Refrigerante", "Caja de cambios", "Consumo medio", "Próxima revisión en"],
+    }
+}
+
 fn car_rows(p: &Profile) -> Vec<SettingRow> {
     let row = |id: &str, label: &str, symbol: &str, section: &str, kind: RowKind| SettingRow {
         id: id.into(),
@@ -834,6 +848,18 @@ fn car_rows(p: &Profile) -> Vec<SettingRow> {
             l_controls,
             RowKind::Button,
         ));
+    }
+    // Last on purpose: the ids of a row follow from its place, so the rows above keep theirs.
+    if p.is_2d && !p.is_ev {
+        let [coolant, gearbox, average_use, service] = petrol_labels(p.lang);
+        for (id, label, symbol) in [
+            ("coolant", coolant, "thermometer.medium"),
+            ("gearbox", gearbox, "gearshape.2"),
+            ("average_use", average_use, "fuelpump"),
+            ("service", service, "wrench.and.screwdriver"),
+        ] {
+            rows.push(row(id, label, symbol, sec, RowKind::Line("-".into())));
+        }
     }
     rows
 }
@@ -2962,6 +2988,23 @@ mod tests {
                     .any(|r| r.id == "rear_defog" && matches!(r.kind, RowKind::Switch(false))),
                 "2D Elantra must expose Rear window defogger switch in Car Page"
             );
+            // The petrol rows come last and fit even with every other row there is: the phone gets their
+            // text. An electric 2D car has none of them.
+            let petrol = ["coolant", "gearbox", "average_use", "service"];
+            let mut full = p_read.clone();
+            full.seats = [6, 6];
+            full.precond_script = Some("x".into());
+            full.sli_script = Some("x".into());
+            full.tools_script = Some("x".into());
+            let rows = car_rows(&full);
+            assert!(rows[rows.len() - 4..].iter().map(|r| r.id.as_str()).eq(petrol));
+            let mut car = build_car(&full);
+            let _ = car.restore_followed(&(1312..1600).collect::<Vec<i64>>());
+            for id in petrol {
+                assert!(!car.set_setting(id, &json!("1 km")).is_empty(), "{id} does not reach the phone");
+            }
+            full.is_ev = true;
+            assert!(!car_rows(&full).iter().any(|r| petrol.contains(&r.id.as_str())));
             // vspi.bplist must stay byte-for-byte identical between View (cmd_all=false) and Full Control (cmd_all=true)
             let b_read = bplist::encode(&build_car(&p_read).info_entry().1);
             let b_all = bplist::encode(&build_car(&p_all).info_entry().1);
