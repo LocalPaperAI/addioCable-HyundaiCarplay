@@ -71,7 +71,7 @@ write_ids
 STICK=""; : > "$OM/iap2/vs_listen"
 
 # --- 5. ap_finish: ready first when the IDs are already right, after write_ids otherwise ---
-for f in ap_fw_up ensure_ll6 dhcp_up ap_creds wl_ap_report power_save_off chanim_apply kill_pidfile start_ap_keeper wpa_st iw ip; do eval "$f() { :; }"; done
+for f in ap_fw_up ensure_ll6 dhcp_up ap_creds wl_ap_report radio_report power_save_off chanim_apply kill_pidfile start_ap_keeper wpa_st iw ip; do eval "$f() { :; }"; done
 diag_wanted() { return 1; }
 write_aa_env() { [ -z "${SHOW_ENV:-}" ] || echo env >> "$TMP/order"; }
 ap_ready_set() { echo ready >> "$TMP/order"; }
@@ -104,6 +104,48 @@ rm -f "$R/aa.env"; [ "$(order)" = "env ready ids " ] || fail "no aa.env"
 env_file "My Car" "made up pass" aa:bb:cc:dd:ee:ff
 chanim_apply() { echo tune >> "$TMP/order"; }
 wl_ap_report() { echo report >> "$TMP/order"; }
-[ "$(order)" = "tune ready env ids report " ] || fail "chanim_apply must precede ready and wl_ap_report follow ids: $(order)"
+radio_report() { echo radio >> "$TMP/order"; }
+[ "$(order)" = "tune ready env ids radio report " ] || fail "chanim_apply must precede ready, the reports follow ids: $(order)"
+
+# --- 8. before ap.ready the radio is only set, not read back; the CarPlay element built for the beacon is reused ---
+for f in chanim_apply radio_report power_save_off usb_mounts; do
+	awk -v n="$f" 'index($0, n "(){") == 1 { on = 1 } on { print } on && /^}/ { exit }' "$SRC"
+done > "$TMP/radio.sh"
+. "$TMP/radio.sh"
+cat > "$TMP/wl" <<'EOS'
+#!/bin/sh
+shift 2; echo "wl $*" >> "${0%/*}/calls"
+EOS
+chmod +x "$TMP/wl"
+wl_native_bin() { echo "$TMP/wl"; }; wl_() { "$TMP/wl" -i wlan0 "$@"; }; wl() { :; }
+ampdu_lowlat_wanted() { return 0; }; ampdu_txaggr_off_wanted() { return 0; }; ampdu_tid_off_wanted() { return 1; }
+cpie_wanted() { return 0; }; chanim_wanted() { return 0; }; on_5g() { return 0; }
+carplay_ie_meta() { _cp_mfg=Hyundai; _cp_model=Elantra; echo meta >> "$TMP/calls"; }
+carplay_ie_subtlvs() { echo built >> "$TMP/calls"; echo 00020021aa; }
+iw() { case "$*" in *get*) echo "iw get" >> "$TMP/calls" ;; esac; }
+_ve_is5=1; _ves=6b03000a01dd0800a04000020021bb
+: > "$TMP/calls"; power_save_off; chanim_apply
+grep -q '^wl add_ie 7 8 00:A0:40 00020021bb$' "$TMP/calls" || fail "the element of the beacon is not reused: $(cat "$TMP/calls")"
+grep -q '^wl chanim_mode 0$' "$TMP/calls" || fail "channel mitigation not turned off"
+! grep -E '^(built|meta|iw get|wl chanspec|wl chanim_mode)$' "$TMP/calls" || fail "work for the log before ap.ready"
+: > "$TMP/calls"; radio_report
+grep -q '^meta$' "$TMP/calls" && grep -q '^wl chanspec$' "$TMP/calls" && grep -q 'carplay_ie: .*len=8,' "$LOG" || fail "radio_report: $(cat "$TMP/calls")"
+_ve_is5=0; : > "$TMP/calls"; chanim_apply
+grep -q '^wl add_ie 7 8 00:A0:40 00020021aa$' "$TMP/calls" || fail "element for the other band reused"
+_ve_is5=1; _ves=6b03000a01; : > "$TMP/calls"; chanim_apply
+grep -q '^built$' "$TMP/calls" || fail "no CarPlay element in the beacon, and none built"
+
+# --- 9. sticks are found without starting a process ---
+MOUNTS=$TMP/mounts
+cat > "$MOUNTS" <<'EOS'
+/dev/a / ext4 ro 0 0
+/dev/b /media/usb/1/AB\040C vfat rw 0 0
+/dev/c /mnt/usb vfat rw 0 0
+/dev/d /run/media/x vfat rw 0 0
+/dev/e /rw_data/media/usb ext4 rw 0 0
+EOS
+usb_mounts > "$TMP/found"
+printf '%s\n' '/media/usb/1/AB\040C' /mnt/usb /run/media/x > "$TMP/want"
+(PATH=/nonexistent; usb_mounts) | cmp -s - "$TMP/want" || fail "usb_mounts: $(cat "$TMP/found")"
 
 echo "boot-ids: receiver files never missing, ap.ready order right"

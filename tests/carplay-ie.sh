@@ -25,11 +25,11 @@ mkdir -p "$OM/iap2" "$R" "$B"
 for fn in vbt_name vbt_custom_name vbt_model_ssid refresh_vbt_name \
           p2p_disabled_wanted band_24_wanted no_vht_wanted ht40_only_wanted \
           ap_idle_opt cpie_wanted cpie_str_hex carplay_ie_meta carplay_ie_subtlvs carplay_ap_vendor_elems \
-          conf_24 conf_5 wireless_mode ap_up_saved chanim_apply; do
+          conf_24 conf_5 wireless_mode ap_up_saved chanim_apply radio_report; do
   awk -v n="$fn" 'index($0, n "(){") == 1 { on = 1 } on { print } on && /^}/ { exit }' "$SRC"
 done > "$TMP/fns.sh"
 
-for fn in carplay_ap_vendor_elems conf_24 conf_5 ap_up_saved chanim_apply; do
+for fn in carplay_ap_vendor_elems conf_24 conf_5 ap_up_saved chanim_apply radio_report; do
   grep -q "^${fn}()" "$TMP/fns.sh" || fail "missing $fn in extracted functions"
 done
 
@@ -154,6 +154,7 @@ export MOCK_WL_CALLS=$TMP/wl.calls MOCK_VNDR_OUT=$TMP/vndr.out
 echo "00:a0:40 present in beacon/prbrsp" > "$MOCK_VNDR_OUT"
 : > "$MOCK_WL_CALLS"; : > "$LOG"
 chanim_apply
+radio_report
 grep -q 'add_ie 4 [0-9][0-9]* 00:A0:40 00020021' "$MOCK_WL_CALLS" || fail "expected add_ie 4 for AssocResp: $(cat "$MOCK_WL_CALLS")"
 grep -q 'carplay_ie: 802.11u vehicular (6b03000a01) + Apple CarPlay (00:A0:40, flags=0x0021(5G), mfg=Hyundai' "$LOG" || fail "missing carplay_ie log"
 ! grep -qiE 'aabbcc123456|a4c3f0445566' "$LOG" || fail "raw MAC leaked into boot log"
