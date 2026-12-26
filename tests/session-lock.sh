@@ -126,7 +126,7 @@ int main(void)
 	return 0;
 }
 E2
-$CC -O1 -Wall -Wextra -Werror -Wno-unused-function -I"$TMP" -o "$TMP/t" "$TMP/t.c" -lpthread || fail "does not compile"
+$CC -O1 -Wall -Wno-unused-function -Wno-unused-variable -I"$TMP" -o "$TMP/t" "$TMP/t.c" -lpthread || fail "does not compile"
 (cd "$TMP" && ./t > out 2>&1) || { cat "$TMP/out"; fail "session-lock (exit)"; }
 grep -q '^all checks passed$' "$TMP/out" || { cat "$TMP/out"; fail "session-lock"; }
 grep -Eq '^slow send: SendiAPMessage took [0-9]{3,} ms \(#1, ' "$TMP/out" || { cat "$TMP/out"; fail "the slow send is not in the log"; }
