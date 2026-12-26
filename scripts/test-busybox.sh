@@ -5,12 +5,20 @@
 set -eu
 # Layer of the official image busybox:1.23.2; its format is too old for `docker pull`
 SHA=9d7588d3c0635b53bd9a7dcd40bdf5d2d32cd3fb919c3a29ec2febbc2449eb19
+CACHE_FILE=${BUSYBOX_LAYER_CACHE:-${HOME:-/tmp}/.cache/busybox-1.23.2/layer-$SHA.tgz}
 bin=$(mktemp -d)
 trap 'rm -rf "$bin"' EXIT
-token=$(curl -fsS --retry 3 'https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/busybox:pull' |
-    sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
-curl -fsSL --retry 3 -H "Authorization: Bearer $token" -o "$bin/layer.tgz" \
-    "https://registry-1.docker.io/v2/library/busybox/blobs/sha256:$SHA"
+if [ -f "$CACHE_FILE" ] && echo "$SHA  $CACHE_FILE" | sha256sum -c - >/dev/null 2>&1; then
+    cp "$CACHE_FILE" "$bin/layer.tgz"
+else
+    token=$(curl -fsS --retry 3 'https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/busybox:pull' |
+        sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+    curl -fsSL --retry 3 -H "Authorization: Bearer $token" -o "$bin/layer.tgz" \
+        "https://registry-1.docker.io/v2/library/busybox/blobs/sha256:$SHA"
+    echo "$SHA  $bin/layer.tgz" | sha256sum -c - >/dev/null
+    mkdir -p "$(dirname "$CACHE_FILE")" 2>/dev/null || true
+    cp "$bin/layer.tgz" "$CACHE_FILE.tmp.$$" 2>/dev/null && mv -f "$CACHE_FILE.tmp.$$" "$CACHE_FILE" 2>/dev/null || rm -f "$CACHE_FILE.tmp.$$" 2>/dev/null || true
+fi
 echo "$SHA  $bin/layer.tgz" | sha256sum -c - >/dev/null
 mkdir "$bin/root"
 tar -xzf "$bin/layer.tgz" -C "$bin/root" bin
