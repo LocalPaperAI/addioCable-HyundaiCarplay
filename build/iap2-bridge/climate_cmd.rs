@@ -223,6 +223,12 @@ fn command_2d(key: &str, target: &Value, now: &Value, step: bool) -> Option<Vec<
     })
 }
 
+/// Buttons of the 2D climate panel that do something else when pressed again: AUTO, also as "climate on"
+/// (the same 0x034 d4=0xFD), and the front defrost.
+fn single_shot_on_2d(key: &str, target: &Value) -> bool {
+    matches!(key, "auto" | "on" | "maxDefrost") && *target == json!(true)
+}
+
 fn command_for(is_2d: bool, key: &str, target: &Value, now: &Value, step: bool) -> Option<Vec<Frame>> {
     if is_2d {
         command_2d(key, target, now, step)
@@ -566,10 +572,8 @@ impl Commands {
                 g.tries = 0;
             }
             // On 2D, repeating AUTO ON (0x034 d4=0xFD) cycles Auto Intensity (Low->Med->High) and
-            // repeating Front Defrost (0x034 d5=0xDF) toggles defrost off: cap both to single-shot.
-            let single_shot_2d = is_2d
-                && matches!(g.key, "auto" | "maxDefrost")
-                && g.target == json!(true);
+            // repeating Front Defrost (0x034 d5=0xDF) toggles defrost off: cap them to single-shot.
+            let single_shot_2d = is_2d && single_shot_on_2d(g.key, &g.target);
             let retry_wait = if single_shot_2d { RETRY_2D_TOGGLE } else { RETRY };
             let max_tries = if single_shot_2d { 1 } else { TRIES };
             let waited = g.sent.is_none_or(|t| now.saturating_duration_since(t) >= retry_wait);
@@ -592,9 +596,7 @@ impl Commands {
             }
             // the car answered with another value: the next notch may follow after the step gap
             let step_gap = if is_2d && TEMPERATURES.contains(&g.key) { GAP_2D_TEMP } else { GAP };
-            let single_shot_2d = is_2d
-                && matches!(g.key, "auto" | "maxDefrost")
-                && g.target == json!(true);
+            let single_shot_2d = is_2d && single_shot_on_2d(g.key, &g.target);
             let wait = if g.tries == 0 {
                 step_gap
             } else if single_shot_2d {
@@ -1320,6 +1322,11 @@ mod tests {
         let mut c_on = Commands::default();
         c_on.ask(Allowed::All, &["on"], json!({"on": true}).as_object().unwrap(), &dark_2d, t);
         assert_eq!(h(&c_on.next(&dark_2d, t).0), ["00 34 08 FF FF FF FF FD FF FF FF"]);
+        // the car is slow to show it: AUTO is not pressed again (that would step Low -> Med -> High)
+        for ms in [1300, 1700, 3000] {
+            assert!(c_on.next(&dark_2d, t + Duration::from_millis(ms)).0.is_empty(), "pressed again after {ms} ms");
+        }
+        assert!(c_on.is_empty());
         });
     }
 
