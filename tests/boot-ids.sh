@@ -100,4 +100,10 @@ env_file "My Ca." "made up pass" aa:bb:cc:dd:ee:ff; [ "$(order)" = "env ready id
 env_file "My Car" "made up pass" 11:22:33:44:55:66; [ "$(order)" = "env ready ids " ] || fail "other adapter in aa.env"
 rm -f "$R/aa.env"; [ "$(order)" = "env ready ids " ] || fail "no aa.env"
 
+# --- 7. SoftAP tuning (chanim_apply) runs BEFORE ap.ready, while diagnostic readbacks (wl_ap_report) run AFTER ---
+env_file "My Car" "made up pass" aa:bb:cc:dd:ee:ff
+chanim_apply() { echo tune >> "$TMP/order"; }
+wl_ap_report() { echo report >> "$TMP/order"; }
+[ "$(order)" = "tune ready env ids report " ] || fail "chanim_apply must precede ready and wl_ap_report follow ids: $(order)"
+
 echo "boot-ids: receiver files never missing, ap.ready order right"

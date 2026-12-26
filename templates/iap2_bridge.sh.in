@@ -679,6 +679,9 @@ wl_ap_report(){
   _cur_aman=$("$_wlc" -i wlan0 ampdu_manual_mode 2>&1 | tr '\n' ' ')
   _cur_txaggr=$("$_wlc" -i wlan0 ampdu_txaggr 2>&1 | tr '\n' ' ')
   _cur_txbf=$("$_wlc" -i wlan0 txbf 2>&1 | tr '\n' ' ')
+  _cur_pm=$("$_wlc" -i wlan0 PM 2>&1 | tr '\n' ' ')
+  _cur_cs=$("$_wlc" -i wlan0 chanspec 2>&1 | tr '\n' ' ')
+  _cur_cm=$("$_wlc" -i wlan0 chanim_mode 2>&1 | tr '\n' ' ')
   if [ -n "${_lbl:-}" ]; then
     _cur_bw=$("$_wlc" -i wlan0 bw_cap 5g 2>&1 | tr '\n' ' ')
     _cur_vm=$("$_wlc" -i wlan0 vhtmode 2>&1 | tr '\n' ' ')
@@ -686,6 +689,7 @@ wl_ap_report(){
   else
     L "2.4 GHz firmware after AP start: (wl mpc=${_cur_mpc}wme_apsd=${_cur_apsd}scansuppress=${_cur_ss}ampdu_mpdu=${_cur_mpdu}ba_wsize=${_cur_wsize}ampdu_tx=${_cur_atx}ampdu_rx=${_cur_arx}manual_mode=${_cur_aman}txaggr=${_cur_txaggr}txbf=${_cur_txbf})"
   fi
+  L "channel: chanspec ${_cur_cs}/ chanim_mode ${_cur_cm}/ scansuppress ${_cur_ss}/ ampdu_mpdu ${_cur_mpdu}/ ba_wsize ${_cur_wsize}/ ampdu_tx ${_cur_atx}/ ampdu_rx ${_cur_arx}/ manual_mode ${_cur_aman}/ txaggr ${_cur_txaggr}/ txbf ${_cur_txbf}/ PM ${_cur_pm}"
 }
 apply_wl_ap_pre(){   # apply_wl_ap_pre <is_5g: 1|0>
   [ ! -d "$USB_WIFI" ] || return 0   # Broadcom bcmdhd tuning only
@@ -896,7 +900,6 @@ chanim_apply(){
       fi
     fi
   fi
-  L "channel: chanspec $(wl_ chanspec) / chanim_mode $(wl_ chanim_mode) / scansuppress $(wl_ scansuppress) / ampdu_mpdu $(wl_ ampdu_mpdu) / ba_wsize $(wl_ ampdu_ba_wsize) / ampdu_tx $(wl_ ampdu_tx) / ampdu_rx $(wl_ ampdu_rx) / manual_mode $(wl_ ampdu_manual_mode) / txaggr $(wl_ ampdu_txaggr) / txbf $(wl_ txbf) / PM $(wl_ PM)"
   if chanim_wanted; then
     if [ -n "$_wln" ]; then
       _cim_rc=$("$_wln" -i wlan0 chanim_mode 0 2>&1 | tr '\n' ' ')
@@ -1259,6 +1262,10 @@ ap_finish(){
   ap_fw_up
   ensure_ll6
   dhcp_up
+  # Apply fast write-only radio tuning (PM 0, ba_wsize 16, AssocResp 00:A0:40 CarPlay IE) BEFORE ap.ready
+  # opens so the phone associates with final BlockAck & CarPlay IEs; readbacks run after in wl_ap_report.
+  power_save_off
+  chanim_apply
   # iap2bt dials the phone once ap.ready exists. ap_creds + write_aa_env take 1-2 s and write_ids 4-5 s
   # on a booting unit, so when the early boot part has already staged the same values, open the gate
   # first and only refresh them after (each file is replaced with a rename).
@@ -1270,8 +1277,6 @@ ap_finish(){
   elif ids_ready; then ap_ready_set; write_ids
   else write_ids; ap_ready_set; fi
   wl_ap_report
-  power_save_off
-  chanim_apply
   if [ -d "$USB_WIFI" ] && cpie_wanted; then
     carplay_ie_meta
     on_5g && _cp_fl="0x0021(5G)" || _cp_fl="0x0022(2.4G)"

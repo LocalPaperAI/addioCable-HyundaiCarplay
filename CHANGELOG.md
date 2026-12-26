@@ -4,6 +4,24 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.58 — 2026-12-26 — Faster Cold-Boot Wi-Fi Startup & Earlier Phone Dialing (~3–5 s Sooner, `#85`)
+
+- **Brings the 5 GHz CarPlay / Android Auto Wi-Fi hotspot up and dials your paired phone ~3–5 seconds sooner after a cold start (`#85`, contributed by `@Adrixop95`):**
+  - **Parallel Wi-Fi driver load at boot:** `bcmdhd.ko` now loads in the background while the head unit is still starting Bluetooth (`vbtd`) and the session bus, instead of waiting sequentially after both finish — with the original driver load step kept intact as a fallback (and skipped automatically when a USB Wi-Fi package is installed).
+  - **Immediate `ap.ready` dial gate when saved credentials match:** When the cached `boot-ap.conf` hotspot comes on air and `aa.env` + receiver IDs are already pre-staged for `wlan0`, `ap.ready` opens immediately after applying low-latency SoftAP tuning (`PM 0`, `ampdu_ba_wsize 16`, and the `00:A0:40` CarPlay Association Response IE) so `iap2bt` dials your phone right away instead of waiting 5–7 seconds for background credential/ID refreshes and `wl` diagnostic readbacks.
+  - **250 ms AP readiness polling & leaner boot firewall setup:** `wait_ap` checks 4 times per second instead of once per second, and `ap_fw_up` skips redundant `iptables -D` cleanup calls on a fresh boot when no `wlan0` rules exist yet.
+
+<details>
+<summary>Technical details</summary>
+
+- `templates/iap2_bridge.sh.in`, `tests/boot-wifi.sh`, `tests/boot-ids.sh`, `tests/ap-evict.sh`, `.github/workflows/{ci,release}.yml` (`#85`):
+  - Splits `oem_wifi_stop` out of `evict_oem_wifi` (omitting `connmanctl` during early boot before `connmand` is guaranteed up; rootfs audit of `supplicantmanager.path` / `connman.service` confirms masking `supplicantmanager.{service,path}` prevents `fi.w1.wpa_supplicant1` from spawning on `wlan0`), launches `{ oem_wifi_stop; load_wifi; } &` during `bootrun`'s `vbtd`/session-bus wait when `USB_EARLY != 1` and `[ ! -d "$USB_WIFI" ]`, and `wait`s + retries if `wlan0` is still absent.
+  - Adds `aa_env_ready()` (`AP_SAVED=1` + matching `bssid`, `ssid`, `psk` in `$R/aa.env`), runs fast write-only `power_save_off` + `chanim_apply` before `ap_ready_set` (so `ampdu_ba_wsize 16` and `add_ie 4 ... 00:A0:40` are live before iPhone association / BlockAck `ADDBA`), and defers all `wl` diagnostic readbacks (`wl_ap_report`, including `chanspec` / `chanim_mode` / `PM`) after `ap_ready_set` & `write_ids`.
+  - Polls `ap_on_air` every `0.25 s` in `wait_ap` (with `1 s` fallback), skips `-D INPUT` loops in `ap_fw_up` when `$t -S INPUT` contains no `wlan0` rules, and adds `tests/boot-wifi.sh` + expanded `tests/boot-ids.sh` assertions to CI.
+</details>
+
+---
+
 ## v1.2.57 — 2026-12-26 — Fix Kia EV6 `260820` (`vbtd-63`) USB Installer Preflight on FAT32 / exFAT Sticks, Polish (`Polski`) Language Support & `IONIQ Tools v2.8.29` (`#49`, `ioniqApp#32`, `ioniqApp#33`)
 
 - **Fixes `FAIL: iap2bt missing or not executable for vbtd-63 verify` when installing from a FAT32 or exFAT USB drive on Kia EV6 `260820` units (`#49`, reported with diagnostic logs by `@mad-it`):**
