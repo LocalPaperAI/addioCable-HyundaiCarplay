@@ -255,8 +255,11 @@ static int conf_get(const char *path, const char *key, long *out)
 	return found;
 }
 
-/* Cached view of hot-path flags/configs (refreshed at 1 Hz in cp_ctrl_thread with lazy 1 s
- * monotonic fallback so unit tests without cp_ctrl_thread also see fresh flags). */
+/* Cached view of hot-path flags/configs, refreshed about once a second by cp_ctrl_thread. The audio
+ * threads read it on every period, so the files are read outside the lock, and an audio thread reads
+ * them itself only when cp_ctrl_thread is not running: its poll() alone takes the full second, so with
+ * a 1 s limit here the audio threads found the cache stale, and did the file reads, every second. */
+#define HOT_CFG_STALE_MS 3000.0
 typedef struct {
 	pthread_mutex_t mu;
 	double last_ms;
@@ -271,29 +274,27 @@ typedef struct {
 
 static HotCfg g_cfg = {PTHREAD_MUTEX_INITIALIZER, 0, 0, 0, 0, 0, FRAMES_DEFAULT, 0, DELAY_DEFAULT_MS};
 
-static void hot_cfg_refresh_locked(double now)
+static void hot_cfg_refresh(void)
 {
-	g_cfg.off = (access(OFF_FLAG, F_OK) == 0) || is_aa_only_mode();
-	g_cfg.diag = (access(DIAG_FLAG, F_OK) == 0);
-	g_cfg.noupmix = (access(NOUPMIX_FLAG, F_OK) == 0);
+	int off = (access(OFF_FLAG, F_OK) == 0) || is_aa_only_mode();
+	int diag = (access(DIAG_FLAG, F_OK) == 0);
+	int noupmix = (access(NOUPMIX_FLAG, F_OK) == 0);
 	long fm = FRAMES_DEFAULT;
 	if (!conf_get(SMOOTH_CONF, "frames", &fm)) fm = FRAMES_DEFAULT;
-	g_cfg.frames = fm ? 1 : 0;
 	long sm = 0;
 	if (conf_get(SMOOTH_CONF, "max_ms", &sm) && sm < 0) sm = 0;
-	g_cfg.smooth_ms = sm;
 	long ema = DELAY_DEFAULT_MS;
 	if (conf_get(DELAY_CONF, "ema_ms", &ema) && ema < 0) ema = 0;
+	double now = mono_ms();
+	pthread_mutex_lock(&g_cfg.mu);
+	g_cfg.off = off;
+	g_cfg.diag = diag;
+	g_cfg.noupmix = noupmix;
+	g_cfg.frames = fm ? 1 : 0;
+	g_cfg.smooth_ms = sm;
 	g_cfg.delay_ema_ms = ema;
 	g_cfg.last_ms = now;
 	g_cfg.init = 1;
-}
-
-static void hot_cfg_refresh(void)
-{
-	double now = mono_ms();
-	pthread_mutex_lock(&g_cfg.mu);
-	hot_cfg_refresh_locked(now);
 	pthread_mutex_unlock(&g_cfg.mu);
 }
 
@@ -301,8 +302,11 @@ static void hot_cfg_get(int *off, int *diag, int *noupmix, long *frames, long *s
 {
 	double now = mono_ms();
 	pthread_mutex_lock(&g_cfg.mu);
-	if (!g_cfg.init || (now - g_cfg.last_ms) >= 1000.0) {
-		hot_cfg_refresh_locked(now);
+	if (!g_cfg.init || (now - g_cfg.last_ms) >= HOT_CFG_STALE_MS) {
+		g_cfg.last_ms = now;	/* one thread reads the files, the others go on with what is there */
+		pthread_mutex_unlock(&g_cfg.mu);
+		hot_cfg_refresh();
+		pthread_mutex_lock(&g_cfg.mu);
 	}
 	if (off) *off = g_cfg.off;
 	if (diag) *diag = g_cfg.diag;
@@ -2051,10 +2055,9 @@ typedef int32_t (*SendIapFn)(void *session, const void *data, void *completion, 
 
 static pthread_mutex_t g_tun_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_sess_mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
-static pthread_once_t g_tun_once = PTHREAD_ONCE_INIT;
 static int g_tun_up = -1;
 static void *g_session;
-static int g_session_wireless;
+static int g_session_wireless;	/* set and cleared with g_session, under g_sess_mu; the audio path reads it without */
 static void *g_torn_session;
 static int g_playout_reset;
 static unsigned long g_tun_in, g_tun_out, g_tun_fail;
@@ -2077,6 +2080,23 @@ static int read_full(int fd, void *p, size_t n)
 		p = (char *)p + r, n -= (size_t)r;
 	}
 	return 0;
+}
+
+/* How long a call that sends to the phone held g_sess_mu. Logged from 50 ms on, so that a glitch line can
+ * be compared with it: the first 40, then every 50th, with the count and the longest so far. */
+#define SEND_SLOW_MS 50.0
+static void note_send_time(const char *what, double ms)
+{
+	static unsigned long slow;
+	static double worst;	/* both only under slow_mu */
+	static pthread_mutex_t slow_mu = PTHREAD_MUTEX_INITIALIZER;
+	if (ms < SEND_SLOW_MS) return;
+	pthread_mutex_lock(&slow_mu);
+	unsigned long n = ++slow;
+	if (ms > worst) worst = ms;
+	double w = worst;
+	pthread_mutex_unlock(&slow_mu);
+	if (n <= 40 || n % 50 == 0) L("slow send: %s took %.0f ms (#%lu, longest %.0f ms)", what, ms, n, w);
 }
 
 /* bridge -> phone */
@@ -2106,12 +2126,16 @@ static void *tun_down_thread(void *arg)
 		void *d = mk(NULL, buf, n);
 		int32_t st = -1;
 		int had_session = 0;
+		double took = 0;
 		pthread_mutex_lock(&g_sess_mu);
 		if (g_session) {
 			had_session = 1;
+			double t0 = mono_ms();
 			st = d ? send(g_session, d, NULL, NULL) : -1;
+			took = mono_ms() - t0;
 		}
 		pthread_mutex_unlock(&g_sess_mu);
+		note_send_time("SendiAPMessage", took);
 		if (d) rel(d);
 		if (!had_session) {
 			L("tunnel: %u bytes from the bridge with no session - dropped", n);
@@ -2124,13 +2148,19 @@ static void *tun_down_thread(void *arg)
 	}
 }
 
+/* Under g_tun_mu. Without the FIFOs (the bridge makes them) it is tried again, at most every 2 s. */
 static void tun_open(void)
 {
+	static double tried_ms;
+	static int told;
+	double now = mono_ms();
+	if (tried_ms > 0 && now - tried_ms < 2000.0) return;
+	tried_ms = now;
 	int up = open(TUN_UP, O_RDWR | O_NONBLOCK | O_CLOEXEC), down = up >= 0 ? open(TUN_DOWN, O_RDWR | O_CLOEXEC) : -1;
 	pthread_t t;
 	if (up < 0 || down < 0) {
 		if (up >= 0) close(up);
-		L("tunnel: no FIFOs at %s - iAP2 inside the session off", TUN_UP);
+		if (!told++) L("tunnel: no FIFOs at %s (errno %d) - iAP2 inside the session off until they are there", TUN_UP, errno);
 		return;
 	}
 	if (pthread_create(&t, NULL, tun_down_thread, (void *)(intptr_t)down) != 0) {
@@ -2146,8 +2176,16 @@ static void tun_open(void)
 /* phone/session -> bridge; never blocks the AirPlay thread for long */
 static int tun_send(uint8_t kind, const void *data, uint32_t n)
 {
-	pthread_once(&g_tun_once, tun_open);
-	if (g_tun_up < 0) return -1;
+	pthread_mutex_lock(&g_tun_mu);
+	if (g_tun_up < 0) {
+		static const unsigned char start_rec[5] = {1, 0, 0, 0, 0};
+		tun_open();
+		/* opened in the middle of a session: the bridge has not seen its start */
+		if (g_tun_up >= 0 && kind == 2) (void)!write(g_tun_up, start_rec, sizeof start_rec);
+	}
+	int have = g_tun_up >= 0;
+	pthread_mutex_unlock(&g_tun_mu);
+	if (!have) return -1;
 	unsigned char h[5] = {kind, (unsigned char)(n >> 24), (unsigned char)(n >> 16), (unsigned char)(n >> 8), (unsigned char)n};
 	const unsigned char *parts[2] = {h, data};
 	size_t lens[2] = {5, n};
@@ -2269,7 +2307,7 @@ static int session_command(void *session, const void *cmd, const void *params, c
 		corners_cfg(&cm_now, NULL, NULL);
 		pthread_mutex_lock(&g_sess_mu);
 		g_session = session;
-		g_session_wireless = 1;
+		__atomic_store_n(&g_session_wireless, 1, __ATOMIC_RELEASE);
 		g_torn_session = NULL;
 		if (g_setup_session != session || g_setup_start_ms <= 0.0) {
 			g_setup_session = session;
@@ -2298,7 +2336,7 @@ static int session_command(void *session, const void *cmd, const void *params, c
 		torn = 1;
 	} else if (!g_session) {
 		g_session = session;
-		g_session_wireless = 1;
+		__atomic_store_n(&g_session_wireless, 1, __ATOMIC_RELEASE);
 	}
 	pthread_mutex_unlock(&g_sess_mu);
 	if (torn) return 0;
@@ -2344,7 +2382,7 @@ static void end_tracked_session(void *session, const char *why)
 	pthread_mutex_lock(&g_sess_mu);
 	if (session && session == g_session) {
 		g_session = NULL;
-		g_session_wireless = 0;
+		__atomic_store_n(&g_session_wireless, 0, __ATOMIC_RELEASE);
 		if (!is_finalize) g_torn_session = session;
 		ended = 1;
 	}
@@ -3920,7 +3958,7 @@ EXPORT int32_t AirPlayReceiverSessionSetup(void *session, const void *request, v
 			if (g_session && session && g_session != session) {
 				g_torn_session = g_session;
 				g_session = NULL;
-				g_session_wireless = 0;
+				__atomic_store_n(&g_session_wireless, 0, __ATOMIC_RELEASE);
 			}
 			if (session && g_torn_session == session) {
 				g_torn_session = NULL;
@@ -4169,7 +4207,13 @@ static int pipe_up(Conv *c)
 		 c->dst.rate, c->dst.channels);
 	void *err = NULL, *dec = NULL, *sinkpad = NULL, *caps = NULL, *seg = NULL;
 	c->pipe = G.parse_launch(desc, &err);
-	if (!c->pipe || err) { L("gst: parse_launch failed (%s)", err ? "error" : "null"); goto fail; }
+	if (!c->pipe || err) {
+		struct { uint32_t domain; int code; char *message; } *ge = err;	/* GError */
+		L("gst: parse_launch failed (%s)", ge && ge->message ? ge->message : "no reason given");
+		void (*efree)(void *) = (void (*)(void *))dlsym(RTLD_DEFAULT, "g_error_free");
+		if (err && efree) efree(err);
+		goto fail;
+	}
 	dec = G.bin_get_by_name(c->pipe, "d");
 	c->sink = G.bin_get_by_name(c->pipe, "k");
 	sinkpad = dec ? G.element_get_static_pad(dec, "sink") : NULL;
@@ -6051,12 +6095,16 @@ static void poll_vehicle_gui_theme(void)
 	if (!sess_set_night) return;
 	int sent = 0;
 	int32_t st = -1;
+	double took = 0;
 	pthread_mutex_lock(&g_sess_mu);
 	if (g_session != NULL) {
+		double t0 = mono_ms();
 		st = sess_set_night(g_session, (uint8_t)(want ? 1 : 0), NULL, NULL);
+		took = mono_ms() - t0;
 		sent = 1;
 	}
 	pthread_mutex_unlock(&g_sess_mu);
+	note_send_time("SetNightMode", took);
 	if (sent && st == 0) {
 		__atomic_store_n(&g_cp_applied_night, want, __ATOMIC_RELEASE);
 		L("theme: live vehicle GUI transition -> %s (AirPlayReceiverSessionSetNightMode=0)",
@@ -6190,12 +6238,11 @@ __attribute__((constructor)) static void hello(void)
 	aaw_init(exe);
 }
 
+/* Called from snd_pcm_delay on the audio thread, so without g_sess_mu: tun_down_thread and
+ * poll_vehicle_gui_theme hold that lock while libAirPlay sends to the phone. */
 int cpaac_carplay_session_active(void)
 {
-	pthread_mutex_lock(&g_sess_mu);
-	int active = (g_session != NULL && g_session_wireless);
-	pthread_mutex_unlock(&g_sess_mu);
-	return active;
+	return __atomic_load_n(&g_session_wireless, __ATOMIC_ACQUIRE);
 }
 
 int cpaac_teardown_wireless_session(void)
@@ -6207,7 +6254,7 @@ int cpaac_teardown_wireless_session(void)
 	if (sess != NULL && sess_is_wl) {
 		g_torn_session = sess;
 		g_session = NULL;
-		g_session_wireless = 0;
+		__atomic_store_n(&g_session_wireless, 0, __ATOMIC_RELEASE);
 		cleared_wl = 1;
 	}
 	pthread_mutex_unlock(&g_sess_mu);
@@ -6288,7 +6335,7 @@ int cpaac_teardown_wireless_session(void)
 	if (g_session != NULL && g_session_wireless) {
 		g_torn_session = g_session;
 		g_session = NULL;
-		g_session_wireless = 0;
+		__atomic_store_n(&g_session_wireless, 0, __ATOMIC_RELEASE);
 		forced_clear = 1;
 	}
 	pthread_mutex_unlock(&g_sess_mu);
