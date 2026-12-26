@@ -4,6 +4,25 @@ All notable updates to **`addioCable`** (Wireless Apple CarPlay & Wireless Andro
 
 ---
 
+## v1.2.52 — 2026-12-26 — Non-Bluelink IONIQ 6 `can0` 12V Battery Fallback (`%`) & Bundled `IONIQ Tools v2.8.26` (`ioniqApp#28`)
+
+- **Adds `can0` 12V auxiliary battery fallback (`0x410` `ICU_BS2SoC` `%`) for non-Bluelink IONIQ 6 trims (`ioniqApp#28`, reported with CAN captures by `@formalistanbul`):**
+  - On non-Bluelink regional IONIQ 6 trims (such as Turkey) where `can1` is unwired (`0` RX packets) and MICOM zeroes `0x09425502` byte 1 (`12V` voltage) on `can0`, `iap2bt` now listens for `0x410` (`ICU_BS2SoC`, the 11-bit 12V auxiliary battery `%` frame decoded by `AppHomeScreen::onCAN_data_received3DHigh` on `260820`) on raw SocketCAN `can0` and exports `/run/iap2bt/ev-12v-soc` (alongside a `0x0BC2FA02` byte 6 voltage fallback if non-zero) so the Split-Screen EV Dashboard displays live `12V` charge (`%`) instead of `--`.
+  - Cars with `can1` active continue displaying live `12V` voltage in `V` (`0x09425502` byte 1) unchanged.
+- **Bundles [`IONIQ Tools v2.8.26`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.26) in all `IONIQ-AIO-USB-*.zip` All-in-One packages (`ioniqApp#28`):**
+  - Decodes `AppHomeModel::slotICU_BS2SoC(int)` directly from DLT + `/run/iap2bt/ev-12v-soc`, and adds a built-in privacy-redacted **Raw SocketCAN ID Inventory** (`ioniq-autoheat candump`) to **CAN Bus Logger** and **Export Logs to USB** (no external `candump` binary needed).
+
+<details>
+<summary>Technical details</summary>
+
+- **Raw SocketCAN `can0` `0x410` (`ICU_BS2SoC`) & `0x0BC2_FA02` byte 6 fallback (`third_party/ioniq5-mods/iap2-bridge/src/ev.rs`, `ioniqApp#28`):**
+  - Adds `0x410` to `can_filter_ids()` on non-2D vehicles, decodes `0x410` `data[2]` (`1..=100 %`) inside `AuxPower::apply_can_frame()` for both IONIQ 5 and IONIQ 6 (`3DHigh`) without emitting redundant CarPlay `0xA101` vehicle-status updates, exports `/run/iap2bt/ev-12v-soc` (`TMP_12V_SOC_FILE`), and accepts non-zero `0x0BC2_FA02` `data[6]` (`60..=160` -> `6.0..16.0 V`) whenever `0x0942_5502` `data[1]` has not been seen (`!aux_v_from_ldc`).
+- **Bundled `IONIQ Tools v2.8.26` (`.github/workflows/release.yml`, `ioniqApp#28`):**
+  - Bumps `IONIQAPP_REF` to `3b14d4ab09cc2a96665a67b0dc0100a44ffeaaba` (`v2.8.26`).
+</details>
+
+---
+
 ## v1.2.51 — 2026-12-26 — Fix `IONIQ Control` Showing "Service Offline" / Blank Switch States (`ioniqApp#20`, `ioniqApp#29`) via Bundled `IONIQ Tools v2.8.25`
 
 - **Bundles [`IONIQ Tools v2.8.25`](https://github.com/LocalPaperAI/ioniqApp/releases/tag/v2.8.25) in all `IONIQ-AIO-USB-*.zip` All-in-One packages (`ioniqApp#20`, `ioniqApp#29`, reported with screenshots and logs by `@blfarkas` and `@laserranger3000`):**

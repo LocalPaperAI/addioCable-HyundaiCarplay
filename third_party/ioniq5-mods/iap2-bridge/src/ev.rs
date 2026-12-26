@@ -57,6 +57,10 @@ const TMP_SOC_FILE: &str = "/run/iap2bt/ev-soc";
 /// 12 V battery voltage for the IONIQ Tools split panel, only there while the CAN bus is live.
 #[cfg(target_os = "linux")]
 const TMP_12V_FILE: &str = "/run/iap2bt/ev-12v";
+/// 12 V auxiliary battery SoC (%) from `0x410` (`ICU_BS2SoC`), used on trims where `can1` is unwired
+/// and `0x0942_5502` byte 1 is zeroed on `can0`.
+#[cfg(target_os = "linux")]
+const TMP_12V_SOC_FILE: &str = "/run/iap2bt/ev-12v-soc";
 /// Warmest part of the battery for the same panel.
 #[cfg(target_os = "linux")]
 const TMP_TEMP_MAX_FILE: &str = "/run/iap2bt/ev-temp-max";
@@ -979,8 +983,11 @@ pub struct EvTelemetry {
     pub battery_temp_c: Option<f32>,
     /// Warmest part of the battery (IONIQ 6), only for the IONIQ Tools panel
     pub battery_temp_max_c: Option<f32>,
-    /// Voltage of the 12 V system at the DC/DC converter, from `0x0942_5502` byte 1.
+    /// Voltage of the 12 V system at the DC/DC converter (`0x0942_5502` byte 1, or `0x0BC2_FA02` byte 6 fallback).
     pub aux_battery_v: Option<f64>,
+    pub aux_v_from_ldc: bool,
+    /// 12 V auxiliary battery SoC (`%`) from `0x410` (`ICU_BS2SoC` byte 2), fallback when `can1` voltage is absent.
+    pub aux_battery_soc_pct: Option<u8>,
     pub bms_energy_wh: Option<u32>,
     pub learned_capacity_wh: Option<u32>,
     /// Hysteresis-stabilized 500 Wh-quantised usable pack capacity (`#57`), preventing `0.5%` SoC vs
@@ -1023,12 +1030,19 @@ impl AuxPower {
             0x0240_9002 => 0x092,
             0x0942_5502 => 0x257,
             0x0942_5A03 => 0x25D,
+            // 0x410 (ICU_BS2SoC, 12 V aux battery SoC %) uses its 11-bit ID on both IONIQ 5 and IONIQ 6 (3DHigh)
+            0x410 => 0x410,
             // 11-bit frames, only checked on the IONIQ 5
             id if tel.is_ioniq5 => id,
             _ => return false,
         };
-        let before = (tel.aux_w, tel.battery_heater_w, tel.hvac_on);
+        let before = (tel.aux_w, tel.battery_heater_w, tel.hvac_on, tel.aux_battery_soc_pct);
         match id {
+            // 12 V auxiliary battery SoC % (`AppHomeScreen::onCAN_data_received3DHigh` `0x410` -> `slotICU_BS2SoC`)
+            0x410 if data.len() >= 3 && (1..=100).contains(&data[2]) => {
+                tel.aux_battery_soc_pct = Some(data[2]);
+                return before != (tel.aux_w, tel.battery_heater_w, tel.hvac_on, tel.aux_battery_soc_pct);
+            }
             // whole climate system (compressor, PTC, blower), 20 W steps
             0x092 if data.len() >= 8 => {
                 let w = (u32::from(data[4] >> 4) | u32::from(data[5] & 0x3F) << 4) * 20;
@@ -1057,7 +1071,7 @@ impl AuxPower {
                 let mean = match self.mean {
                     None => w,
                     Some((_, at)) if now.duration_since(at) < Duration::from_secs(1) => {
-                        return before != (tel.aux_w, tel.battery_heater_w, tel.hvac_on);
+                        return before != (tel.aux_w, tel.battery_heater_w, tel.hvac_on, tel.aux_battery_soc_pct);
                     }
                     Some((mean, at)) => {
                         let dt = now.duration_since(at).as_secs_f64();
@@ -1075,7 +1089,7 @@ impl AuxPower {
                 tel.aux_w = None;
             }
         }
-        before != (tel.aux_w, tel.battery_heater_w, tel.hvac_on)
+        before != (tel.aux_w, tel.battery_heater_w, tel.hvac_on, tel.aux_battery_soc_pct)
     }
 }
 
@@ -1139,6 +1153,7 @@ impl EvTelemetry {
             || self.battery_temp_c.is_some()
             || self.battery_temp_max_c.is_some()
             || self.aux_battery_v.is_some()
+            || self.aux_battery_soc_pct.is_some()
             || self.hvac_on.is_some()
             || self.aux_w.is_some()
             || self.battery_heater_w > 0;
@@ -1147,6 +1162,8 @@ impl EvTelemetry {
         self.battery_temp_c = None;
         self.battery_temp_max_c = None;
         self.aux_battery_v = None;
+        self.aux_v_from_ldc = false;
+        self.aux_battery_soc_pct = None;
         self.hvac_on = None;
         self.hvac_run_field = None;
         self.hvac_blower = None;
@@ -1261,6 +1278,9 @@ impl EvTelemetry {
                             if id == 0x0BC2_FA02 && data[..2] != [0, 0] && (-40..=85).contains(&max) {
                                 self.battery_temp_max_c = Some(f32::from(max));
                             }
+                            if id == 0x0BC2_FA02 && !self.aux_v_from_ldc && (60..=160).contains(&data[6]) {
+                                self.aux_battery_v = Some(f64::from(data[6]) / 10.0);
+                            }
                         }
                         self.refresh_learned_capacity();
                     }
@@ -1280,6 +1300,7 @@ impl EvTelemetry {
                 0x0942_5502 if data.len() >= 8 => {
                     if (60..=160).contains(&data[1]) {
                         self.aux_battery_v = Some(f64::from(data[1]) / 10.0);
+                        self.aux_v_from_ldc = true;
                     }
                 }
                 0x0C83_2001 if data.len() >= 8 => {
@@ -1640,7 +1661,7 @@ fn can_filter_ids(is_2d: bool, hud_prof: crate::hud::Profile) -> Vec<u32> {
         ids.extend_from_slice(&[0x55D, 0x56A, 0x5AE]);
     }
     if !is_2d {
-        ids.extend_from_slice(&[0x2FC, 0x2B7, 0x226, 0x2B6, 0x326, 0x25C, 0x31C, 0x092, 0x257, 0x25D, 0x057, 0x0140_5502]);
+        ids.extend_from_slice(&[0x2FC, 0x2B7, 0x226, 0x2B6, 0x326, 0x25C, 0x31C, 0x092, 0x257, 0x25D, 0x057, 0x410, 0x0140_5502]);
         ids.extend_from_slice(&[0x0240_9002, 0x0942_5A03, 0x0C43_1A02, 0x0541_5002]);
     }
     ids
@@ -1984,6 +2005,7 @@ pub async fn follow_live(
                                         heater_seen |= tel.battery_heater_w > 0;
                                         for (file, value) in [
                                             (TMP_12V_FILE, tel.aux_battery_v),
+                                            (TMP_12V_SOC_FILE, tel.aux_battery_soc_pct.map(f64::from)),
                                             (TMP_TEMP_MAX_FILE, tel.battery_temp_max_c.map(f64::from)),
                                             (TMP_HEATER_FILE, heater_seen.then(|| f64::from(tel.battery_heater_w))),
                                         ] {
@@ -2556,6 +2578,26 @@ mod tests {
         }
         assert!(tel.forget_live_climate());
         assert_eq!((tel.battery_temp_c, tel.aux_battery_v), (None, None));
+
+        // Non-Bluelink can0 fallback (#28): 0x410 (ICU_BS2SoC) works on IONIQ 6 (is_ioniq5=false)
+        // via AuxPower without pushing redundant CarPlay 0xA101 updates, and 0x0BC2_FA02 byte 6
+        // provides a 12 V voltage fallback only until 0x0942_5502 byte 1 is seen.
+        let mut aux = AuxPower::default();
+        let now = Instant::now();
+        assert!(aux.apply_can_frame(&mut tel, 0x8000_0410, &[0, 0, 86, 0, 0, 0, 0, 0], now));
+        assert_eq!(tel.aux_battery_soc_pct, Some(86));
+        assert!(!aux.apply_can_frame(&mut tel, 0x8000_0410, &[0, 0, 86, 0, 0, 0, 0, 0], now));
+        assert!(!aux.apply_can_frame(&mut tel, 0x8000_0410, &[0, 0, 0xFF, 0, 0, 0, 0, 0], now));
+        assert_eq!(tel.aux_battery_soc_pct, Some(86));
+        assert!(tel.apply_can_frame(false, false, 0x8BC2_FA02, &[0, 0, 0x10, 0, 0, 0, 0x8A, 0xA0]));
+        assert_eq!(tel.aux_battery_v, Some(13.8));
+        assert!(tel.apply_can_frame(false, false, 0x8942_5502, &[0, 0x90, 0, 0x20, 0, 0, 0, 0]));
+        assert_eq!(tel.aux_battery_v, Some(14.4));
+        // Once LDC 0x0942_5502 byte 1 is active, 0x0BC2_FA02 byte 6 does not overwrite it
+        tel.apply_can_frame(false, false, 0x8BC2_FA02, &[0, 0, 0x10, 0, 0, 0, 0x8A, 0xA0]);
+        assert_eq!(tel.aux_battery_v, Some(14.4));
+        assert!(tel.forget_live_climate());
+        assert_eq!((tel.aux_battery_v, tel.aux_battery_soc_pct, tel.aux_v_from_ldc), (None, None, false));
     }
 
     #[test]
