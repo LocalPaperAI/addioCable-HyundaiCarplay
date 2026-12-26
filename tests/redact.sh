@@ -31,6 +31,9 @@ backtrace ip=0x7f1234567890 sp=0x7fff12345678 bt_mac=0xAABBCCDDEEFF Device ID is
 [[BSA][btm_acl.c:510] btm_acl_removed: ACL Removed - RemBdAddr: a1b2c3d4e5f6]
 bd_addr=0xA1B2C3D4E5F6 BdAddr a1b2c3d4e5f6
 ap_vendor_elements=6b03000a01dd2200a040000200210606aabbccddeeff0706112233445566
+    inet6 fe80::1234:56ff:fe78:9abc/64 scope link tentative
+link-local: fe80::a34:5ff:fe08:c%wlan0 peer [fe80::aaaa:bbbb:cccc:dddd]:7000
+  1: 000080FE00000000FF563412BC9A78FE:1B58 000080FE00000000FF563412BC9A78FE:C001 01
 uuid 669A0C20-0008-F4BD-E611-CB52007AE14D BdAddr: a1b2c3d4e5f60718 build_001_260812221718/x
 LOG
 cp "$om/iap2bt.log" "$om/history/prev-1/last-session/iap2bt.log"
@@ -58,6 +61,10 @@ grep -q 'bt_mac=0xAABBCCxxxxFF Device ID is 0x112233xxxx66' "$tmp/out"
 grep -q 'ACL Removed - RemBdAddr: a1b2c3xxxxf6\]$' "$tmp/out"
 grep -q '^bd_addr=0xA1B2C3xxxxF6 BdAddr a1b2c3xxxxf6$' "$tmp/out"
 grep -q 'E611-CB52007AE14D BdAddr: a1b2c3d4e5f60718 build_001_260812221718/x$' "$tmp/out"
+# An IPv6 link-local address made from the MAC gives the whole MAC away; other addresses stay.
+grep -q 'inet6 fe80::1234:56ff:fexx:xxxx/64 scope link tentative$' "$tmp/out"
+grep -q '^link-local: fe80::a34:5ff:fexx:xxxx%wlan0 peer \[fe80::aaaa:bbbb:cccc:dddd\]:7000$' "$tmp/out"
+grep -q '^  1: 000080FE00000000xxxxxxxxxxxxxxxx:1B58 000080FE00000000xxxxxxxxxxxxxxxx:C001 01$' "$tmp/out"
 [ "$(wc -l < "$tmp/out")" -eq "$(wc -l < "$om/iap2bt.log")" ]
 
 # flight-box: every file on the stick is filtered, and raw packet captures stay in the car.

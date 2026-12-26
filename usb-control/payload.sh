@@ -354,15 +354,23 @@ fi
 
 # ---- Log & diagnostics collection (no reboot) ----------------------------------------------
 if ( has_marker collect || has_marker logs || has_marker collect-keep ) && ! has_marker deploy && ! has_marker deploy-all; then
-	_collector=""
+	_collector=""; _collect_bad=0
 	if [ -f "$usb_root/scripts/collect_logs.sh" ]; then
 		_collector="$usb_root/scripts/collect_logs.sh"
-		COLLECT_DEFER_POPUP=1 sh "$_collector" "$usb_root"
-		log "collect: ran usb scripts/collect_logs.sh (bugreport + archive + LOGS-READY.txt)"
+		if COLLECT_DEFER_POPUP=1 sh "$_collector" "$usb_root"; then
+			log "collect: ran usb scripts/collect_logs.sh (bugreport + archive + LOGS-READY.txt)"
+		else
+			_collect_bad=1
+			log "collect: FAILED - no report written (is the stick full, or was it removed?)"
+		fi
 	elif [ -f /rw_data/om/iap2/collect_logs.sh ]; then
 		_collector="/rw_data/om/iap2/collect_logs.sh"
-		COLLECT_DEFER_POPUP=1 sh "$_collector" "$usb_root"
-		log "collect: ran /rw_data/om/iap2/collect_logs.sh (bugreport + archive + LOGS-READY.txt)"
+		if COLLECT_DEFER_POPUP=1 sh "$_collector" "$usb_root"; then
+			log "collect: ran /rw_data/om/iap2/collect_logs.sh (bugreport + archive + LOGS-READY.txt)"
+		else
+			_collect_bad=1
+			log "collect: FAILED - no report written (is the stick full, or was it removed?)"
+		fi
 	else
 		if [ -d "$usb_root/collected" ]; then
 			rm -rf "$usb_root/collected-prev"
@@ -429,7 +437,9 @@ if ( has_marker collect || has_marker logs || has_marker collect-keep ) && ! has
 			echo "-- /run/iap2bt/aa.env (redacted) --"; [ -f /run/iap2bt/aa.env ] && sed 's/^psk=.*/psk=<redacted>/' /run/iap2bt/aa.env 2>&1 || echo "absent"
 		} > "$usb_root/diag/system.txt" 2>&1
 	fi
-	if has_marker collect-keep; then
+	if [ "$_collect_bad" = 1 ]; then
+		log "collect stays armed for the next insert"
+	elif has_marker collect-keep; then
 		log "collect done (collect-keep stays armed for the next insert)"
 	else
 		consume_marker collect
@@ -437,7 +447,7 @@ if ( has_marker collect || has_marker logs || has_marker collect-keep ) && ! has
 		log "collect done (no reboot)"
 	fi
 	usb_fsync "$usb_root/addioCable-bugreport.txt" "$usb_root/addioCable-logs.tar.gz" "$usb_root/LOGS-READY.txt" "$usb_root/CONTROL.log" "$usb_root/collect.done" "$usb_root/logs.done" "$usb_root/diag/system.txt" "$usb_root/collected" "$usb_root/diag" "$usb_root"
-	if [ -n "$_collector" ]; then
+	if [ -n "$_collector" ] && [ "$_collect_bad" = 0 ]; then
 		sh "$_collector" --popup-only "$usb_root" >/dev/null 2>&1 || true
 	fi
 	if has_marker deploy || has_marker deploy-all; then

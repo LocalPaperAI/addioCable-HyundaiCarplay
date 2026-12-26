@@ -176,7 +176,32 @@ redact_stream() {
 		}
 		return out str
 	}
+	# An IPv6 address made from the MAC holds all of it: fe80::1234:56ff:fe78:9abc is 10:34:56:78:9a:bc.
+	# /proc/net/tcp6 writes a link-local address as 000080FE00000000 and 16 more digits.
+	function mask_eui64(str,    out, m, k) {
+		out = ""
+		while (match(str, /[0-9A-Fa-f]+:[0-9A-Fa-f]*[Ff][Ff]:[Ff][Ee][0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f]+/)) {
+			k = RSTART
+			m = substr(str, k, RLENGTH)
+			out = out substr(str, 1, k - 1)
+			str = substr(str, k + RLENGTH)
+			sub(/:[Ff][Ee][0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f]+$/, ":fexx:xxxx", m)
+			out = out m
+		}
+		str = out str
+		out = ""
+		while ((k = index(str, "000080FE00000000")) > 0) {
+			out = out substr(str, 1, k + 15)
+			str = substr(str, k + 16)
+			if (match(str, /^[0-9A-F]+/) && RLENGTH == 16) {
+				out = out "xxxxxxxxxxxxxxxx"
+				str = substr(str, 17)
+			}
+		}
+		return out str
+	}
 	function mask_macs(str) {
+		str = mask_eui64(str)
 		str = mask_sep_macs(str, mac_re, ":")
 		str = mask_sep_macs(str, mac_us_re, "_")
 		str = mask_sep_macs(str, mac_hy_re, "-")
@@ -467,6 +492,8 @@ trap 'rm -rf "$STAGE"' EXIT
 trap 'kill $_job_pids 2>/dev/null; rm -rf "$STAGE" 2>/dev/null; exit 130' INT
 trap 'kill $_job_pids 2>/dev/null; rm -rf "$STAGE" 2>/dev/null; exit 143' TERM
 mkdir -p "$STAGE/logs" || exit 1
+REPORT_TMP="$USB/.addioCable-bugreport.tmp"; ARCHIVE_TMP="$USB/.addioCable-logs.tmp"
+rm -f "$USB/LOGS-READY.txt" "$REPORT_TMP" "$ARCHIVE_TMP" 2>/dev/null
 
 # The filter is the slow part and runs on one core per file: redact_bg starts it in the background
 # and leaves a core to CarPlay. redact_wait must follow before anything reads the results.
@@ -647,7 +674,7 @@ redact_file() {
 
 	echo "== SocketCAN & EV SoC =="
 	command -v ip >/dev/null 2>&1 && { ip -details link show can0 2>&1 || true; ip -details link show can1 2>&1 || true; }
-	[ -f "$RUN_DIR/ev-soc" ] && { echo "-- ev-soc --"; cat "$RUN_DIR/ev-soc" 2>/dev/null; }
+	[ -f "$RW_OM/ev-soc" ] && { echo "-- ev-soc --"; cat "$RW_OM/ev-soc" 2>/dev/null; }
 	[ -f "$RW_OM/ev-soh" ] && { echo "-- ev-soh --"; cat "$RW_OM/ev-soh" 2>/dev/null; }
 	for _vsb in "$USB/iap2/iap2vs" "$RW_OM/b/iap2vs" "$RW_OM/iap2/iap2vs"; do
 		[ -f "$_vsb" ] || continue
@@ -713,6 +740,12 @@ redact_bg "/tmp/flight_watch/dbus-events.log" "$STAGE/logs/flight-dbus-events.lo
 for _h in 1 2 3; do
 	for _hf in "$RW_OM/history/prev-$_h"/*; do
 		[ -f "$_hf" ] && redact_bg "$_hf" "$STAGE/logs/prev-$_h-${_hf##*/}" 262144
+	done
+	# What the flight recorder saved of the drive before that boot (shim log, telemetry, CPU): these live in
+	# RAM, so this is the only copy. Files that are in prev-N as well are left out.
+	for _hf in "$RW_OM/history/prev-$_h/last-session"/*; do
+		[ -f "$_hf" ] && [ ! -f "$RW_OM/history/prev-$_h/${_hf##*/}" ] &&
+			redact_bg "$_hf" "$STAGE/logs/prev-$_h-session-${_hf##*/}" 131072
 	done
 done
 for _cf in "$RW_OM/iap2/boot-ap.conf" "$RW_OM/iap2/boot.conf"; do
@@ -844,10 +877,20 @@ EOF
 	append_section "dlt-projection-bt-wifi.txt" "$STAGE/logs/dlt-projection-bt-wifi.txt" 49152
 	append_section "dlt-cluster-tbt-can.txt" "$STAGE/logs/dlt-cluster-tbt-can.txt" 32768
 	append_section "kernel-and-crashes.txt" "$STAGE/logs/kernel-and-crashes.txt" 40960
-} > "$USB/addioCable-bugreport.txt"
+	echo "===== end of report ====="
+} > "$REPORT_TMP"
 
 # ---- 6. Build addioCable-logs.tar.gz -------------------------------------------------------
-tar -czf "$USB/addioCable-logs.tar.gz" -C "$STAGE" . 2>/dev/null || true
+# Both get their real name only once complete. Without them (stick full or pulled out) there is no "ready"
+# note and no popup that says so; a report from before stays.
+if ! tar -czf "$ARCHIVE_TMP" -C "$STAGE" . 2>/dev/null ||
+	! tail -n 1 "$REPORT_TMP" 2>/dev/null | grep -q '^===== end of report =====$' ||
+	! mv -f "$REPORT_TMP" "$USB/addioCable-bugreport.txt" ||
+	! mv -f "$ARCHIVE_TMP" "$USB/addioCable-logs.tar.gz"; then
+	rm -f "$REPORT_TMP" "$ARCHIVE_TMP" 2>/dev/null
+	echo "collect: could not write the report to $USB (stick full or removed?)" >&2
+	exit 1
+fi
 
 # ---- 7. Populate USB/collected/ and USB/diag/system.txt with REDACTED copies ---------------
 if [ -d "$USB/collected" ]; then
