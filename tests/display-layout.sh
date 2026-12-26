@@ -304,6 +304,6 @@ int main(void)
 }
 EOF
 
-"$CC" -std=gnu11 -Wall -Wextra -Wno-unused-function -Wno-unused-but-set-variable -I "$TMP" -o "$TMP/test_layout" "$TMP/test_layout.c" -ldl
+"$CC" -std=gnu11 -Wall -Wextra -Wno-unused-function -Wno-unused-but-set-variable -rdynamic -I "$TMP" -o "$TMP/test_layout" "$TMP/test_layout.c" -ldl
 "$TMP/test_layout"
 echo "display-layout: ok (16 display/mode/corner configurations verified)"
