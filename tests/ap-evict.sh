@@ -9,7 +9,7 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/proc/3997" "$tmp/proc/5161" "$tmp/usb-wifi"
 printf 'wpa_supplicant\0-u\0-e\0/rw_data/wifi/entropy.bin\0' > "$tmp/proc/3997/cmdline"
 printf '/usr/sbin/wpa_supplicant\0-B\0-i\0wlan0\0-c\0/run/iap2bt/5g-wpa_ap.conf\0' > "$tmp/proc/5161/cmdline"
-awk '/^sta_pids\(\)/ {print} /^evict_oem_wifi\(\)\{/ {f=1} f {print} f && /^\}/ {f=0}' \
+awk '/^sta_pids\(\)/ {print} /^(evict_oem_wifi|oem_wifi_stop)\(\)\{/ {f=1} f {print} f && /^\}/ {f=0}' \
     templates/iap2_bridge.sh.in | sed "s|/proc/|$tmp/proc/|g" > "$tmp/fns.sh"
 grep -q '^evict_oem_wifi' "$tmp/fns.sh"
 cat > "$tmp/run.sh" <<EOF
