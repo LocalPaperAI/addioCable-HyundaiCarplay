@@ -92,6 +92,17 @@ usb_fsync() {
 	"$BB" sync 2>/dev/null || sync 2>/dev/null || true
 }
 log() { echo "$(date 2>/dev/null) $*" >> "$usb_root/CONTROL.log"; "$BB" sync 2>/dev/null || sync; }
+# Copy a library that a running program can have loaded: micommanager keeps the cluster filter's two files mapped, also
+# after umount -l, and writing into a mapped file can crash it. Same content: left alone. Else a new file takes its place.
+stage_lib() {
+	cmp -s "$1" "$2" 2>/dev/null && return 0
+	if cp "$1" "$2.new" && chmod 755 "$2.new"; then
+		chsmack -a '_' "$2.new" 2>/dev/null
+		mv -f "$2.new" "$2" && return 0
+	fi
+	rm -f "$2.new"
+	return 1
+}
 reboot_hu() {
 	if [ "${MARKER_RO:-0}" = "1" ]; then
 		log "reboot_hu: skipped because USB stick is read-only (MARKER_RO=1) - remove stick and reboot manually"
@@ -1358,8 +1369,8 @@ if ( has_marker deploy || has_marker deploy-all ) && [ -d "$usb_root/iap2" ]; th
 		rm -f /etc/systemd/system/multi-user.target.wants/om-hudshim-early.service /etc/systemd/system/om-hudshim-early.service
 		if [ ! -f /rw_data/om/iap2/nohudshim ] && [ -f "$usb_root/iap2/om-hudshim-early.service" ] && [ -f /rw_data/om/iap2/libhudshim.so ]; then
 			grep -q ' /usr/lib/libdlt.so.2.17.0 ' /proc/mounts 2>/dev/null && umount -l /usr/lib/libdlt.so.2.17.0 2>/dev/null || true
-			if mkdir -p /rw_data/om/mm && cp /usr/lib/libdlt.so.2.17.0 /rw_data/om/mm/libdlt.real.so && \
-			   cp /rw_data/om/iap2/libhudshim.so /rw_data/om/mm/libhudshim.so && \
+			if mkdir -p /rw_data/om/mm && stage_lib /usr/lib/libdlt.so.2.17.0 /rw_data/om/mm/libdlt.real.so && \
+			   stage_lib /rw_data/om/iap2/libhudshim.so /rw_data/om/mm/libhudshim.so && \
 			   cp "$usb_root/iap2/om-hudshim-early.service" /etc/systemd/system/om-hudshim-early.service && \
 			   ln -sf ../om-hudshim-early.service /etc/systemd/system/multi-user.target.wants/om-hudshim-early.service; then
 				chmod 755 /rw_data/om/mm /rw_data/om/mm/libdlt.real.so /rw_data/om/mm/libhudshim.so
@@ -1437,8 +1448,8 @@ if [ -f "$usb_root/hudshim-on" ]; then
 		grep -q ' /usr/lib/libdlt.so.2.17.0 ' /proc/mounts 2>/dev/null && umount -l /usr/lib/libdlt.so.2.17.0 2>/dev/null || true
 		mount -o remount,rw / 2>/dev/null || true
 		if mkdir -p /rw_data/om/mm /etc/systemd/system/multi-user.target.wants && \
-		   cp /usr/lib/libdlt.so.2.17.0 /rw_data/om/mm/libdlt.real.so && \
-		   cp /rw_data/om/iap2/libhudshim.so /rw_data/om/mm/libhudshim.so && \
+		   stage_lib /usr/lib/libdlt.so.2.17.0 /rw_data/om/mm/libdlt.real.so && \
+		   stage_lib /rw_data/om/iap2/libhudshim.so /rw_data/om/mm/libhudshim.so && \
 		   cp "$usb_root/iap2/om-hudshim-early.service" /etc/systemd/system/om-hudshim-early.service && \
 		   ln -sf ../om-hudshim-early.service /etc/systemd/system/multi-user.target.wants/om-hudshim-early.service; then
 			chmod 755 /rw_data/om/mm /rw_data/om/mm/libdlt.real.so /rw_data/om/mm/libhudshim.so
