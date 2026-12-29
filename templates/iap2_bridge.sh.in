@@ -1179,6 +1179,19 @@ usb_conf_sync(){
   stop_bridge; sleep 1; start_iap2bt
 }
 
+# The AP is on air again, after a restart or by itself: what the phone needs besides it, and the marker iap2bt waits for.
+ap_back(){
+  ap_fw_up
+  ensure_ll6
+  dhcp_up
+  ap_creds
+  write_aa_env
+  chanim_apply
+  [ ! -d "$USB_WIFI" ] || usb_conf_sync
+  ap_ready_set
+  radio_report
+}
+
 ap_keeper(){
   LOG=$APLOG; n=0; fails=0; bt_restarts=0; dhcp_restarts=0; st_seen=0; st_ever=0; _ak_ticks=0; _ak_calm=0; _ak_counts=000
   [ ! -d "$USB_WIFI" ] || { usb_ifindex; _uw_idx=$_ui; }
@@ -1232,15 +1245,7 @@ ap_keeper(){
       evict_oem_wifi; ap_start >> "$LOG" 2>&1
       if wait_ap 10 && ! usb_radio_changed; then
         L "AP back: $(ap_brief)"
-        ap_fw_up
-        ensure_ll6
-        dhcp_up
-        ap_creds
-        write_aa_env
-        chanim_apply
-        [ ! -d "$USB_WIFI" ] || usb_conf_sync
-        ap_ready_set
-        radio_report
+        ap_back
         fails=0; _on_air=1
       else
         fails=$((fails+1)); L "AP still down: $(ap_brief)"
@@ -1248,6 +1253,12 @@ ap_keeper(){
           [ $fails -ge 3 ] && { conf_24 > "$R/ap_conf"; L "5 GHz failed $fails times - falling back to 2.4 GHz"; fails=0; } ;;
         esac
       fi
+    elif [ ! -e "$R/ap.ready" ] && [ -s "$CONF" ] && ! bootrun_running && ! proj_streaming; then
+      # It came up only after wait_ap gave up. Without the marker iap2bt never dials the phone. (While something
+      # streams, _on_air is not a full check, and the radio is left alone.)
+      L "AP back, later than expected: $(ap_brief)"
+      ap_back
+      fails=0
     fi
     if [ -s "$CONF" ] && [ "$_on_air" -eq 1 ] && ! bootrun_running && ! dhcp_listening; then
       if [ "$dhcp_restarts" -lt 10 ]; then

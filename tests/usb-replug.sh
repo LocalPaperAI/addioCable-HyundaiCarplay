@@ -10,7 +10,7 @@ TMP=$(mktemp -d); TMP=$(cd "$TMP" && pwd -P)
 trap 'rm -rf "$TMP"' EXIT
 fail() { echo "FAIL: $*"; cat "$TMP/log" 2>/dev/null; exit 1; }
 for f in usb_wifi_failed usb_kernel_lines driver_popup ap_on_air wait_ap ap_up ap_freq on_5g ap_chan ap_ssid ap_creds \
-	usb_replug_wait usb_ifindex usb_radio_changed usb_new_radio usb_conf_sync ap_keeper; do
+	usb_replug_wait usb_ifindex usb_radio_changed usb_new_radio usb_conf_sync ap_back ap_keeper; do
 	awk -v n="$f" 'index($0, n "(){") == 1 { on = 1 } on { print } on && (/^}/ || /^[a-z_0-9]+\(\)\{.*}$/) { exit }' "$SRC"
 done | sed -e "s|/sys/class/net|$TMP/net|g" -e "s|/rw_data/ioniqapp|$TMP/ioniqapp|g" > "$TMP/fns.sh"
 
@@ -48,7 +48,7 @@ kill_pidfile() { [ ! -e "$1" ] || { echo "stop $2" >> "$TMP/calls"; rm -f "$1"; 
 dhcp_listening() { [ -e "$R/dhcpd.pid" ]; }
 dhcp_up() { dhcp_listening || { echo "dhcpd on $(cat "$TMP/net/wlan0/ifindex")" >> "$TMP/calls"; echo 1 > "$R/dhcpd.pid"; }; }
 stop_bridge() { echo "stop iap2bt" >> "$TMP/calls"; }; start_iap2bt() { echo "start iap2bt" >> "$TMP/calls"; }
-ap_ready_set() { echo ready >> "$TMP/calls"; }
+ap_ready_set() { echo ready >> "$TMP/calls"; : > "$R/ap.ready"; }
 band_24_wanted() { return 1; }; proj_streaming() { return 1; }; bootrun_running() { return 1; }
 for f in capture_ap_recipe usb_mounts sta_pids pidof ip ap_finish cap_log ultra_repair_hint evict_oem_wifi ap_fw_up ensure_ll6 write_aa_env chanim_apply radio_report; do eval "$f() { :; }"; done
 kill() { :; }

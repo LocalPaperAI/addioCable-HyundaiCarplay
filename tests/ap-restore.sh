@@ -16,7 +16,7 @@ awk '/^ap-restore\)/ { on = 1; next } on && /^  exit 0/ { exit } on { print }' "
 R=$TMP/run; B=$TMP/b; CONF=$TMP/conf; BLOG=$TMP/blog; APLOG=$TMP/log; LOG=$APLOG; USB_WIFI=$TMP/none; AP_COUNTRY=DK
 mkdir -p "$R" "$B"
 printf '#!/bin/sh\necho x >> "%s"\n' "$TMP/started" > "$B/iap2bt"; chmod +x "$B/iap2bt"
-for f in cap_log ultra_repair_hint sta_pids evict_oem_wifi load_wifi ap_finish ap_up ensure_ll6 start_vs dhcp_up; do eval "$f() { :; }"; done
+for f in cap_log ultra_repair_hint sta_pids evict_oem_wifi load_wifi ap_finish ap_back ap_up ensure_ll6 start_vs dhcp_up; do eval "$f() { :; }"; done
 L() { echo "$*" >> "$TMP/log"; }
 ap_brief() { echo up; }; ap_on_air() { return 0; }; ap_up_saved() { return 0; }; dhcp_listening() { return 0; }
 proj_streaming() { return 1; }
