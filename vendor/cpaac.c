@@ -4146,6 +4146,8 @@ static void vs_open(void)
 	pthread_mutex_unlock(&mu);
 }
 
+static size_t g_vs_owed;	/* under vs_forward's lock: bytes of a cut-off message that are still to come */
+
 /* the phone -> iap2vs. Whole messages only: iap2vs not reading for a second loses this one */
 static void vs_forward(int lane, const unsigned char *body, uint32_t n)
 {
@@ -4159,15 +4161,27 @@ static void vs_forward(int lane, const unsigned char *body, uint32_t n)
 	const unsigned char *parts[2] = {h, body};
 	size_t lens[2] = {sizeof h, n};
 	int waited = 0;
+	size_t sent = 0;
 	pthread_mutex_lock(&mu);
+	/* The end of a message that was cut off, as in tun_send(): iap2vs still counts on these bytes and would take
+	 * the next messages for them */
+	while (g_vs_owed > 0 && waited < 1000) {
+		static const unsigned char zero[512];
+		ssize_t w = write(fd, zero, g_vs_owed < sizeof zero ? g_vs_owed : sizeof zero);
+		if (w > 0) { g_vs_owed -= (size_t)w; continue; }
+		if (w < 0 && errno != EAGAIN && errno != EINTR) { waited = 1000; break; }
+		struct pollfd pf = {fd, POLLOUT, 0};
+		poll(&pf, 1, 50), waited += 50;
+	}
 	for (int i = 0; i < 2 && waited < 1000; i++)
 		for (size_t off = 0; off < lens[i] && waited < 1000;) {
 			ssize_t w = write(fd, parts[i] + off, lens[i] - off);
-			if (w > 0) { off += (size_t)w; continue; }
+			if (w > 0) { off += (size_t)w, sent += (size_t)w; continue; }
 			if (w < 0 && errno != EAGAIN && errno != EINTR) waited = 1000;
 			struct pollfd pf = {fd, POLLOUT, 0};
 			if (waited < 1000) poll(&pf, 1, 50), waited += 50;
 		}
+	if (sent > 0 && sent < lens[0] + lens[1]) g_vs_owed = lens[0] + lens[1] - sent;
 	pthread_mutex_unlock(&mu);
 	if (waited >= 1000) L("vehicle state %d: iap2vs not reading - %u bytes lost", lane, n);
 }

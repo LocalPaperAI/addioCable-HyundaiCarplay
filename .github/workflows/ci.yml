@@ -148,6 +148,7 @@ jobs:
           sh tests/aa-split.sh
           sh tests/aa-audio-latency.sh
           sh tests/aa-session.sh
+          sh tests/vs-record.sh
           sh tests/cp-overlap.sh
           sh tests/cp-home-hid.sh
           sh tests/mute-keys.sh
