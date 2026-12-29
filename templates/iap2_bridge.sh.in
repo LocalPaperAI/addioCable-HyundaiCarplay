@@ -598,9 +598,15 @@ evict_oem_wifi(){
   connmanctl tether wifi off >/dev/null 2>&1
 }
 # without connmanctl: early at boot it could wait for a connman that is not up yet
+# Stop first, and mask only what is down: a mask makes systemd reload, and a service that loses its unit file
+# between its ExecStartPre and ExecStart aborts systemd (PID 1 freezes: no Wi-Fi and no systemctl until the
+# next restart). Not down, or no answer: no mask now, the next call tries again.
 oem_wifi_stop(){
-  systemctl mask --runtime supplicantmanager.service supplicantmanager.path >/dev/null 2>&1
-  systemctl stop supplicantmanager.path supplicantmanager.service >/dev/null 2>&1
+  systemctl stop supplicantmanager.path >/dev/null 2>&1
+  systemctl stop supplicantmanager.service >/dev/null 2>&1
+  case "$(systemctl show supplicantmanager.service -p ActiveState 2>/dev/null)" in
+    ActiveState=inactive|ActiveState=failed) systemctl mask --runtime supplicantmanager.service supplicantmanager.path >/dev/null 2>&1 ;;
+  esac
   pkill -f /app/bin/supplicantmanager 2>/dev/null
   for p in $(sta_pids); do kill "$p" 2>/dev/null; done
 }

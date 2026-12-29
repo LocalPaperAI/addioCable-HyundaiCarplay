@@ -15,7 +15,7 @@ grep -q '^evict_oem_wifi' "$tmp/fns.sh"
 cat > "$tmp/run.sh" <<EOF
 USB_WIFI=\${USB_WIFI_DIR:-$tmp/none}
 pidof(){ echo 3997 5161; }
-systemctl(){ echo "systemctl \$*" >> $tmp/calls; }
+systemctl(){ echo "systemctl \$*" >> $tmp/calls; case "\$*" in show*) echo "ActiveState=\${SM_STATE:-inactive}" ;; esac; }
 pkill(){ echo "pkill \$*" >> $tmp/calls; }
 kill(){ echo "kill \$*" >> $tmp/calls; }
 connmanctl(){ echo "connmanctl \$*" >> $tmp/calls; }
@@ -28,6 +28,15 @@ sh "$tmp/run.sh"
 grep -qx 'kill 3997' "$tmp/calls"
 ! grep -q 'kill 5161' "$tmp/calls"
 grep -q 'systemctl mask --runtime supplicantmanager.service' "$tmp/calls"
+# Stopped before it is masked: the mask reloads systemd, which aborts on a service caught in its ExecStartPre.
+order=$(grep -nE '^systemctl (stop|show|mask)' "$tmp/calls" | awk '{print $2}' | tr '\n' ' ')
+[ "$order" = "stop stop show mask " ] || { echo "FAIL: order $order"; exit 1; }
+# Still starting (or systemd does not answer): not masked.
+for st in activating active deactivating ''; do
+  rm -f "$tmp/calls"; SM_STATE="${st:- }" sh "$tmp/run.sh"
+  if grep -q 'systemctl mask' "$tmp/calls"; then echo "FAIL: masked while '$st'"; exit 1; fi
+  grep -qx 'kill 3997' "$tmp/calls"
+done
 # USB adapter: nothing stopped or masked.
 rm -f "$tmp/calls"
 USB_WIFI_DIR="$tmp/usb-wifi" sh "$tmp/run.sh"
