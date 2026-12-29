@@ -100,9 +100,17 @@ fn hex(d: &[u8], max: usize) -> String {
 }
 
 /// Link header + message id of an iAP2 packet, never its contents (Wi-Fi password, phone name).
-/// A read that starts mid-packet has no header, so nothing of it is shown.
+/// A read that starts mid-packet has no header, so nothing of it is shown. A packet that continues a
+/// message has no message id: only its link header is shown. Link setup (SYN) shows its parameters.
 fn packet_head(d: &[u8]) -> String {
-    if d.starts_with(&[0xFF, 0x5A]) || d.starts_with(&[0xFF, 0x55]) { hex(d, 15) } else { String::new() }
+    if d.starts_with(&[0xFF, 0x5A]) {
+        let syn = d.get(4).is_some_and(|c| c & 0x80 != 0);
+        hex(d, if syn || d.get(9..11) == Some(&[0x40, 0x40][..]) { 15 } else { 9 })
+    } else if d.starts_with(&[0xFF, 0x55]) {
+        hex(d, 15)
+    } else {
+        String::new()
+    }
 }
 
 /// Milestones, one per line, for the car script's summary.
@@ -5449,6 +5457,11 @@ mod tests {
         p.extend_from_slice(b"MadeUpPassword");
         assert_eq!(packet_head(&p), "ff5a002840010101004040001e5703..");
         assert_eq!(packet_head(b"MadeUpPassword"), "");
+        let mut next = vec![0xFF, 0x5A, 0, 24, 0x40, 2, 1, 1, 0];
+        next.extend_from_slice(b"MadeUpPassword");
+        assert_eq!(packet_head(&next), "ff5a00184002010100..", "the rest of a message");
+        let syn = [0xFF, 0x5A, 0, 26, 0x80, 1, 0, 0, 0, 1, 5, 0x10, 0, 0x04, 0x0B, 0, 0x17, 3];
+        assert_eq!(packet_head(&syn), "ff5a001a800100000001051000040b..", "link setup");
     }
 
     #[test]
