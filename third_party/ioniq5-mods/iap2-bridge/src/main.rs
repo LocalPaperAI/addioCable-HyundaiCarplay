@@ -4578,7 +4578,16 @@ async fn run(mut c: conf::Conf) {
                         )
                         .await;
                         match outcome {
-                            DialOutcome::NotReady if bt_watch.redialing(&d.path) => bt_watch.clear_redial(),
+                            DialOutcome::NotReady if bt_watch.redialing(&d.path) => {
+                                // bt_poll does not run meanwhile: a phone that comes now goes before the redial
+                                let mut back = false;
+                                for o in &bt_devs {
+                                    back = back || device_ready_for_auto_spp(&conn, o).await == Some(true);
+                                }
+                                if !bt_watch.redial_wait(now, d, back) {
+                                    log!("redial: given up, {}", if back { "a phone is connected" } else { "still not ready" });
+                                }
+                            }
                             DialOutcome::NotReady => {
                                 bt_watch.defer(now, d);
                             }
@@ -4758,6 +4767,8 @@ const EARLY_MAX_WINDOW_SECS: u64 = 45;
 /// while still accepting phone-initiated inbound iAP2/WPP immediately (#98).
 const PAIRING_SETTLE_SECS: u64 = 12;
 
+/// How long a redial waits for the hotspot and the receiver, which can still be on their way back from the session.
+const REDIAL_READY_SECS: u64 = 6;
 /// Redials after stalled bring-ups until CarPlay runs again.
 const BT_STALL_REDIALS: u8 = 2;
 
@@ -4776,6 +4787,8 @@ struct BtReconnectWatch {
     redial_mac: Option<String>,
     /// The device being redialed, until it connects or a new session starts.
     redial_path: Option<String>,
+    /// Until then the redial waits for the hotspot and the receiver.
+    redial_until: Option<Instant>,
     /// The only device last seen connected over Bluetooth. The bridge's session MAC can be an
     /// earlier phone's, so a redial needs both to agree.
     last_seen: Option<String>,
@@ -4796,6 +4809,7 @@ impl BtReconnectWatch {
             preferred_path: None,
             redial_mac: None,
             redial_path: None,
+            redial_until: None,
             last_seen: None,
             stall_redials: 0,
             known_ready: None,
@@ -4854,9 +4868,23 @@ impl BtReconnectWatch {
         self.redial_path.as_deref() == Some(path)
     }
 
+    /// The hotspot or the receiver is not ready for the redial of `dev`: look again shortly. False when it was not
+    /// ready for REDIAL_READY_SECS or a phone is connected (`back`): the redial is given up, and the normal path
+    /// starts anew. Still one ConnectSPP per session end.
+    fn redial_wait(&mut self, now: Instant, dev: vbtd::Obj, back: bool) -> bool {
+        if !back && self.redial_until.is_some_and(|until| now < until) {
+            self.defer(now, dev);
+            return true;
+        }
+        self.attempts.remove(&dev.path);
+        self.clear_redial();
+        false
+    }
+
     fn clear_redial(&mut self) {
         self.redial_mac = None;
         self.redial_path = None;
+        self.redial_until = None;
     }
 
     fn set_preferred(&mut self, path: String, now: Instant) {
@@ -4976,6 +5004,7 @@ impl BtReconnectWatch {
             });
             if let Some((dev, _)) = target {
                 self.redial_path = Some(dev.path.clone());
+                self.redial_until = Some(now + Duration::from_secs(REDIAL_READY_SECS));
                 self.pending = Some((now, (*dev).clone()));
                 return self.pending.clone();
             }
@@ -5571,6 +5600,58 @@ mod tests {
         let mut w = ended(Some("02:00:00:00:00:0A"));
         w.on_tunnel_start();
         assert!(w.observe(t0 + s(3), true, 2, 2, &gone).is_none());
+    }
+
+    #[test]
+    fn a_redial_waits_a_moment_for_the_hotspot_and_the_receiver() {
+        let phone = dev("/dev_02_00_00_00_00_0A");
+        let s = Duration::from_secs;
+        let t0 = Instant::now();
+        let gone = [(&phone, Some(false))];
+        // ready `after` seconds: when it is dialed (None = given up), and how often it was looked at
+        let dialed = |after: u64| {
+            let mut w = BtReconnectWatch::new(Some(1));
+            w.observe(t0 - s(60), true, 0, 0, &[(&phone, Some(true))]);
+            w.on_tunnel_start();
+            w.on_tunnel_end(t0);
+            w.arm_redial(Some("02:00:00:00:00:0A".to_string()));
+            let start = t0 + s(TUNNEL_END_COOLDOWN_SECS);
+            assert!(w.observe(start, true, 1, 1, &gone).is_some());
+            let mut looks = 0;
+            for ms in (0..60_000).step_by(100) {
+                let now = start + Duration::from_millis(ms);
+                assert!(looks == 0 || w.observe(now, true, 1, 1, &gone).is_none(), "one redial, not two");
+                let Some(d) = w.take_due(now, true) else { continue };
+                assert!(w.redialing(&d.path));
+                looks += 1;
+                if ms >= after * 1000 {
+                    return (Some(ms), looks);
+                }
+                if !w.redial_wait(now, d, false) {
+                    assert!(!w.redialing(&phone.path));
+                }
+            }
+            (None, looks)
+        };
+        assert_eq!(dialed(0), (Some(0), 1), "ready: at once, as before");
+        assert_eq!(dialed(2), (Some(2_000), 5));
+        assert_eq!(dialed(REDIAL_READY_SECS + 1), (None, 13), "not ready: given up, no loop");
+
+        // given up, by time or because a phone came: the normal path looks at a connected phone at once
+        for (at, back) in [(REDIAL_READY_SECS, false), (1, true)] {
+            let mut w = BtReconnectWatch::new(Some(1));
+            w.observe(t0 - s(60), true, 0, 0, &[(&phone, Some(true))]);
+            w.on_tunnel_start();
+            w.on_tunnel_end(t0);
+            w.arm_redial(Some("02:00:00:00:00:0A".to_string()));
+            let start = t0 + s(TUNNEL_END_COOLDOWN_SECS);
+            assert!(w.observe(start, true, 1, 1, &gone).is_some());
+            let now = start + s(at);
+            let d = w.take_due(now, true).unwrap();
+            assert!(!w.redial_wait(now, d, back));
+            let (due, _) = w.observe(now, true, 1, 1, &[(&phone, Some(true))]).expect("not blocked by the redial");
+            assert!(due <= now + s(3));
+        }
     }
 
     #[test]
