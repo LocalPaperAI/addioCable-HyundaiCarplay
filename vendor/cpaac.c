@@ -6220,6 +6220,35 @@ static int np_send_full(int fd, const void *buf, size_t n)
 	return 0;
 }
 
+#define NP_DRAIN_MAX (4u * 1024u * 1024u)
+#define NP_DRAIN_MS 500.0
+/* Drops what is in the FIFO, so that the next bytes are the start of a frame. An artwork is larger than the pipe:
+ * when the pipe was full, iap2bt is still writing the rest of a frame, so wait until nothing more comes. Not for
+ * long: connect() runs on AppProjection's own thread, and the reader finds what is left and empties it again. */
+static size_t np_drain(int fd)
+{
+	uint8_t buf[4096];
+	size_t drained = 0;
+	/* room to write, not the number of bytes: small frames fill the pipe's pages only partly */
+	struct pollfd room = { .fd = fd, .events = POLLOUT, .revents = 0 };
+	int full = poll(&room, 1, 0) == 0;
+	double end = mono_ms() + NP_DRAIN_MS;
+	while (drained < NP_DRAIN_MAX && mono_ms() < end) {
+		ssize_t r = read(fd, buf, sizeof buf);
+		if (r > 0) {
+			drained += (size_t)r;
+			if (drained >= 65536) full = 1;	/* a pipe's worth: it was being filled meanwhile */
+			continue;
+		}
+		if (r < 0 && errno == EINTR) continue;
+		if (r >= 0 || errno != EAGAIN || !full) break;
+		struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+		int pr = poll(&pfd, 1, 50);
+		if (!(pr > 0 && (pfd.revents & POLLIN)) && !(pr < 0 && errno == EINTR)) break;
+	}
+	return drained;
+}
+
 #define NP_CONNECT_GRACE_MS 5000.0
 #define NP_UPSTREAM_PROBE_MS 1000.0
 typedef int (*ConnectFn)(int, const struct sockaddr *, socklen_t);
@@ -6370,7 +6399,10 @@ static void *np_proxy_thread(void *arg)
 				if (nfd >= 0) {
 					p->np_fd = nfd;
 					next_np_reopen_ms = 0.0;
-					L("iap2sock: reopened %s FIFO", NP_DOWN);
+					/* It was closed in the middle of a frame, and iap2bt keeps the pipe alive: without this the
+					 * rest of that frame is taken for headers, 4 bytes per reopen */
+					size_t drained = np_drain(nfd);
+					L("iap2sock: reopened %s FIFO, dropped %zu byte(s)", NP_DOWN, drained);
 				}
 			}
 		}
@@ -6466,20 +6498,10 @@ EXPORT int connect(int fd, const struct sockaddr *addr, socklen_t len)
 				int sv[2] = {-1, -1};
 				int np_fd = open(NP_DOWN, O_RDWR | O_NONBLOCK | O_CLOEXEC);
 				if (np_fd >= 0) {
-					uint8_t drain[4096];
-					size_t drained = 0;
-					while (drained < 4u * 1024u * 1024u) {
-						ssize_t dr = read(np_fd, drain, sizeof drain);
-						if (dr > 0) {
-							drained += (size_t)dr;
-							continue;
-						}
-						if (dr < 0 && errno == EINTR) continue;
-						break;
-					}
+					size_t drained = np_drain(np_fd);
 					if (drained > 0)
 						L("iap2sock: drained %zu stale byte(s) from %s%s",
-						  drained, NP_DOWN, drained >= 4u * 1024u * 1024u ? " (cap reached)" : "");
+						  drained, NP_DOWN, drained >= NP_DRAIN_MAX ? " (cap reached)" : "");
 				}
 				if (np_fd >= 0 && socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0) {
 					int orig_fl = fcntl(fd, F_GETFL);

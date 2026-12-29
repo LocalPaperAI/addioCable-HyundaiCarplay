@@ -143,6 +143,7 @@ jobs:
           sh tests/screen-wanted.sh
           sh tests/session-end.sh
           sh tests/tun-record.sh
+          sh tests/np-resync.sh
           sh tests/dual-nav.sh
           sh tests/aa-dpi.sh
           sh tests/aa-split.sh
