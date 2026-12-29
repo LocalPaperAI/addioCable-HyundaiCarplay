@@ -3263,6 +3263,9 @@ static void *g_untake_promoted_priv;
 static int g_saw_screen_controller;
 static double g_last_untake_or_requi_ms;
 static int g_requi_skip_logged;
+static int g_car_borrows;	/* screen borrows of the car since the phone connected that are still open */
+static int g_screen;	/* SCR_PASSING = a camera or the start screen, which goes away without the driver */
+enum { SCR_UNKNOWN, SCR_NORMAL, SCR_PASSING };
 static double g_untake_sent_ms;	/* when AppProjection, or RequestUI for it, last gave the phone the screen */
 static int64_t g_want_seen_ms;	/* when poll_screen_wanted() last saw a request for CarPlay, 0 = never */
 
@@ -3274,6 +3277,7 @@ static void cpaac_reset_screen_take_state(void)
 	g_last_untake_or_requi_ms = 0.0;
 	g_untake_sent_ms = 0.0;
 	g_requi_skip_logged = 0;
+	g_car_borrows = 0;
 	pthread_mutex_unlock(&g_mode_mu);
 }
 
@@ -3322,6 +3326,13 @@ EXPORT int32_t _Z30CarPlayAppFrameworkChangeModesP26CarPlayAppFrameworkPrivate30
 		if (mc->main_audio.type == 1) __atomic_add_fetch(&g_audio_takes, 1, __ATOMIC_ACQ_REL);
 		if (mc->screen.type >= 1 && mc->screen.type <= 4)
 			L("screen: the car %s the screen (it was with the %s)", what[mc->screen.type], screen_owner(cur_screen));
+		if (mc->screen.type == 1 || mc->screen.type >= 3) {
+			pthread_mutex_lock(&g_mode_mu);
+			if (mc->screen.type == 1) g_car_borrows = 0;
+			else if (mc->screen.type == 3) g_car_borrows++;
+			else if (mc->screen.type == 4 && g_car_borrows > 0) g_car_borrows--;
+			pthread_mutex_unlock(&g_mode_mu);
+		}
 		if (mc->screen.type == 2 || mc->screen.type == 4) {
 			/* Screen=Untake (2) or Screen=Unborrow (4): releasing screen to CarPlay (controller) */
 			is_screen_release = 1;
@@ -3368,6 +3379,18 @@ static int may_promote(void *priv, double now, double last)
 	return last > 0.0 && now - last >= (seen > 0.0 ? 1500.0 : 15000.0);
 }
 
+/* A borrow that nobody gives back. The start screen borrows the screen before the phone is there. If the phone then
+ * connects while it is up, libCarPlayAppFramework counts that borrow (handleSessionCopyProperty 0x16958: count = 1),
+ * the confirm screen borrows once more, and AppProjection gives back only one. Untake does not end a borrow, so the
+ * phone gets the screen on paper only (screen accessory, permScreen controller) and sends no picture, until the car
+ * takes the screen after its rollback 10 s later: a take ends all borrows, here and on the phone (IONIQ 5, 260128,
+ * at each start where the phone was faster than Home). So do that take at once, with the values the car uses.
+ * Only if every borrow since the phone connected was given back, and no camera or start screen is in front. */
+static int leftover_borrow(int32_t count)	/* under g_mode_mu */
+{
+	return count > 0 && g_car_borrows == 0 && __atomic_load_n(&g_screen, __ATOMIC_ACQUIRE) != SCR_PASSING;
+}
+
 EXPORT int32_t _Z28CarPlayAppFrameworkRequestUIP26CarPlayAppFrameworkPrivatePKc(
 	void *priv, const char *in_url)
 {
@@ -3386,7 +3409,7 @@ EXPORT int32_t _Z28CarPlayAppFrameworkRequestUIP26CarPlayAppFrameworkPrivatePKc(
 		int32_t cur_screen = *(const int32_t *)((const unsigned char *)priv + 0x1f0);
 		int wireless = sess != NULL && session_is_wireless(sess);	/* takes g_sess_mu, so before g_mode_mu */
 		double now = mono_ms();
-		int need_untake = 0, log_skip = 0;
+		int need_untake = 0, need_take = 0, log_skip = 0;
 		double since_ms = 0.0;
 		pthread_mutex_lock(&g_mode_mu);
 		double prev_ms = g_last_untake_or_requi_ms;
@@ -3395,6 +3418,8 @@ EXPORT int32_t _Z28CarPlayAppFrameworkRequestUIP26CarPlayAppFrameworkPrivatePKc(
 			g_saw_screen_controller = 1;
 			g_untake_promoted_priv = NULL;
 			g_requi_skip_logged = 0;
+		} else if (wireless && leftover_borrow(scr_borrow_cnt)) {
+			need_take = 1;
 		} else if (wireless && scr_borrow_cnt <= 0) {
 			since_ms = (prev_ms > 0.0 && now >= prev_ms) ? (now - prev_ms) : 0.0;
 			if (may_promote(priv, now, prev_ms)) {
@@ -3410,9 +3435,23 @@ EXPORT int32_t _Z28CarPlayAppFrameworkRequestUIP26CarPlayAppFrameworkPrivatePKc(
 		}
 		pthread_mutex_unlock(&g_mode_mu);
 
-		if (need_untake) {
-			if (!real_cm)
-				real_cm = (CpChangeModesFn)next("_Z30CarPlayAppFrameworkChangeModesP26CarPlayAppFrameworkPrivate30CarPlayAppFrameworkModeChanges");
+		if ((need_untake || need_take) && !real_cm)
+			real_cm = (CpChangeModesFn)next("_Z30CarPlayAppFrameworkChangeModesP26CarPlayAppFrameworkPrivate30CarPlayAppFrameworkModeChanges");
+		if (need_take) {
+			if (real_cm) {
+				CpFrameworkModeChanges mc;
+				memset(&mc, 0, sizeof mc);
+				mc.screen.type = 1; /* kAirPlayTransferType_Take, as AppProjection sends it after a rollback */
+				mc.screen.priority = 500;
+				mc.screen.take_constraint = 500;
+				mc.screen.borrow_constraint = 100;
+				mc.screen.borrow_id._M_p = mc.screen.borrow_id._M_local_buf;
+				mc.main_audio.borrow_id._M_p = mc.main_audio.borrow_id._M_local_buf;
+				int32_t cm_rc = real_cm(priv, &mc);
+				L("requestUI: %d borrow(s) of the screen left over from the start of the car - ended with ChangeModes(Screen=Take) -> %d",
+				  (int)scr_borrow_cnt, (int)cm_rc);
+			}
+		} else if (need_untake) {
 			if (real_cm) {
 				CpFrameworkModeChanges mc;
 				memset(&mc, 0, sizeof mc);
@@ -3492,8 +3531,6 @@ static struct {			/* only cp_ctrl_thread uses it */
 	double since;
 	char url[24];
 } g_requi;
-enum { SCR_UNKNOWN, SCR_NORMAL, SCR_PASSING };
-static int g_screen;	/* SCR_PASSING = a camera or the start screen, which goes away without the driver */
 
 enum { WANT_NONE, WANT_CARPLAY, WANT_HOME, WANT_CAMERA, WANT_START, WANT_OTHER, WANT_ROLLBACK };
 
@@ -3538,7 +3575,7 @@ static void requi_screen(int e, double now)
 		L("requi: the driver went to another screen - '%s' dropped", g_requi.url);
 		g_requi.pending = 0;
 	}
-	g_screen = passing ? SCR_PASSING : SCR_NORMAL;
+	__atomic_store_n(&g_screen, passing ? SCR_PASSING : SCR_NORMAL, __ATOMIC_RELEASE);
 }
 
 static void want_event(int e, double now, long at, int with_phone)
