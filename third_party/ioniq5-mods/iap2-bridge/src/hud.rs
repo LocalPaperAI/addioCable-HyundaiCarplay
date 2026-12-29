@@ -998,8 +998,8 @@ pub struct Hud {
     last_refresh: Instant,
     last_fast: Instant,
     last_note: String,
-    /// the clock for ETA (UTC seconds), replaceable in tests
-    pub now_utc: fn() -> u64,
+    /// the clock for ETA (UTC milliseconds), replaceable in tests
+    pub now_utc_ms: fn() -> u64,
     /// the flag file for libhudshim.so ("" = none)
     pub own: String,
     owned_at: Option<Instant>,
@@ -1203,8 +1203,8 @@ fn lenient_decode_5204(frame: &[u8]) -> Option<LaneGuidanceInformation> {
     Some(m)
 }
 
-fn system_utc() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+fn system_utc_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 impl Hud {
@@ -1259,7 +1259,7 @@ impl Hud {
             last_refresh: Instant::now(),
             last_fast: Instant::now(),
             last_note: String::new(),
-            now_utc: system_utc,
+            now_utc_ms: system_utc_ms,
             own: String::new(),
             owned_at: None,
             onboard_tbt_paths: vec![
@@ -2235,11 +2235,15 @@ impl Hud {
         self.explicitly_canceled
     }
 
-    fn eta_elapsed_secs(&self, now: Instant) -> u64 {
+    fn eta_elapsed(&self, now: Instant) -> Duration {
         self.eta_updated_at
             .or(self.last_rx)
-            .map(|t| now.saturating_duration_since(t).as_secs())
-            .unwrap_or(0)
+            .map(|t| now.saturating_duration_since(t))
+            .unwrap_or_default()
+    }
+
+    fn eta_elapsed_secs(&self, now: Instant) -> u64 {
+        self.eta_elapsed(now).as_secs()
     }
 
     /// The next stop of the active route (Android Auto Google Maps or CarPlay Apple Maps EV Routing),
@@ -2453,10 +2457,13 @@ impl Hud {
             } else {
                 self.car_tz_min.unwrap_or(self.tz_min)
             };
-            let now_i = (self.now_utc)().min(i64::MAX as u64) as i64;
-            let rem_i = s.min(i64::MAX as u64) as i64;
+            // As of when the phone said it, so the arrival time stands still while the phone is silent. In
+            // milliseconds: two clocks cut to seconds apart would make the minute go back and forth.
+            let elapsed = self.eta_elapsed(Instant::now()).as_millis() as u64;
+            let rem_ms = s.saturating_mul(1000).saturating_sub(elapsed);
+            let t = (self.now_utc_ms)().saturating_add(rem_ms) / 1000;
             let tz_i = i64::from(tz).saturating_mul(60);
-            let t = now_i.saturating_add(rem_i).saturating_add(tz_i).rem_euclid(86400);
+            let t = (t.min(i64::MAX as u64) as i64).saturating_add(tz_i).rem_euclid(86400);
             ((t / 3600) as u8, ((t % 3600) / 60) as u8)
         } else {
             (0xFF, 0xFF)
@@ -3572,7 +3579,7 @@ mod tests {
 
     fn hud() -> Hud {
         let mut h = Hud::new("");
-        h.now_utc = || 17 * 3600 + 12 * 60; // 17:12 UTC
+        h.now_utc_ms = || (17 * 3600 + 12 * 60) * 1000 + 500; // 17:12 UTC
         h
     }
 
@@ -3832,7 +3839,7 @@ mod tests {
 
         // Classic 2D near roundabout (103 m -> quantized 100 m): 0x115 uses OEM 2D near mode 0x21 (LHT clockwise) + bar_lvl 3 (0x30)
         let mut h2 = Hud::new_with_profile("", Profile::Classic2D, "test");
-        h2.now_utc = || 12 * 3600;
+        h2.now_utc_ms = || 12 * 3600 * 1000 + 500;
         h2.on_frame(&rb_man(0, 29, Some(1), Some(0), "The Broadway").encode());
         h2.on_frame(&upd_near(0, 103));
         let f2 = h2.frames().unwrap();
@@ -3850,7 +3857,7 @@ mod tests {
         assert_eq!(Profile::Gen3.blank_dest(), &[0xF4, 0x00, 0x00]);
 
         let mut h = Hud::new_with_profile("", Profile::Classic2D, "test");
-        h.now_utc = || 12 * 3600; // 12:00 UTC
+        h.now_utc_ms = || 12 * 3600 * 1000 + 500; // 12:00 UTC
         h.on_frame(&RouteGuidanceManeuverUpdate {
             display_component_id: Some(0),
             index: Some(0),
@@ -3911,9 +3918,54 @@ mod tests {
     }
 
     #[test]
+    fn the_arrival_time_stands_still_while_the_phone_is_silent() {
+        for (profile, id) in [(Profile::Gen3, 0x4E8), (Profile::Classic2D, 0x1E7)] {
+            let mut h = Hud::new_with_profile("", profile, "test");
+            let arrival = |h: &Hud| {
+                let f = h.frames().unwrap();
+                let d = f.can.iter().find(|(i, _)| *i == id).unwrap().1;
+                (d[1], d[2])
+            };
+            for (_, f) in demo_route().into_iter().take(4) {
+                h.on_frame(&f);
+            }
+            let mut u = RouteGuidanceUpdate::decode(&demo_route()[4].1).unwrap();
+            u.time_remaining = Some(30 * 60);
+            h.now_utc_ms = || (17 * 3600 + 30) * 1000; // 17:00 UTC
+            h.on_frame(&u.encode());
+            assert_eq!(arrival(&h), (17, 30));
+
+            // three minutes later, not a word from the phone (a long straight road)
+            h.now_utc_ms = || (17 * 3600 + 3 * 60 + 30) * 1000;
+            h.eta_updated_at = Some(Instant::now() - Duration::from_secs(3 * 60));
+            assert_eq!(arrival(&h), (17, 30));
+
+            // an update without the time keeps it too
+            u.time_remaining = None;
+            h.on_frame(&u.encode());
+            assert_eq!(arrival(&h), (17, 30));
+
+            // a new time counts from now: 5 minutes lost in traffic
+            u.time_remaining = Some(32 * 60);
+            h.on_frame(&u.encode());
+            assert_eq!(arrival(&h), (17, 35));
+
+            // the two clocks do not change their second together: no going back and forth between two minutes
+            u.time_remaining = Some(30 * 60 + 29);
+            h.on_frame(&u.encode());
+            h.eta_updated_at = Some(Instant::now() - Duration::from_millis(60_100));
+            h.now_utc_ms = || (17 * 3600 + 90) * 1000 + 900;
+            assert_eq!(arrival(&h), (17, 30));
+            h.eta_updated_at = Some(Instant::now() - Duration::from_millis(60_300));
+            h.now_utc_ms = || (17 * 3600 + 91) * 1000 + 100;
+            assert_eq!(arrival(&h), (17, 30));
+        }
+    }
+
+    #[test]
     fn inster_2d_tbt_list_507_3ca_and_f2_names_match_appnavi() {
         let mut h = Hud::new_with_profile("", Profile::Classic2D, "test");
-        h.now_utc = || 12 * 3600;
+        h.now_utc_ms = || 12 * 3600 * 1000 + 500;
         let man = |i: u16, kind: u8, angle: Option<i16>, between: Option<u32>, road: &str| {
             RouteGuidanceManeuverUpdate {
                 display_component_id: Some(0),
@@ -4020,7 +4072,7 @@ mod tests {
         // Replays Keevy's 2026-12-20 Inster drive (LHT, driving_side = Some(1)) plus >= 1 km,
         // highway fork/off-ramp, and LHT U-turn opcodes on Profile::Classic2D.
         let mut h = Hud::new_with_profile("", Profile::Classic2D, "test");
-        h.now_utc = || 21 * 3600 + 18 * 60; // 21:18 UTC
+        h.now_utc_ms = || (21 * 3600 + 18 * 60) * 1000 + 500; // 21:18 UTC
         let man = |i: u16, kind: u8, side: u8, angle: Option<i16>, road: &str| {
             RouteGuidanceManeuverUpdate {
                 display_component_id: Some(0),
@@ -4172,7 +4224,7 @@ mod tests {
 
         for profile in [Profile::Gen3, Profile::Classic2D] {
             let mut h = Hud::new_with_profile("", profile, "test");
-            h.now_utc = || 12 * 3600;
+            h.now_utc_ms = || 12 * 3600 * 1000 + 500;
             h.on_frame(&man(0, 2)); // right turn: far code 0x43, near mode 0x0D
             h.on_frame(&man(1, 1)); // left turn: far code 0x46, near mode 0x0D
 
@@ -4897,7 +4949,7 @@ mod tests {
 
         let mut h = Hud::new_for_car("", "auto", "Ioniq 5");
         h.car_tz_file.clear();
-        h.now_utc = || 15 * 3600 + 38 * 60; // 15:38 UTC (16:38 CET)
+        h.now_utc_ms = || (15 * 3600 + 38 * 60) * 1000 + 500; // 15:38 UTC (16:38 CET)
         h.on_aa_nav_packet("S\t1\n");
         h.on_aa_nav_packet(&format!("N6\t{}\n", to_hex(&n6)));
         h.on_aa_nav_packet(&format!("N7\t{}\n", to_hex(&n7)));
@@ -5138,7 +5190,7 @@ mod tests {
         // VEH-28: saturating arithmetic on u32::MAX / u64::MAX
         let _ = quantize_small(u32::MAX);
         h.out = None;
-        h.now_utc = || u64::MAX;
+        h.now_utc_ms = || u64::MAX;
         h.route.time_remaining = Some(u64::MAX);
         assert!(h.frames().is_some());
 
