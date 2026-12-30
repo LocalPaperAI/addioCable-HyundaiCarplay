@@ -99,6 +99,7 @@ jobs:
           sh tests/ultra-keepalive.sh
           sh tests/split-coldboot.sh
           sh tests/vehicle-matrix.sh
+          sh tests/release-guard.sh
 
       - name: Build zero-proprietary-input universal bundle & ready-to-unzip USB zips
         run: |
@@ -108,10 +109,10 @@ jobs:
           ./scripts/make-release.sh --zips-dir dist/zips
           . ./third_party/ioniqapp.env
           case "${{ github.ref_type }}:${{ github.ref_name }}" in
-            tag:*-beta*|tag:*-rc*|tag:*-alpha*) ;;
+            tag:*-*) ;;
             tag:v*)
               case "$IONIQAPP_VERSION" in
-                *-beta*|*-rc*|*-alpha*)
+                *-*)
                   echo "error: stable release ${{ github.ref_name }} cannot bundle pre-release IONIQ Tools ($IONIQAPP_VERSION)" >&2
                   exit 1 ;;
               esac ;;
