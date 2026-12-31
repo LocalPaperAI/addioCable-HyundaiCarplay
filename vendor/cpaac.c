@@ -2928,6 +2928,15 @@ static void end_tracked_session(void *session, const char *why)
 			g_ultra_rapid_fails = 0;
 			g_corners_rapid_fails = 0;
 			g_vs_rapid_fails = 0;
+			/* Two short sessions (a phone carried past the car, Wi-Fi flapping) must not cost the climate page
+			 * and the dock until the next boot: after one that lasted, the next session has them again. Once:
+			 * a phone they really break would fail again after every good session. */
+			static int offered_again;
+			if (dur >= 60000.0 && !offered_again && __atomic_exchange_n(&g_vs_backoff, 0, __ATOMIC_ACQ_REL)) {
+				offered_again = 1;
+				__atomic_store_n(&g_corners_backoff, 0, __ATOMIC_RELEASE);	/* set along with it */
+				L("session guard: a session lasted %.0f s - climate and dock are offered again from the next one", dur / 1000.0);
+			}
 		}
 	}
 	if (ended) {

@@ -107,6 +107,22 @@ int main(void)
 	CHECK(!g_ultra_rapid_fails, "a session that worked clears the count, whoever ends it");
 	for (int i = 0; i < 2; i++) { SETUP(&A); start(&A); now += 3000; end_tracked_session(&A, "TearDown"); }
 	CHECK(g_ultra_backoff, "two real failures in a row: Classic");
+	g_ultra_backoff = 0;
+
+	/* Classic with the climate dock: two short sessions switch it off, one that lasted brings it back */
+#define DOCK(ms) do { SETUP(&A); g_setup_was_ultra = 0; g_setup_was_vs_dock = !g_vs_backoff; start(&A); now += (ms); end_tracked_session(&A, "TearDown"); } while (0)
+	DOCK(3000); DOCK(3000);
+	CHECK(g_vs_backoff && g_corners_backoff, "two short sessions: standard CarPlay");
+	DOCK(20000);
+	CHECK(g_vs_backoff && g_corners_backoff, "20 s is not long enough to offer it again");
+	DOCK(60000);
+	CHECK(!g_vs_backoff && !g_corners_backoff, "a session that lasted: climate and dock are offered again");
+	DOCK(3000);
+	CHECK(!g_vs_backoff, "and it takes two short ones again");
+	DOCK(3000);
+	CHECK(g_vs_backoff, "a feature that breaks the phone is switched off again");
+	DOCK(60000);
+	CHECK(g_vs_backoff && g_corners_backoff, "and stays off: offered again only once");
 	if (!bad) puts("session-end: ok");
 	return bad;
 }
