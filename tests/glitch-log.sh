@@ -67,6 +67,23 @@ int main(void)
 	put(0x1a68, 0), rd(10);
 	puts("-- flood");
 	for (uint32_t i = 1; i <= 150; i++) put(0x1a24, st), put(0x1a68, i), rd(10);
+	/* other sessions end while this one plays on; then the same without and with a latency told by the phone */
+	uint32_t want = 48000 + 14400, v;
+	for (int told = 0; told < 2; told++) {
+		if (told) put(0x18f4, 38400), put(0x1a10, 38400), want = 38400 + 14400, g_playout_reset = 1, rd(10);
+		for (int k = 0; k < 3; k++) {
+			g_playout_reset = 1, rd(10), rd(10);
+			memcpy(&v, sess + 0x1a10, 4);
+			printf("%s: latency %u after the end of another session\n", v == want ? "margin kept" : "MARGIN WRONG", v);
+		}
+	}
+	/* the read of another stream (a prompt) leaves the reset to the music's */
+	g_playout_reset = 1, AirPlayReceiverSessionReadAudio(sess, 100, st, 0, NULL, 480 * 4);
+	puts(g_playout_reset ? "reset left alone" : "RESET TAKEN");
+	/* set up again: libAirPlay put the latency back */
+	put(0x1a10, 38400), g_playout_reset = 1, rd(10);
+	memcpy(&v, sess + 0x1a10, 4);
+	printf("%s: latency %u after the stream was set up again\n", v == want ? "margin kept" : "MARGIN WRONG", v);
 	return 0;
 }
 EOF2
@@ -75,6 +92,8 @@ EOF2
 part() { awk -v a="-- $1" '$0 == a { on = 1; next } /^-- / { on = 0 } on && /^audio glitch: /' "$TMP/play.out"; }
 awk '/^-- /{ exit } /^audio glitch: /{ f = 1 } END { exit f }' "$TMP/play.out" || fail "glitches from before the stream were reported"
 grep -q '^playout (102): margin override +300 ms ' "$TMP/play.out" || { cat "$TMP/play.out"; fail "default +300 ms margin not applied"; }
+grep -q '^reset left alone$' "$TMP/play.out" || fail "a prompt's read takes the music stream's reset"
+[ "$(grep -c '^margin kept: ' "$TMP/play.out")" = 7 ] || { grep -i margin "$TMP/play.out"; fail "margin added twice, or not at all"; }
 part radio | grep -q '^audio glitch: count 3 -> 5, margin -[0-9]* ms, newest packet 1500 ms ago, read gap 10.0 ms ' || { cat "$TMP/play.out"; fail "radio gap line"; }
 part thread | grep -q '^audio glitch: count 5 -> 6, margin [0-9]* ms, newest packet 80 ms ago, read gap 80.0 ms ' || { cat "$TMP/play.out"; fail "late read line"; }
 [ -z "$(part restart)" ] || fail "a restarted count was reported as a glitch"

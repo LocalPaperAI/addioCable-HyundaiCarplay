@@ -6675,7 +6675,7 @@ EXPORT int32_t AirPlayReceiverSessionReadAudio(void *session, uint32_t type, uin
 	static int known = -1;
 	if (!real) real = (ReadFn)next("AirPlayReceiverSessionReadAudio");
 	if (!real) return ERR_PARAM;
-	if (__atomic_exchange_n(&g_playout_reset, 0, __ATOMIC_ACQ_REL)) {
+	if (type == 102 && __atomic_exchange_n(&g_playout_reset, 0, __ATOMIC_ACQ_REL)) {	/* P is the 102 stream's */
 		memset(&P, 0, sizeof P);
 	}
 	uint32_t used = sample_time;
@@ -6739,12 +6739,18 @@ EXPORT int32_t AirPlayReceiverSessionReadAudio(void *session, uint32_t type, uin
 	uint32_t frames = (uint32_t)(len / bpf);
 	double now = mono_ms();
 	int32_t latency = (int32_t)AT(s, 0x1a10), rtp_ofs = (int32_t)AT(s, 0x394);
+	static const void *with_margin;	/* the stream that has the margin, and its latency then */
+	static uint32_t with_latency;
 	if (session != P.session) {
 		long extra_ms = 300;
 		(void)conf_get(MARGIN_CONF, "extra_ms", &extra_ms);
-		if (!off && extra_ms > 0) {
-			uint32_t add = (uint32_t)((double)extra_ms * rate / 1000.0);
-			uint32_t cur = *(volatile const uint32_t *)((const char *)s + 0x1a10);
+		/* The end of any other session starts the measuring over too (g_playout_reset): the stream that
+		 * plays on has its margin already. */
+		uint32_t add = extra_ms > 0 ? (uint32_t)((double)extra_ms * rate / 1000.0) : 0;
+		uint32_t cur = *(volatile const uint32_t *)((const char *)s + 0x1a10), told = AT(s, 0x18f4);
+		int has_it = session == with_margin && cur == with_latency && cur != told;
+		if (!off && add > 0 && !has_it) {
+			with_margin = session, with_latency = cur + add;
 			*(volatile uint32_t *)((char *)s + 0x1a10) = cur + add;
 			L("playout (102): margin override +%ld ms (%u samples), latency %u -> %u", extra_ms, add, cur, cur + add);
 			latency = (int32_t)(cur + add);
@@ -6770,6 +6776,7 @@ EXPORT int32_t AirPlayReceiverSessionReadAudio(void *session, uint32_t type, uin
 			*(volatile uint32_t *)((char *)s + 0x1a10) = (uint32_t)latency + add;
 			L("playout (102): margin re-armed after the stream reset (+%ld ms), latency %d -> %u", extra_ms, latency, latency + add);
 			P.latency = latency = (int32_t)((uint32_t)latency + add);
+			with_margin = session, with_latency = (uint32_t)latency;
 		}
 	}
 	double gap = P.reads ? now - P.last : 0, since = now - P.last;	/* since: also for a window's first read */

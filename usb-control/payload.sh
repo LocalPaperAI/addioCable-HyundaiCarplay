@@ -990,7 +990,7 @@ if [ -f "$usb_root/smooth-off" ] || [ -f "$usb_root/smooth-max3" ] || [ -f "$usb
 fi
 
 if [ -f "$usb_root/margin-off" ] || [ -f "$usb_root/margin-on" ]; then
-	if [ -f "$usb_root/margin-off" ]; then MV=0; else MV=40; fi
+	if [ -f "$usb_root/margin-off" ]; then MV=0; else MV=300; fi	# 300: the default in cpaac.c
 	mkdir -p /rw_data/om/iap2 /run/iap2bt
 	printf 'extra_ms=%s\n' "$MV" > /rw_data/om/iap2/margin.conf
 	printf 'extra_ms=%s\n' "$MV" > /run/iap2bt/cpaac.margin

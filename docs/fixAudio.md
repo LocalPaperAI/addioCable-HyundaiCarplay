@@ -107,7 +107,7 @@ Stick markers (no SSH, no reboot unless stated):
 | `frames-off` / `frames-on` | live: exact-frame timeline off (caller's value) / on (default) |
 | `delay-off` / `delay-on` | live: raw `snd_pcm_delay` / 500 ms smoothed (default) |
 | `smooth-off` / `smooth-max3` / `smooth-max6` / `smooth-max15` | live: legacy clamp variants, for A/B only |
-| `margin-off` / `margin-on` | live: `extra_ms=0` / `40` (the re-arm A/B) |
+| `margin-off` / `margin-on` | live: `extra_ms=0` / `300`, the default (the re-arm A/B) |
 | `rt-on` / `rt-off` | live: `SCHED_FIFO 30` / normal on the audio thread found in `cpaac.log` |
 | `finalize` | write `finalize-out/state.txt`, reset the config to the compiled defaults, re-arm autostart, trial 0 |
 | `reboot` | restart the head unit (no pinhole) |
