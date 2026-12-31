@@ -4,6 +4,8 @@ Notable changes to `addioCable` (wireless CarPlay and Android Auto for Linux Gen
 
 ## Unreleased
 
+- Experimental opt-in `aa-gal-latest` USB marker: Android Auto protocol `6.2` instead of `1.6`, which adds parked video apps such as YouTube while stationary, if the phone allows them, without the `aa-dhu-on` names. The car's receiver (version 1.5) answers a message that it does not know with "unexpected message", on which the phone ends the session; at `6.2` `libcpaac.so` drops such messages and logs their channel, type and length (`aaw-gal:` lines in `cpaac.log`). No firmware offsets: if the receiver of a firmware cannot be made to call the guard, or the phone refuses the version, the car asks for `1.6`. Driving status and speed messages are not touched. `aa-gal-16` goes back to the default, `aa-gal-stock` to the car's `1.5`. Ported from NDG, where it is confirmed on a Hyundai Inster (`260128`); not yet tried on a car in addioCable.
+
 ## v1.2.105-beta19 (2026-12-31)
 
 - IONIQ 6 usable battery capacity learning (`#237`, contributed by `@Kobe-Wulteputte`): learns real usable battery energy in `Auto` mode from 29-bit CAN-FD `0x0942_5A02` + `0x0BC2_FA02` (`SoC >= 60%`, not charging, `32..92 kWh` bounded with 7/8 EMA and `750 Wh` hysteresis) and persists `/rw_data/om/ev-capacity` across restarts while preserving explicit user kWh presets.

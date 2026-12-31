@@ -321,7 +321,7 @@ ALL_MARKERS=(
 	ht40-on ht40-off vht80-on vht80-off no-vht vht-on band-24 band-5
 	apsd-on apsd-off ampdu-stock ampdu-lowlat ampdu-txaggr-on ampdu-txaggr-off p2p-on p2p-off
 	alertpcm-on alertpcm-off altopus48-on altopus48-off
-	frames-on frames-off delay-on delay-off aa-precond-on aa-precond-off aa-dhu-on aa-dhu-off
+	frames-on frames-off delay-on delay-off aa-precond-on aa-precond-off aa-dhu-on aa-dhu-off aa-gal-latest aa-gal-16 aa-gal-stock
 	smooth-off smooth-max3 smooth-max6 smooth-max15 clear-smooth
 	margin-on margin-off rt-on rt-off
 	set-display clear-display display-stock finalize reboot reboot-hu

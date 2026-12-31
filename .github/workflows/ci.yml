@@ -160,6 +160,7 @@ jobs:
           sh tests/dual-nav.sh
           sh tests/aa-dpi.sh
           sh tests/aa-dhu.sh
+          sh tests/aa-gal.sh
           sh tests/aa-split.sh
           sh tests/aa-audio-latency.sh
           sh tests/aa-session.sh
