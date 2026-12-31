@@ -12,6 +12,7 @@ cat > "$TMP/shim.c" <<E3
 #define _GNU_SOURCE
 #include "$SRC"
 void test_engine(void *e) { g_engine_main = e; }
+void test_nav(int status) { aaw_nav_status_cb(NULL, status); }
 E3
 cat > "$TMP/car.c" <<'E3'
 #define _GNU_SOURCE
@@ -29,6 +30,9 @@ enum { WIRED = 0, WIFI = 1, NONE = 2 };
 #define STR "NSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"
 #define SYM(s) __asm__(s)
 static volatile int est, type = NONE, byebye, cleared;
+/* The pipe of the car's ReadaheadThread: the thread closes its end when the session ends, TransportBase::abortReads()
+ * closes the same number once more. What was opened in between is closed with it. */
+static int ahead[2] = { -1, -1 };
 static Str id; static void *dlm[8], *dm[16], *cb[2]; static long aam[4];
 void *mainp SYM("_ZN5Timer7mAAMainE"), *cbp SYM("_ZN13RfcommManager22mDeviceManagerCallbackE");
 void cpaac_log_ext(const char *f, ...) { va_list a; va_start(a, f); printf("   log: "); vprintf(f, a); puts(""); va_end(a); }
@@ -40,9 +44,9 @@ void set1(void *a, unsigned char b) SYM("_ZN16CAndroidAutoMain18setAASettingStat
 void set2(void *a, Str *p, void *w) SYM("_ZN16CAndroidAutoMain21setWifiConnectionInfoERK" STR "RK8WifiInfo"); void set2(void *a, Str *p, void *w) {}
 void cbt(void *a, Str *p) SYM("_ZN16CAndroidAutoMain28sendCloseBluetoothConnectionERK" STR); void cbt(void *a, Str *p) {}
 unsigned char isest(void *a) SYM("_ZN16CAndroidAutoMain16isAAPEstablishedEv"); unsigned char isest(void *a) { return est; }
-void bye(void *a, int r) SYM("_ZN16CAndroidAutoMain20requestByeByeMessageEi"); void bye(void *a, int r) { byebye++; est = 0; type = NONE; id.n = 0; }
+void bye(void *a, int r) SYM("_ZN16CAndroidAutoMain20requestByeByeMessageEi"); void bye(void *a, int r) { byebye++; est = 0; type = NONE; id.n = 0; if (ahead[1] >= 0) close(ahead[1]); }
 void wsvc(void *a, unsigned char b) SYM("_ZN13DeviceManager14setWifiServiceEb"); void wsvc(void *a, unsigned char b) {}
-void ctcp(void *a, unsigned char b) SYM("_ZN13DeviceManager18closeTcpConnectionEb"); void ctcp(void *a, unsigned char b) { cleared++; }
+void ctcp(void *a, unsigned char b) SYM("_ZN13DeviceManager18closeTcpConnectionEb"); void ctcp(void *a, unsigned char b) { cleared++; if (ahead[1] >= 0) close(ahead[1]); ahead[1] = -1; }
 int gett(void *a) SYM("_ZN13DeviceManager13getDeviceTypeEv"); int gett(void *a) { return type; }
 void sett(void *a, int t) SYM("_ZN13DeviceManager13setDeviceTypeE10DeviceType"); void sett(void *a, int t) { type = t; }
 void cdlm(void *a, Str *s, unsigned char b) SYM("_ZN13DeviceManager22clearDeviceListManagerERK" STR "b"); void cdlm(void *a, Str *s, unsigned char b) { cleared++; }
@@ -55,7 +59,7 @@ unsigned char inv(void *o, const char *m, int c, Arg r, Arg a, Arg b, Arg d, Arg
 void *repl(Str *s, size_t o, size_t n, const char *c, size_t l) SYM("_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE10_M_replaceEmmPKcm");
 void *repl(Str *s, size_t o, size_t n, const char *c, size_t l) { if (l > 15) s->p = malloc(l + 1); memcpy(s->p, c, l); s->p[l] = 0; s->n = l; return s; }
 void del(void *p) SYM("_ZdlPv"); void del(void *p) { free(p); }
-extern void test_engine(void *);
+extern void test_engine(void *), test_nav(int);
 extern long _ZN16CAndroidAutoMain6deinitEv(void *);
 
 static int bad;
@@ -74,6 +78,11 @@ static int nav; static int ends(int ms) {	/* "S 0" messages */
 	while ((r = recv(nav, b, sizeof b - 1, MSG_DONTWAIT)) > 0) { b[r] = 0; for (char *p = b; (p = strstr(p, "S\t0")); p++) n++; }
 	return n;
 }
+static int arrives(const char *w) {	/* one message, whatever comes before it */
+	char b[4096]; ssize_t r;
+	while ((r = recv(nav, b, sizeof b - 1, MSG_DONTWAIT)) > 0) { b[r] = 0; if (!strcmp(b, w)) return 1; }
+	return 0;
+}
 #define R CPAAC_RUNDIR "/"
 int main(void) {
 	static long engine; test_engine(&engine);
@@ -87,11 +96,14 @@ int main(void) {
 	check(size(R "aa.active") < 0 && size(R "aa.handover") < 0 && size(R "aa.rx_seq") < 0, "nothing is left of a killed session");
 	unlink(R "aa.active"); unlink(R "aa.handover"); unlink(R "aa.rx_seq");
 
+	if (pipe(ahead)) { perror("pipe"); return 1; }
 	int a = dial(R "aa_spp.sock"); usleep(300000); est = 1; type = WIFI;
 	check(waitfile(R "aa.active") && waitfile(R "aa.rx_seq"), "a wireless session has its files");
 	int c = dial(AAW_CTRL_SOCK); char b[16]; if (write(c, "DISCONNECT\n", 11) != 11 || read(c, b, 15) < 1) return 1; close(c); close(a);
 	a = dial(R "aa_spp.sock"); usleep(300000); est = 1; type = WIFI;
 	check(waitfile(R "aa.active") && waitfile(R "aa.rx_seq"), "the next one at once: it has its own files");
+	test_nav(1);
+	check(arrives("S\t1\n"), "guidance arrives after a forced reconnect that came before the first route");
 	est = 0; usleep(700000); close(a); id.n = 0; type = NONE; usleep(300000);
 	check(size(R "aa.active") < 0 && ends(0) > 0, "its end");
 

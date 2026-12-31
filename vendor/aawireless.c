@@ -472,7 +472,6 @@ static NavTurnCbFn   g_orig_nav_turn   = NULL;
 static NavDistCbFn   g_orig_nav_dist   = NULL;
 static int g_nav_dummy_installed = 0;
 static pthread_mutex_t g_nav_mu = PTHREAD_MUTEX_INITIALIZER;
-static int g_nav_fd = -1;
 
 /* Crash-proof dummy INavigationStatusServiceCB (zero hardcoded offsets).
  * Stock AppProjection never calls setInstanceINavigationStatusServiceCB, leaving
@@ -531,17 +530,18 @@ static void aaw_nav_send(const char *msg, size_t len)
 	sa.sun_family = AF_UNIX;
 	snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", AAW_NAV_SOCK);
 
+	/* A socket for each message, never one that is kept: at the end of a session the car's
+	 * TransportBase::abortReads() closes the pipe ends that ReadaheadThread and WriteaheadThread
+	 * have closed already. A kept socket that was first opened by the "S 0" of a teardown got such
+	 * a number, was closed with it, and every later message was lost until the next start. */
 	pthread_mutex_lock(&g_nav_mu);
-	if (g_nav_fd < 0) {
-		g_nav_fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-		if (g_nav_fd >= 0) {
-			(void)fsetxattr(g_nav_fd, "security.SMACK64IPIN", "*", 1, 0);
-			(void)fsetxattr(g_nav_fd, "security.SMACK64IPOUT", "@", 1, 0);
-		}
-	}
-	if (g_nav_fd >= 0) {
-		(void)sendto(g_nav_fd, msg, len, MSG_DONTWAIT | MSG_NOSIGNAL,
+	int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	if (fd >= 0) {
+		(void)fsetxattr(fd, "security.SMACK64IPIN", "*", 1, 0);
+		(void)fsetxattr(fd, "security.SMACK64IPOUT", "@", 1, 0);
+		(void)sendto(fd, msg, len, MSG_DONTWAIT | MSG_NOSIGNAL,
 			     (const struct sockaddr *)&sa, sizeof(sa));
+		close(fd);
 	}
 	pthread_mutex_unlock(&g_nav_mu);
 }
