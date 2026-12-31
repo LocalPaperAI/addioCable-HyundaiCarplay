@@ -3513,6 +3513,12 @@ async fn run(mut c: conf::Conf) {
                         if let Err(e) = wr.write_all(&d).await {
                             log!("tunnel: link input closed: {e}");
                             tun = None;
+                            // `tun` is gone, so neither the task's own end nor Up::End cleans up after this
+                            if let Some(line) = tun_frames.flush(Instant::now()) {
+                                log!("{line}");
+                            }
+                            state("tunnel_end");
+                            hud.end("the CarPlay tunnel link closed");
                             resyncs = 0;
                             dropped_idle = 0;
                             set_vbtd_cp_projection_state(&conn, &adapters, &mut vbtd_cp_proj_mac, None, false).await;

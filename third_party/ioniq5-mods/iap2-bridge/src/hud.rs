@@ -1052,6 +1052,8 @@ pub struct Hud {
     arrived_at: Option<Instant>,
     arrived_latched: bool,
     sent: Frames,
+    /// the idle batch met a full queue: Some(the lanes too). Sent by `tick`, or in front of new guidance
+    idle_pending: Option<bool>,
     active: bool,
     cp_session_alive: bool,
     aa_guiding: bool,
@@ -1317,6 +1319,7 @@ impl Hud {
             arrived_at: None,
             arrived_latched: false,
             sent: Frames::default(),
+            idle_pending: None,
             active: false,
             cp_session_alive: false,
             aa_guiding: false,
@@ -1657,6 +1660,7 @@ impl Hud {
                 // AppNavi's active cluster arrows are never overwritten; switching back to phone
                 // TBT later will re-emit a complete frame set cleanly.
                 self.active = false;
+                self.idle_pending = None;
                 self.sent = Frames::default();
                 self.last_note.clear();
             } else {
@@ -1680,6 +1684,9 @@ impl Hud {
         self.redetect_profile();
         let was_onboard = self.onboard_tbt;
         let onboard = self.refresh_onboard_tbt();
+        if let (Some(lanes), false) = (self.idle_pending, self.active) {
+            self.send_idle(lanes);
+        }
         let stale_limit = if self.aa_guiding { AA_STALE } else { STALE };
         let keep_cp_alive =
             carplay_session_alive && self.active && !self.aa_guiding && self.route.state == Some(1);
@@ -2436,8 +2443,22 @@ impl Hud {
         self.active = false;
         log!("hud: guidance blanked ({why}) - cluster/HUD back to no guidance");
         self.disown();
-        let out: Vec<Out> = match self.profile {
-            Profile::Unknown => return,
+        let lanes = self.sent.lanes.is_some();
+        self.sent = Frames::default();
+        self.last_note.clear();
+        self.send_idle(lanes);
+    }
+
+    /// The idle batch. A full queue keeps it pending for `tick`: the cluster must not go on showing the last arrow.
+    fn send_idle(&mut self, lanes: bool) {
+        let out = self.idle_frames(lanes);
+        self.idle_pending = (!self.send(out)).then_some(lanes);
+    }
+
+    /// The built-in nav's "no guidance" frames (`lanes`: the lane display too).
+    fn idle_frames(&self, lanes: bool) -> Vec<Out> {
+        match self.profile {
+            Profile::Unknown => Vec::new(),
             Profile::Gen3 => {
                 let mut v: Vec<Out> = [
                     (0x4CC, [0x03, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF0]),
@@ -2453,7 +2474,7 @@ impl Hud {
                 v.push(tp(0x6E7, &BLANK_STREET));
                 v.push(tp(0x6E7, &BLANK_LIST));
                 v.push(tp(0x6E7, &BLANK_DEST));
-                if self.sent.lanes.is_some() {
+                if lanes {
                     let mut z = vec![0u8; 81];
                     z[0] = BLANK_LANES[0];
                     v.push(tp(0x680, &z));
@@ -2479,10 +2500,7 @@ impl Hud {
                 v.push(tp(0x49B, &BLANK_DEST_2D));
                 v
             }
-        };
-        self.sent = Frames::default();
-        self.last_note.clear();
-        let _ = self.send(out);
+        }
     }
 
     /// The CarPlay/Android Auto session or the phone went away.
@@ -2836,8 +2854,13 @@ impl Hud {
             log!("hud: -> {note} ({} m)", self.route.dist_to_maneuver.unwrap_or(0));
             self.last_note = note;
         }
+        // what the last route left behind (lanes, a street) and this one may not overwrite
+        if let Some(lanes) = self.idle_pending {
+            out.splice(0..0, self.idle_frames(lanes));
+        }
         let sent_ok = out.is_empty() || self.send(out);
         if sent_ok {
+            self.idle_pending = None;
             self.sent = f;
         }
         if refresh == Refresh::All {
@@ -4372,6 +4395,43 @@ mod tests {
             h.on_frame(&upd(1, 425));
             assert!(!is_near(&h), "{profile:?}: new maneuver at 425 m starts far");
         }
+    }
+
+    #[test]
+    fn idle_frames_that_met_a_full_queue_are_sent_later() {
+        let idle = wire_can(0x4CC, &[0x08, 0, 0, 0, 0, 0, 0, 0]);
+        let ended_with_a_full_queue = || {
+            let mut h = hud();
+            let (tx, rx) = mpsc::sync_channel(HUD_QUEUE_CAP);
+            h.out = Some(tx);
+            for (_, f) in demo_route().into_iter().take(5) {
+                h.on_frame(&f);
+            }
+            assert!(h.active);
+            while h.send(vec![can(0x4CC, &[0xFF; 8])]) {}
+            h.end("test");
+            h.tick();
+            let sent: Vec<Vec<u8>> = rx.try_iter().flatten().map(|o| match o { Out::Can(w) | Out::Tp(_, w) => w }).collect();
+            assert!(!sent.contains(&idle), "the queue was full");
+            (h, rx)
+        };
+        let count = |rx: &mpsc::Receiver<Vec<Out>>| rx.try_iter().flatten().filter(|o| matches!(o, Out::Can(w) if *w == idle)).count();
+        let (mut h, rx) = ended_with_a_full_queue();
+        h.tick();
+        assert_eq!(count(&rx), 1, "sent when there is room again");
+        h.tick();
+        assert_eq!(count(&rx), 0, "and only once");
+        // a new route: once in front of it, never over it
+        let (mut h, rx) = ended_with_a_full_queue();
+        for (_, f) in demo_route().into_iter().take(5) {
+            h.on_frame(&f);
+        }
+        assert!(h.active);
+        let icons: Vec<Vec<u8>> = rx.try_iter().flatten().filter_map(|o| match o { Out::Can(w) if w[4..6] == idle[4..6] => Some(w), _ => None }).collect();
+        assert_eq!(icons.iter().filter(|w| **w == idle).count(), 1);
+        assert_ne!(icons.last(), Some(&idle));
+        h.tick();
+        assert_eq!(count(&rx), 0, "guidance has started again");
     }
 
     #[test]
