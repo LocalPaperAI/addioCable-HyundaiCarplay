@@ -15,6 +15,7 @@
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::time::Instant;
 use std::sync::{Arc, Mutex};
 use iap2_csm::CsmMessage;
 use iap2_csm::messages::communications::CallStateUpdate;
@@ -28,6 +29,8 @@ const FT_STATE_FINISH: u32 = 11;
 const FT_SETUP_NOWPLAYING_ARTWORK: u32 = 2;
 const MAX_ARTWORK_BYTES: usize = 2 * 1024 * 1024;
 const TX_QUEUE_CAP: usize = 16;
+/// an elapsed time this far from where playback should be is a seek or a restart, not a tick
+const SEEK_JUMP_MS: u64 = 3000;
 
 #[derive(Default)]
 struct MarshalBuf {
@@ -216,13 +219,28 @@ struct NowPlayingSig {
     status: Option<u8>,
     app_name: Option<String>,
     app_bundle_id: Option<String>,
+    /// the last elapsed time, and when it came
+    pos: Option<(u32, Instant)>,
 }
 
 impl NowPlayingSig {
     /// Merge non-elapsed fields from `u` and return `true` iff visible metadata or playback state changed.
     /// Dropping pure `elapsed_ms` ticks (2-3 Hz from iOS) avoids hammering LG's unsynchronized
     /// `QString::operator=` inside `AppProjection` (`iAp2ConectionHandleEventNowPlayingUpdate` -> Signal 6).
+    /// A jump away from where playback should be (seek, restart) is passed on: nothing else tells the car.
+    #[cfg(test)]
     fn apply(&mut self, u: &NowPlayingUpdate) -> bool {
+        self.apply_at(u, Instant::now())
+    }
+
+    /// where playback should be at `now`: the last elapsed time, plus the time since while playing
+    fn expected_ms(&self, now: Instant) -> Option<u64> {
+        let (ms, at) = self.pos?;
+        let playing = self.status == Some(status_code(PlaybackStatus::Playing));
+        Some(u64::from(ms) + if playing { now.saturating_duration_since(at).as_millis() as u64 } else { 0 })
+    }
+
+    fn apply_at(&mut self, u: &NowPlayingUpdate, now: Instant) -> bool {
         let mut next = self.clone();
         if let Some(mi) = &u.media_item_attributes {
             if mi.persistent_id.is_some() || mi.title.is_some() {
@@ -254,12 +272,23 @@ impl NowPlayingSig {
                 next.app_bundle_id = pb.app_bundle_id.clone();
             }
         }
-        if next == *self {
-            false
-        } else {
-            *self = next;
-            true
-        }
+        let changed = next != *self;
+        let elapsed = u.playback_attributes.as_ref().and_then(|pb| pb.elapsed_ms);
+        let expected = self.expected_ms(now);
+        // while winding (SeekForward / SeekBackward) the position races on purpose
+        let winding = [PlaybackStatus::SeekForward, PlaybackStatus::SeekBackward].map(status_code).map(Some).contains(&self.status);
+        let jumped = !winding && matches!((elapsed, expected), (Some(e), Some(x)) if u64::from(e).abs_diff(x) > SEEK_JUMP_MS);
+        let new_track = next.persistent_id != self.persistent_id || next.title != self.title;
+        next.pos = match elapsed {
+            // the place it started from stays, so that the first tick after it is a jump
+            Some(_) if winding && next.status == self.status && !new_track => self.pos,
+            Some(e) => Some((e, now)),
+            None if new_track => None,
+            // so that a pause stops the clock where it was
+            None => expected.map(|x| (x.min(u64::from(u32::MAX)) as u32, now)),
+        };
+        *self = next;
+        changed || jumped
     }
 }
 
@@ -359,7 +388,7 @@ impl Bridge {
         };
         {
             let mut sig = self.sig.lock().unwrap_or_else(|e| e.into_inner());
-            if !sig.apply(&update) {
+            if !sig.apply_at(&update, Instant::now()) {
                 return;
             }
             self.tell(crate::mute::Event::Media {
@@ -490,6 +519,7 @@ mod tests {
         assert!(sig.apply(&track1), "initial track must be forwarded");
 
         // 2-3 Hz pure elapsed_ms ticks must all be suppressed
+        let start = Instant::now();
         for ms in [500, 1000, 1500, 2000, 45_000] {
             let tick = NowPlayingUpdate {
                 media_item_attributes: None,
@@ -500,7 +530,7 @@ mod tests {
                     app_bundle_id: None,
                 }),
             };
-            assert!(!sig.apply(&tick), "elapsed_ms-only tick ({ms} ms) must be dropped");
+            assert!(!sig.apply_at(&tick, start + std::time::Duration::from_millis(ms.into())), "elapsed_ms-only tick ({ms} ms) must be dropped");
         }
 
         // Play -> Pause transition must be forwarded even with no MediaItemAttributes
@@ -531,5 +561,35 @@ mod tests {
             playback_attributes: None,
         };
         assert!(sig.apply(&track2), "new track must be forwarded");
+    }
+
+    #[test]
+    fn a_seek_or_restart_is_forwarded_and_steady_playback_is_not() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let pb = |status, elapsed_ms| NowPlayingUpdate {
+            media_item_attributes: None,
+            playback_attributes: Some(PlaybackAttributes { status, elapsed_ms, app_name: None, app_bundle_id: None }),
+        };
+        let tick = |ms| pb(None, Some(ms));
+        let mut sig = NowPlayingSig::default();
+        assert!(sig.apply_at(&pb(Some(PlaybackStatus::Playing), Some(10_000)), at(0)));
+        for k in 1..=120u32 {
+            assert!(!sig.apply_at(&tick(10_000 + k * 500), at(u64::from(k) * 500)), "tick {k}");
+        }
+        assert!(sig.apply_at(&tick(120_000), at(60_500)), "seek");
+        assert!(!sig.apply_at(&tick(120_500), at(61_000)));
+        assert!(sig.apply_at(&tick(0), at(61_500)), "restart");
+        assert!(!sig.apply_at(&tick(2_400), at(63_500)), "a little drift is a tick");
+        // paused: the clock stands still, also without an elapsed time in the message
+        assert!(sig.apply_at(&pb(Some(PlaybackStatus::Paused), None), at(64_000)));
+        assert!(!sig.apply_at(&tick(2_900), at(90_000)));
+        assert!(sig.apply_at(&tick(30_000), at(91_000)), "seek while paused");
+        assert!(sig.apply_at(&pb(Some(PlaybackStatus::SeekForward), Some(30_000)), at(92_000)));
+        assert!(!sig.apply_at(&tick(60_000), at(92_500)), "winding");
+        // it ends without a word about where: the next tick says it, once
+        assert!(sig.apply_at(&pb(Some(PlaybackStatus::Playing), None), at(93_000)));
+        assert!(sig.apply_at(&tick(90_500), at(93_500)), "where winding ended");
+        assert!(!sig.apply_at(&tick(91_000), at(94_000)));
     }
 }
