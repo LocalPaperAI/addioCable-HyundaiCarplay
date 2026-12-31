@@ -4767,18 +4767,19 @@ int _ZN12SensorSource12routeMessageEhtRK10shared_ptrI8IoBufferE(
  *        destination distance, ETA, time_to_arrival_seconds) and 0x8003 REROUTING (3) (#45)
  *   > 1.7  the newer display, audio and media gates, among them parked video apps (YouTube) without
  *        the Desktop Head Unit names of #199, as far as the phone allows them
- * We ask for AAW_GAL_LATEST. The 1.5 receiver has no handler for some messages of the newer versions:
+ * We ask for 1.6, or with the option aa-gal-latest for AAW_GAL_LATEST. The 1.5 receiver has no handler for some messages of the newer versions:
  * the endpoint returns "unexpected", MessageRouter::routeMessage then calls sendUnexpectedMessage
  * (00 ff), and the phone ends the session on that. The guard below drops such a message and logs its
  * channel, type and length (never its content) instead.
  *
  * No firmware offsets: plain symbol interposition, as for queueOutgoing. Before a version above 1.7 is
  * asked for, aaw_gal_guard_bound() checks in the relocations of the loaded libreceiver-lib.so that its
- * own calls really land here. On a firmware where they do not, 1.6 is asked for, as before the guard.
+ * own calls really land here (260128 and 260820 bind them at load time; slots of a lazily bound build that
+ * still point into the library itself are set to the guard there). On a firmware where they do not, 1.6 is asked for, as before the guard.
  * The same after the phone has refused the newer version once.
  *
- * AAW_GAL_RUN_FILE / AAW_GAL_OM_FILE pin a version: "1.5" (stock), "1.6", or any other "M.m" to find the
- * step that a phone has trouble with. /run/iap2bt/aa.pdk15 still means stock. Read at each connection. */
+ * AAW_GAL_RUN_FILE / AAW_GAL_OM_FILE: "latest", "1.5" (stock), or any other "M.m" to find the step that a
+ * phone has trouble with; without them 1.6. /run/iap2bt/aa.pdk15 still means stock. Read at each connection. */
 typedef void (*QueueOutgoingUnencFn)(void *, uint8_t, void *, size_t);
 typedef int (*NavRouteMsgFn)(void *, uint8_t, uint16_t, const void *);
 typedef int (*MrRouteMsgFn)(void *, uint8_t, const void *);
@@ -4815,16 +4816,20 @@ static unsigned aaw_gal_wanted(void)
 	char v[32] = "";
 	if ((read_small_file(AAW_GAL_RUN_FILE, v, sizeof(v)) != 0 || !v[0]) &&
 	    (read_small_file(AAW_GAL_OM_FILE, v, sizeof(v)) != 0 || !v[0])) {
-		return AAW_GAL_LATEST;
+		return AAW_GAL_NAV;
 	}
+	if (strcmp(v, "latest") == 0) return AAW_GAL_LATEST;
 	unsigned maj = 0, min = 0;
 	char extra = 0;
 	if (sscanf(v, "%3u.%3u%c", &maj, &min, &extra) == 2 && maj >= 1 && maj <= 255 && min <= 255) {
 		unsigned ver = (maj << 8) | min;
 		return ver < AAW_GAL_STOCK ? AAW_GAL_STOCK : ver;
 	}
-	return AAW_GAL_LATEST;
+	return AAW_GAL_NAV;
 }
+
+int _ZN13MessageRouter12routeMessageEhRK10shared_ptrI8IoBufferE(void *router, uint8_t ch, const void *io_sp);
+int _ZN13MessageRouter21sendUnexpectedMessageEh(void *router, uint8_t ch);
 
 typedef struct {
 	int route, unexp;	/* 1 = libreceiver-lib.so calls ours, -1 = it calls another one, 0 = no such call */
@@ -4864,7 +4869,16 @@ static int aaw_gal_phdr_cb(struct dl_phdr_info *info, size_t size, void *data)
 		int *res = strcmp(s, AAW_SYM_MR_ROUTE) == 0 ? &b->route :
 			   strcmp(s, AAW_SYM_MR_UNEXP) == 0 ? &b->unexp : NULL;
 		if (!res) continue;
-		void *target = __atomic_load_n((void **)(info->dlpi_addr + jmprel[i].r_offset), __ATOMIC_ACQUIRE);
+		void **slot = (void **)(info->dlpi_addr + jmprel[i].r_offset);
+		void *target = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+		void *ours = res == &b->route ? (void *)_ZN13MessageRouter12routeMessageEhRK10shared_ptrI8IoBufferE
+					      : (void *)_ZN13MessageRouter21sendUnexpectedMessageEh;
+		Dl_info dli;
+		/* not called yet (lazy binding) or bound to the library's own function; a hook of others is left alone */
+		if (aaw_is_self_addr(ours) && dladdr(target, &dli) != 0 &&
+		    (uintptr_t)dli.dli_fbase == (uintptr_t)info->dlpi_addr && patch_got_entry(slot, ours)) {
+			target = ours;
+		}
 		*res = aaw_is_self_addr(target) ? 1 : -1;
 	}
 	return 1;

@@ -45,9 +45,9 @@
 #   aa-dhu-on/off  experimental: report the car to Android Auto as Google's Desktop Head Unit, for official parked apps
 #                  (YouTube, Layby) while stationary; driving restrictions are not touched (off by default; kept across
 #                  boots) -> live reconnect.
-#   aa-gal-latest / aa-gal-16 / aa-gal-stock  Android Auto protocol version to ask the phone for: 6.2 (default; parked video
-#                  apps such as YouTube, if the phone allows them), 1.6 (rich cluster directions only) or the car's 1.5
-#                  -> live reconnect.
+#   aa-gal-latest / aa-gal-16 / aa-gal-stock  Android Auto protocol version to ask the phone for: 6.2 (experimental; parked
+#                  video apps such as YouTube, if the phone allows them), 1.6 (default; rich cluster directions) or the
+#                  car's 1.5 -> live reconnect.
 #   corners-on     live: ask the phone for a square CarPlay picture, no black rounded corners (cornerMasks)
 #   corners-viewarea / corners-mask  live: the same plus a view area / plus the phone's mask feature
 #   corners-off    live: back to the phone's own rounded corners (default)
@@ -904,10 +904,10 @@ if has_marker aa-dhu-on || has_marker aa-dhu-off; then
 	end_unless_deploy
 fi
 
-# Android Auto: the protocol version to ask the phone for (vendor/aawireless.c); no file = the latest
+# Android Auto: the protocol version to ask the phone for (vendor/aawireless.c); no file = 1.6
 if has_marker aa-gal-latest || has_marker aa-gal-16 || has_marker aa-gal-stock; then
 	_aagal=""
-	if has_marker aa-gal-stock; then _aagal=1.5; elif has_marker aa-gal-16; then _aagal=1.6; fi
+	if has_marker aa-gal-stock; then _aagal=1.5; elif has_marker aa-gal-16; then :; else _aagal=latest; fi
 	if [ -z "$_aagal" ]; then
 		rm -f /rw_data/om/iap2/aa_gal /run/iap2bt/aa.gal
 	else
@@ -915,7 +915,7 @@ if has_marker aa-gal-latest || has_marker aa-gal-16 || has_marker aa-gal-stock; 
 		echo "$_aagal" > /rw_data/om/iap2/aa_gal; open_smack /rw_data/om/iap2/aa_gal
 		if [ -d /run/iap2bt ]; then echo "$_aagal" > /run/iap2bt/aa.gal; open_smack /run/iap2bt/aa.gal; fi
 	fi
-	log "aa-gal: ${_aagal:-latest} (live wireless AA reconnect triggered)"
+	log "aa-gal: ${_aagal:-1.6} (live wireless AA reconnect triggered)"
 	if [ -d /run/iap2bt ]; then echo gal > /run/iap2bt/aa.reconn; open_smack /run/iap2bt/aa.reconn; fi
 	consume_marker aa-gal-latest; consume_marker aa-gal-16; consume_marker aa-gal-stock
 	end_unless_deploy

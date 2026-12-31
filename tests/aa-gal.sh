@@ -2,8 +2,9 @@
 # tests/aa-gal.sh - the Android Auto protocol version that is asked for, and the unknown-message guard.
 #   vendor/aawireless.c, extracted into a library in front of a small libreceiver-lib.so whose functions call each
 #   other as the car's do:
-#   - 1.5 becomes 6.2; aa_gal / aa.gal pin another version; aa.pdk15 and aa.off leave the car's own
+#   - 1.5 becomes 1.6, with "latest" 6.2; aa_gal / aa.gal can pin another version; aa.pdk15 and aa.off leave the car's own
 #   - above 1.7 a message without a handler is dropped; handled ones, channel control and 1.x stay as they are
+#   - a receiver bound at load time and a lazily bound one, from the very first connection on
 #   - a firmware whose receiver does not call the guard gets 1.6, and so does a phone that refused 6.2
 #   usb-control/payload.sh: the markers; templates/iap2_bridge.sh.in: set again at boot
 set -eu
@@ -15,10 +16,13 @@ trap 'rm -rf "$TMP"' EXIT
 fail() { echo "FAIL: $*"; exit 1; }
 
 { awk '/^static void \*aaw_self_dso_base\(void\)$/ { on = 1 } /^static void \*resolve_lhu_real_sym/ { exit } on { print }' "$SRC"
+  awk '/^static int get_vma_prot\(uintptr_t addr\)$/ { on = 1 } on { print } on && /^}/ { exit }' "$SRC"
+  awk '/^static int patch_got_entry/ { on = 1 } on { print } on && /^}/ { exit }' "$SRC"
   awk '/^static uintptr_t elf_dyn_ptr/ { on = 1 } on { print } on && /^}/ { exit }' "$SRC"
   awk '/^\/\* ---- Android Auto protocol \(GAL\) version/ { on = 1 } on { print } /^\/\* ---- end of GAL version/ { exit }' "$SRC"
 } > "$TMP/gal.inc"
-grep -q '^static int aaw_is_self_addr' "$TMP/gal.inc" && grep -q '^static uintptr_t elf_dyn_ptr' "$TMP/gal.inc" &&
+grep -q '^static int aaw_is_self_addr' "$TMP/gal.inc" && grep -q '^static int patch_got_entry' "$TMP/gal.inc" &&
+	grep -q '^static uintptr_t elf_dyn_ptr' "$TMP/gal.inc" &&
 	grep -q '^/\* ---- end of GAL version' "$TMP/gal.inc" || fail "blocks not found"
 
 cat > "$TMP/shim.c" <<'E2'
@@ -31,6 +35,8 @@ cat > "$TMP/shim.c" <<'E2'
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #define AAW_GAL_RUN_FILE "./aa.gal"
 #define AAW_GAL_OM_FILE  "./om_aa_gal"
 enum { AAW_F_OFF = 1u << 0, AAW_F_PDK15 = 1u << 12 };
@@ -114,8 +120,8 @@ static void want_stock_replies(void)
 
 int main(void)
 {
-	want_stock_replies();
-	assert(asked() == 0x602);
+	/* first of all, as in the car: no message has gone through the receiver yet */
+	put("aa.gal", "latest\n"); assert(asked() == 0x602 && !strstr(t_log, "not in place"));
 	car_answer(6, 2, 0); assert(t_status == 0 && strstr(t_log, "the phone answered 6.2 status=0"));
 	int h = t_handled, n = t_unexpected;
 	assert(car_message(0x8003) == 0 && t_handled == h + 1);
@@ -126,20 +132,21 @@ int main(void)
 	assert(car_channel_control() == 7 && t_unexpected == n + 1);
 
 	/* the settings; at 1.x nothing is dropped */
+	unlink("aa.gal"); assert(asked() == 0x106); want_stock_replies();
 	put("aa.gal", "1.6\n"); assert(asked() == 0x106); want_stock_replies();
 	put("aa.gal", "1.5\n"); assert(asked() == 0x105); want_stock_replies();
 	put("aa.gal", "5.1\n"); assert(asked() == 0x501); assert(car_message(0x9001) == 0);
 	put("aa.gal", "1.0\n"); assert(asked() == 0x105);
-	put("aa.gal", "abc\n"); assert(asked() == 0x602);
-	put("aa.gal", "6.2x\n"); assert(asked() == 0x602);
+	put("aa.gal", "abc\n"); assert(asked() == 0x106);
+	put("aa.gal", "6.2x\n"); assert(asked() == 0x106);
 	unlink("aa.gal");
-	put("om_aa_gal", "1.6\n"); assert(asked() == 0x106); unlink("om_aa_gal");
+	put("om_aa_gal", "latest\n"); assert(asked() == 0x602);
 	t_flags = 1u << 12; assert(asked() == 0x105); want_stock_replies();
 	t_flags = 1u << 0;  assert(asked() == 0x105); want_stock_replies();
 	t_flags = 0;
 
 	/* refused at 1.6: no change; refused at 6.2: 1.6 from the next connection on */
-	put("aa.gal", "1.6"); assert(asked() == 0x106); car_answer(1, 7, 0xffff); unlink("aa.gal");
+	put("aa.gal", "1.6"); assert(asked() == 0x106); car_answer(1, 7, 0xffff); unlink("aa.gal");	/* om_aa_gal: latest */
 	assert(asked() == 0x602); car_answer(1, 7, 0xffff); assert(t_status == 0xff);
 	assert(asked() == 0x106); want_stock_replies();
 	return 0;
@@ -150,11 +157,13 @@ E2
 cat > "$TMP/half.c" <<'E2'
 #include <assert.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 extern char t_log[]; extern uint8_t t_vreq[6]; extern int t_unexpected;
 void car_connect(void); int car_message(int);
 int main(void)
 {
+	FILE *f = fopen("aa.gal", "w"); assert(f); fputs("latest", f); fclose(f);
 	car_connect();
 	assert(t_vreq[3] == 1 && t_vreq[5] == 6 && strstr(t_log, "guard not in place"));
 	assert(car_message(0x9001) == 7 && t_unexpected == 1);
@@ -168,8 +177,9 @@ set -eu
 F="-g -Wall -Wextra -Werror ${SAN:-}"
 L="-Wl,--no-as-needed -Wl,-rpath,$PWD"
 "$CC" $F -Wno-unused-function -shared -fPIC -fvisibility=hidden -o libshim.so shim.c -ldl -lpthread
-mkdir plt half
-"$CC" $F -O0 -shared -fPIC -Wl,-soname,libreceiver-lib.so -o plt/libreceiver-lib.so recv.c
+mkdir plt lazy half
+"$CC" $F -O0 -shared -fPIC -Wl,-soname,libreceiver-lib.so -Wl,-z,relro,-z,now -o plt/libreceiver-lib.so recv.c
+"$CC" $F -O0 -shared -fPIC -Wl,-soname,libreceiver-lib.so -Wl,-z,lazy -o lazy/libreceiver-lib.so recv.c
 # hidden aliases: only the two guard functions are called directly
 sed -e 's/return _ZN13MessageRouter21sendUnexpectedMessageEh(r, ch)/return own_unexp(r, ch)/' \
     -e 's/return _ZN13MessageRouter12routeMessageEhRK10shared_ptrI8IoBufferE(raw/return own_route(raw/' \
@@ -177,9 +187,11 @@ sed -e 's/return _ZN13MessageRouter21sendUnexpectedMessageEh(r, ch)/return own_u
     -e 's/^int car_message/extern __typeof(_ZN13MessageRouter12routeMessageEhRK10shared_ptrI8IoBufferE) own_route __attribute__((alias("_ZN13MessageRouter12routeMessageEhRK10shared_ptrI8IoBufferE"), visibility("hidden")));\nint car_message/' \
     -e '/^int car_channel_control/d' recv.c > recv_half.c
 "$CC" $F -O0 -shared -fPIC -Wl,-soname,libreceiver-lib.so -o half/libreceiver-lib.so recv_half.c
-"$CC" $F -o t t.c $L ./libshim.so plt/libreceiver-lib.so
+"$CC" $F -o t t.c -Wl,-z,lazy $L ./libshim.so plt/libreceiver-lib.so
 "$CC" $F -o h half.c $L ./libshim.so half/libreceiver-lib.so
 LD_LIBRARY_PATH=$PWD/plt ./t
+rm -f aa.gal om_aa_gal
+LD_LIBRARY_PATH=$PWD/lazy ./t
 LD_LIBRARY_PATH=$PWD/half ./h
 E2
 (cd "$TMP" && CC=$CC sh ./build.sh) || fail "C part"
@@ -191,7 +203,7 @@ PATH=$TMP/bin:$PATH; export PATH
 sed -e "s|/tmp/|$TMP/|g; s|/rw_data|$TMP/rw|g; s|/etc/systemd|$TMP/etc|g; s|/run/|$TMP/run/|g" \
 	-e 's|^reboot_hu() {$|reboot_hu() { return 0|' "$ROOT/usb-control/payload.sh" > "$TMP/payload.sh"
 grep -q '^reboot_hu() { return 0' "$TMP/payload.sh" || fail "reboot_hu not replaced"
-stick() {	# <marker> <version, or nothing for the latest>
+stick() {	# <marker> <version, or nothing for the default>
 	rm -rf "$TMP/usb"; mkdir -p "$TMP/usb" "$TMP/run/iap2bt"; rm -f "$TMP/run/iap2bt/aa.reconn"
 	cp "$TMP/payload.sh" "$TMP/usb/payload.sh"; : > "$TMP/usb/$1"
 	sh "$TMP/usb/payload.sh" "$TMP/usb" > "$TMP/out" 2>&1 || fail "$1: $(cat "$TMP/out")"
@@ -201,10 +213,10 @@ stick() {	# <marker> <version, or nothing for the latest>
 		[ "$(cat "$f" 2>/dev/null)" = "$2" ] || fail "$1: $f"
 	done
 }
-stick aa-gal-16 1.6
+stick aa-gal-latest latest
 stick aa-gal-stock 1.5
-stick aa-gal-latest ""
-stick aa-gal-16.txt 1.6
-stick aa-gal-latest ""
+stick aa-gal-16 ""
+stick aa-gal-latest.txt latest
+stick aa-gal-16 ""
 grep -q 'aa_gal" \]' "$ROOT/templates/iap2_bridge.sh.in" || fail "not set again at boot"
-echo "PASS: aa-gal (6.2 asked for, unknown messages dropped, 1.x as before, fallback to 1.6, settings, markers)"
+echo "PASS: aa-gal (1.6 by default, 6.2 as an option, unknown messages dropped, 1.x as before, fallback to 1.6, settings, markers)"
