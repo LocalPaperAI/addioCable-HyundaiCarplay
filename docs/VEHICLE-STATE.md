@@ -155,6 +155,18 @@ emulator; the unit tests compare with them.
 | SYNC off/on | `4A0` d3 = `F7`/`FB` | `cmd-all` |
 | seat off, heating 1..3, ventilation 1..3 | `4A2` d4 = 2, 6..8, 3..5 in the high (driver) or low (passenger) half, then all `FF` 120 ms later | `cmd-all` |
 
+**The Kia Sportage NQ5 on firmware `260319`** takes the same frames, with these differences. `iap2vs` knows it by
+`/etc/version.txt` together with the vehicle code of the unit's own programs (`-pvv:0x1A`, kept in
+`/rw_data/om/iap2/vs_pvv`). Nothing changes on any other car or firmware.
+- One frame per command: no all `FF` after off, front defrost, rear window and recirculation (the seats keep theirs).
+- Climate off is the climate screen's own button: `49F` d1 = `0F`, then at once `49F` d4 = `DF`.
+- AUTO pressed while AUTO is on is the next of its three levels, so it is sent once. "On" and
+  "defrost off" are the same button: it is not pressed again within 3 seconds.
+- The fan slider moved up while the climate is off sends climate on (AUTO); the car then picks the fan step.
+- Not sent: vent mixes other than the four above, MAX A/C and A/C while the climate is off, rear seats, the steering
+  wheel key and the initial request. They were not tried on that car, and `call` refuses their frames.
+- The climate frames come as `380` / `382` / `383` / `384`, each only when it changes.
+
 ### 2D (`SecondeLow`) Climate Write-Control (Elantra `CN7_PE`, Inster — `v1.2.36+`)
 
 Verified against `AppClimateModel::mmusSetUSMCANMicomRecv2D` (`AppHomeScreen` `260820`), `VH_SecondLowVehicleManager` (`AppVH` `260820`), and a live EU Hyundai Elantra `CN7_PE` (`260820`) `SetCANMicomRecv` TX/RX capture (`#2`, `@Adrixop95`). On `2D` platforms (`CANService` gen `0`, `0x131..0x135`), even the stock touchscreen temperature slider steps `0.5 °C` at a time via `0x034` byte 0 rather than sending a direct setpoint frame:

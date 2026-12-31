@@ -39,6 +39,10 @@
 //       0x329 (can1)  d1 * 0.75 - 48 coolant C
 //       0x111 (can1)  d4 - 40 gearbox oil C
 //       0x1D5 (can0)  d6..d7 BE u16 km to the next service (sent once in some minutes)
+//
+// Firmware 260319 (Kia Sportage NQ5, combustion): the climate frames come under the 11-bit ids, bytes 0-2 zero, and
+// only when something changes. The seats (0x496 / 0x475) and 0x414 are as above. What the other ids mean on that car
+// is not known, so only those in KNOWN_260319 are read there.
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -47,6 +51,35 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 /// Rear seats (`REAR_SEATS`: left, right from `0x438`/`0x453`) default to `0` (absent) so vehicles without
 /// rear heated seats never show phantom rear seat controls in CarPlay.
 const UNKNOWN: u8 = 7;
+#[cfg(not(test))]
+static NQ5_260319: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+thread_local! { static NQ5_260319: std::cell::Cell<bool> = const { std::cell::Cell::new(false) } }
+
+/// Is this /etc/version.txt of firmware 260319 (`5W.XXX.S5W_L.001.001.260319`)? It names no car: other cars have it too.
+pub fn is_260319(version: &str) -> bool {
+    version.lines().any(|l| l.trim_end().ends_with(".260319"))
+}
+/// The parent vehicle code AppLauncher starts the unit's programs with: 0x1A is the Sportage NQ5
+pub fn is_nq5(code: &str) -> bool {
+    code.trim().eq_ignore_ascii_case("0x1A")
+}
+pub fn set_nq5_260319(on: bool) {
+    #[cfg(not(test))]
+    NQ5_260319.store(on, Ordering::Relaxed);
+    #[cfg(test)]
+    NQ5_260319.with(|f| f.set(on));
+}
+pub fn nq5_260319() -> bool {
+    #[cfg(not(test))]
+    return NQ5_260319.load(Ordering::Relaxed);
+    #[cfg(test)]
+    NQ5_260319.with(std::cell::Cell::get)
+}
+/// Climate in both forms, seats, rear window, range / outside temperature and odometer
+const KNOWN_260319: [u32; 13] = [
+    0x0E03_8001, 0x0E03_8201, 0x0E03_8301, 0x0E03_8401, 0x380, 0x382, 0x383, 0x384, 0x496, 0x475, 0x414, 0x226, 0x227,
+];
 #[cfg(not(test))]
 static SEATS: [AtomicU8; 2] = [AtomicU8::new(UNKNOWN), AtomicU8::new(UNKNOWN)];
 #[cfg(not(test))]
@@ -177,6 +210,8 @@ pub fn rear_seats() -> [u8; 2] {
 }
 /// true when this is news
 pub fn set_rear_seats(options: [u8; 2]) -> bool {
+    // 260319: their frames are not read there, so no row for what an older version once kept
+    let options = if nq5_260319() { [0, 0] } else { options };
     let news = rear_seats() != options;
     #[cfg(not(test))]
     {
@@ -388,6 +423,9 @@ fn two_steps(option: Option<u8>) -> bool {
 }
 
 fn map_slot(id: u32) -> Option<(usize, bool)> {
+    if nq5_260319() && !KNOWN_260319.contains(&id) {
+        return None;
+    }
     match id {
         0x0E03_8001 | 0x380 => Some((0, id <= 0x7FF)),
         0x0E03_8201 | 0x382 => Some((1, id <= 0x7FF)),
@@ -492,7 +530,7 @@ impl Frames {
         let id = raw_id & 0x1FFF_FFFF;
         // Live-only 29-bit IONIQ 6 HV battery temperature frame (`0x0541_5002`, every 2 s on can1;
         // `data[6..8] == [0, 0]` on the can0 zero-omission copy).
-        if id == 0x0541_5002 {
+        if id == 0x0541_5002 && !nq5_260319() {
             if !live || data.len() < 8 || data[6..8] == [0, 0] {
                 return false;
             }
@@ -506,8 +544,9 @@ impl Frames {
         }
         // On non-3DHigh 11-bit buses (e.g. CN7_PE Elantra -cv:5), 0x383/0x384 belong to non-HVAC
         // ECUs (such as 0x383 0000005C5C00016C). Require at least one 3DHigh DATC anchor (0x380 or
-        // 0x382) before accepting 11-bit 0x383/0x384.
-        if is_11bit && matches!(n, 2 | 3) && self.raw[0].is_none() && self.raw[1].is_none() {
+        // 0x382) before accepting 11-bit 0x383/0x384. On 260319 they are known to be the climate's, and
+        // each comes only when it changes: one that is dropped here may not come again.
+        if !nq5_260319() && is_11bit && matches!(n, 2 | 3) && self.raw[0].is_none() && self.raw[1].is_none() {
             return false;
         }
         let len = data.len().min(8);
@@ -744,6 +783,13 @@ impl Frames {
         } else {
             self.field(1, 3, 0, 4)
         }
+    }
+
+    /// The car has said that its climate is off: both the temperature and the blower frame were heard, and neither shows
+    /// it running. (`climate()` also says off when nothing was heard.)
+    pub fn is_off(&self) -> bool {
+        let (t, b) = if self.has_2d_climate_frames() { (19, 20) } else { (0, 3) };
+        self.is_slot_live(t) && self.is_slot_live(b) && self.on() == Some(false)
     }
 
     /// the climate is on when 0x383/0E038301 (or 2D 0x132 OpSts) says run=1, or (when it has not
@@ -1372,7 +1418,9 @@ impl Frames {
             {
                 continue;
             }
-            self.take_inner(id, &d, false);
+            // On 260319 what was heard since the unit started counts as heard: after a restart of this program
+            // the car may send nothing for the rest of the drive, and commands wait for its frames.
+            self.take_inner(id, &d, nq5_260319());
         }
     }
 }
@@ -1488,6 +1536,46 @@ pub mod socket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nq5_260319_is_known_by_its_version_file() {
+        assert!(is_260319("5W.XXX.S5W_L.001.001.260319\n"));
+        assert!(is_260319("5W.XXX.S5W_L.001.001.260319\r\nmore\n"));
+        assert!(is_nq5("0x1A") && is_nq5("0x1a\n"));
+        assert!(!["0x26", "0x37", "0x4D", "0x1", "26", ""].into_iter().any(is_nq5));
+        for other in ["", "CE_E.EUR.S5W_L.001.001.260128\n", "CE_E.EUR.S5W_L.001.001.260820\n", "260319x\n"] {
+            assert!(!is_260319(other), "{other:?}");
+        }
+    }
+
+    // each frame comes only when it changes there, in any order; elsewhere 0x383 / 0x384 need 0x380 / 0x382 first
+    #[test]
+    fn nq5_260319_climate_frames_count_in_any_order() {
+        let blower = [0, 0, 0, 4, 0, 0, 0, 3];
+        assert!(!Frames::default().take(0x384, &blower));
+        set_nq5_260319(true);
+        let mut f = Frames::default();
+        assert!(f.take(0x384, &blower));
+        assert!(f.take(0x383, &[0, 0, 0, 0x10, 0, 0, 0, 0]));
+        assert!(f.take(0x382, &[0, 0, 0, 1, 0, 2, 9, 0]));
+        assert!(f.take(0x380, &[0, 0, 0, 0x11, 0x12, 0x13, 0x14, 1]));
+        let c = f.climate();
+        assert_eq!((c.get("on"), c.get("fanLevel")), (Some(&json!(true)), Some(&json!(3))));
+        assert!(f.has_live_3dhigh_climate_frames());
+        // not known on that car: rear seats, steering wheel, battery temperature
+        for id in [0x438, 0x453, 0x418, 0x0541_5002] {
+            assert!(!f.take(id, &[0x11, 0x44, 1, 1, 1, 1, 1, 1]), "{id:X}");
+        }
+        // after a restart of iap2vs what the car said before it still counts
+        let mut again = Frames::default();
+        again.load(&f.dump());
+        assert!(again.has_live_3dhigh_climate_frames());
+        assert_eq!(again.climate(), c);
+        set_nq5_260319(false);
+        let mut elsewhere = Frames::default();
+        elsewhere.load(&f.dump());
+        assert!(!elsewhere.has_live_3dhigh_climate_frames());
+    }
 
     fn frames(text: &str) -> Frames {
         let mut f = Frames::default();

@@ -450,6 +450,47 @@ fn scan_oem_platform() -> (Option<bool>, Option<bool>) {
     (non_ev, can_2d)
 }
 
+/// The parent vehicle code (`-pvv:0x1A`) that AppLauncher gives one of the unit's own programs
+fn parse_vehicle_code(args: &[&str]) -> Option<String> {
+    if !is_hmi_launch_prog(args.first()?) {
+        return None;
+    }
+    let code = args[1..].iter().find_map(|a| a.strip_prefix("-pvv:"))?.trim();
+    code.strip_prefix("0x").is_some_and(|h| u32::from_str_radix(h, 16).is_ok()).then(|| code.to_string())
+}
+
+/// the vehicle code of this unit now, None while none of its own programs runs
+fn running_vehicle_code() -> Option<String> {
+    std::fs::read_dir("/proc").ok()?.flatten().filter(|e| e.file_name().to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))).find_map(|e| {
+        let raw = std::fs::read(e.path().join("cmdline")).ok()?;
+        let args: Vec<&str> = raw.split(|&b| b == 0).filter_map(|p| std::str::from_utf8(p).ok()).filter(|p| !p.is_empty()).collect();
+        parse_vehicle_code(&args)
+    })
+}
+
+/// A Kia Sportage NQ5 with firmware 260319: only there the climate is read and commanded its way (climate_can.rs).
+/// The code is kept for a start before those programs run; `wait`: only the very first start has to wait for them.
+fn detect_nq5_260319(wait: bool) -> bool {
+    const KEPT: &str = "/rw_data/om/iap2/vs_pvv";
+    if !std::fs::read_to_string("/etc/version.txt").is_ok_and(|v| climate_can::is_260319(&v)) {
+        return false;
+    }
+    let until = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(code) = running_vehicle_code() {
+            persist_if_changed(KEPT, &code);
+            return climate_can::is_nq5(&code);
+        }
+        if let Ok(code) = std::fs::read_to_string(KEPT) {
+            return climate_can::is_nq5(&code);
+        }
+        if !wait || Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
 fn detect_ioniqapp_vehicle_override() -> Option<bool> {
     let text = std::fs::read_to_string("/rw_data/ioniqapp/settings.conf").ok()?;
     for line in text.lines() {
@@ -1767,7 +1808,8 @@ fn volumes_written(message: &[u8]) -> Vec<VolWrite> {
 /// The commands leave from a thread of their own: a slow D-Bus must not hold the phone's answers up.
 /// The second frame of a pair is the release, sent atomically by `<program> call-pair` so `SIGTERM`
 /// mid-press cannot leave a button held down:
-/// 120 ms (seats on 0x4A2 / 2D 0x03D), 20 ms (2D 0x034 blower-off second step), 300 ms (off, defrost, rear window, wheel).
+/// 120 ms (seats on 0x4A2 / 2D 0x03D), 20 ms (2D 0x034 blower-off second step), at once (the second frame of the
+/// OFF button on 260319), 300 ms (off, defrost, rear window, wheel).
 fn sender(program: String, allow_path: Option<String>) -> SyncSender<Vec<Frame>> {
     let (to, frames) = sync_channel::<Vec<Frame>>(8);
     std::thread::spawn(move || {
@@ -1790,6 +1832,8 @@ fn sender(program: String, allow_path: Option<String>) -> SyncSender<Vec<Frame>>
                     120
                 } else if id == 0x034 && release[7] == 0xF7 {
                     20
+                } else if id == 0x49F && release[7] == 0xDF {
+                    0
                 } else {
                     300
                 };
@@ -1874,6 +1918,8 @@ fn run(
     kept_file: Option<&str>,
     notice_fifo: Option<&str>,
 ) -> io::Result<()> {
+    // 260319 sends a climate frame only when it changes: one kept from an earlier start could be shown for a whole drive
+    let kept_file = kept_file.filter(|_| !climate_can::nq5_260319());
     let allow_path = commands.map(|(a, _)| a);
     let sender_prog = commands.map(|(_, p)| p.to_string());
     let allowed = || {
@@ -3216,8 +3262,10 @@ fn unpause(file: &Path, patience: Duration) {
 }
 
 fn main() {
+    // for every command: `call` runs as a child of its own and refuses frames by it
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    climate_can::set_nq5_260319(detect_nq5_260319(args.first() == Some(&"run")));
     match args[..] {
         ["describe", ref rest @ ..] if matches!(rest.len(), 0 | 1 | 2 | 3 | 4 | 5) => {
             let (seat_slice, allow_opt) = match rest.len() {
@@ -3578,6 +3626,18 @@ mod tests {
             ]
         );
         });
+    }
+
+    #[test]
+    fn vehicle_code_comes_from_the_units_own_programs() {
+        let sportage = ["/app/bin/AppHomeScreen", "-gui:1", "-vv:26", "-pvv:0x1A", "-dt:4", "-et:0"];
+        assert!(climate_can::is_nq5(&parse_vehicle_code(&sportage).unwrap()));
+        let ioniq5 = ["/app/bin/ApplicationManager", "-vv:38", "-pvv:0x26", "-et:8"];
+        assert!(!climate_can::is_nq5(&parse_vehicle_code(&ioniq5).unwrap()));
+        assert_eq!(parse_vehicle_code(&["/bin/grep", "-pvv:0x1A"]), None);
+        assert_eq!(parse_vehicle_code(&["/app/bin/AppHomeScreen", "-pvv:"]), None);
+        assert_eq!(parse_vehicle_code(&["/app/bin/AppHomeScreen", "-gui:1"]), None);
+        assert_eq!(parse_vehicle_code(&[]), None);
     }
 
     #[test]

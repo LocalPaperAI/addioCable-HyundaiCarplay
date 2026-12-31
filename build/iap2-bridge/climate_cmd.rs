@@ -24,6 +24,13 @@
 //   0x038  d1.0 rear window heating (FC off, FD on), all FF again afterwards (d0, d3 side windows refused)
 //   0x03D  d0 = 00, d5.0 driver / d5.4 passenger seat (2 off, 6..8 heat 1..3, 3..5 vent 1..3),
 //          released 120 ms later with [00, C0, 30, 03, FF, FF, 00, 00]
+// The Kia Sportage NQ5 on firmware 260319 takes the 3DHigh frames with these differences, as that firmware's own programs
+// send them and as tried on that car:
+// - one frame each: no "all FF" after off, defrost, rear window and recirculation (the seats keep theirs)
+// - OFF is the climate screen's button: 0x49F d1 = 0F, then at once 0x49F d4 = DF
+// - AUTO while AUTO is on is the next of its three levels, so AUTO / "on" is sent once, and that button is not
+//   pressed again within 3 s (AUTO_SHOWN), also not for another command that uses it
+// - vent modes 1..4 only; no rear seats, steering wheel key, 2D frames or initial request: known() refuses them
 // MAX A/C is not a command of the car: 17 C (the IONIQ 6 has no LO, its own screen stops there too),
 // A/C and the last blower step, and back to what was there.
 // Recirculation: no stock program shows it. 0x49F d4.2 = 1 on: found by trying the unused fields one tap at
@@ -91,6 +98,11 @@ fn set(id: u16, byte: usize, value: u8) -> Frame {
 }
 
 const OFF: u8 = 0x0F;
+const AUTO_BUTTON: u8 = 0x7F;
+/// 260319: how long the car may take to show what the AUTO button did
+const AUTO_SHOWN: Duration = Duration::from_secs(3);
+/// 260319: the second frame of the OFF button (0x49F d4 bits 4-5 = 1)
+const OFF_TOO: u8 = 0xDF;
 const DEFROST: u8 = 0xF7;
 const SEAT_2D_RELEASE: Frame = [0x00, 0x3D, 0x08, 0x00, 0xC0, 0x30, 0x03, 0xFF, 0xFF, 0x00, 0x00];
 
@@ -121,6 +133,12 @@ fn on_the_car(key: &str, target: &Value, frames: &Frames) -> Value {
 /// the frames for "make `key` `target`", given what the car shows now; `step`: a setpoint one notch at a time
 fn command(key: &str, target: &Value, now: &Value, step: bool) -> Option<Vec<Frame>> {
     let on = |v: &Value| v.as_bool().map(u8::from);
+    let nq5_260319 = climate_can::nq5_260319();
+    // the frame, and "all FF" on its id afterwards except on 260319
+    let released = |f: Frame| match nq5_260319 {
+        true => vec![f],
+        false => vec![f, set(u16::from_be_bytes([f[0], f[1]]), 0, 0xFF)],
+    };
     Some(match key {
         "driverTargetC" | "passengerTargetC" => {
             let (t, now) = (target.as_f64()?, now.as_f64()?);
@@ -146,19 +164,21 @@ fn command(key: &str, target: &Value, now: &Value, step: bool) -> Option<Vec<Fra
         // what "climate on" / "climate off" send in the voice control
         "on" => match target.as_bool()? {
             true => vec![set(0x49F, 4, 0x7F)],
-            false => vec![set(0x49F, 1, OFF), set(0x49F, 1, 0xFF)],
+            false if nq5_260319 => vec![set(0x49F, 1, OFF), set(0x49F, 4, OFF_TOO)],
+            false => released(set(0x49F, 1, OFF)),
         },
         // leaving it: the same button does nothing (car test of 2026-12-22): AUTO, then face and feet
         "maxDefrost" => match (target.as_bool()?, step) {
-            (true, _) => vec![set(0x49F, 5, DEFROST), set(0x49F, 5, 0xFF)],
+            (true, _) => released(set(0x49F, 5, DEFROST)),
             (false, false) => vec![set(0x49F, 4, 0x7F)],
             (false, true) => vec![set(0x49F, 3, 0x2F)],
         },
-        "rearWindowHeating" => vec![set(0x4A1, 1, 0x3F | u8::from(target.as_i64()? > 0) << 6), set(0x4A1, 1, 0xFF)],
+        "rearWindowHeating" => released(set(0x4A1, 1, 0x3F | u8::from(target.as_i64()? > 0) << 6)),
         "auto" => vec![set(0x49F, 4, 0x3F | on(target)? << 6)],
         "ac" => vec![set(0x49F, 5, 0x3F | on(target)? << 6)],
-        "recirculation" => vec![set(0x49F, 4, 0xF3 | on(target)? << 2), set(0x49F, 4, 0xFF)],
+        "recirculation" => released(set(0x49F, 4, 0xF3 | on(target)? << 2)),
         "ventMode" => match target.as_i64()? {
+            7 | 9 | 10 if nq5_260319 => return None,
             m @ (1 | 2 | 3 | 4 | 7 | 9 | 10) => vec![set(0x49F, 3, ((m as u8) << 4) | 0x0F)],
             _ => return None,
         },
@@ -172,6 +192,7 @@ fn command(key: &str, target: &Value, now: &Value, step: bool) -> Option<Vec<Fra
             let value = if key == "driverSeatHeating" { state << 4 | 0x0F } else { 0xF0 | state };
             vec![set(0x4A2, 4, value), set(0x4A2, 4, 0xFF)]
         }
+        "rearLeftSeatHeating" | "rearRightSeatHeating" if nq5_260319 => return None,
         "rearLeftSeatHeating" | "rearRightSeatHeating" => {
             let state = match target.as_i64()? {
                 0 => 2,
@@ -244,6 +265,12 @@ fn single_shot_on_2d(key: &str, target: &Value) -> bool {
     matches!(key, "auto" | "on" | "maxDefrost") && *target == json!(true)
 }
 
+/// Goals whose command must not be sent twice: those of the 2D panel, and AUTO (also as "climate on") on 260319.
+fn single_shot(is_2d: bool, key: &str, target: &Value) -> bool {
+    (is_2d && single_shot_on_2d(key, target))
+        || (climate_can::nq5_260319() && matches!(key, "auto" | "on") && *target == json!(true))
+}
+
 fn command_for(is_2d: bool, key: &str, target: &Value, now: &Value, step: bool) -> Option<Vec<Frame>> {
     if is_2d {
         command_2d(key, target, now, step)
@@ -276,6 +303,8 @@ pub struct Commands {
     restoring: Option<Map<String, Value>>,
     /// the vent mode before the defrost, None with AUTO
     before_defrost: Option<Value>,
+    /// 260319: the last press of the AUTO button
+    auto_pressed: Option<Instant>,
     temperature_at: Option<Instant>,
     /// true when Full CarPlay Ultra (Climate app with dedicated AUTO button) is active
     ultra: bool,
@@ -292,7 +321,11 @@ fn values_match(key: &str, a: &Value, b: &Value) -> bool {
 }
 
 /// True when the goal itself wakes the HVAC from OFF (`on`, `maxDefrost`, `auto`, `ac`, or `fanLevel` 1..=8).
+/// On 260319 only the first two were tried with the climate off (the fan goes through `on`, see ask).
 fn wakes_from_off(key: &str, target: &Value) -> bool {
+    if climate_can::nq5_260319() {
+        return matches!(key, "on" | "maxDefrost") && *target == json!(true);
+    }
     matches!(
         (key, target),
         ("on" | "maxDefrost" | "auto" | "ac", Value::Bool(true))
@@ -334,6 +367,7 @@ impl Commands {
         let mut log = Vec::new();
         let car = shown(frames);
         let is_2d = frames.has_2d_climate_frames();
+        let nq5_260319 = climate_can::nq5_260319();
         let is = |k: &str, v: Value| car.get(k) == Some(&v);
         let mut wanted: Vec<(&'static str, Value)> = Vec::new();
         let mut vents_done = false;
@@ -381,7 +415,11 @@ impl Commands {
                 "fanLevel" if target.as_i64() == Some(0) && allowed.takes("on") => {
                     wanted.push(("on", json!(false)));
                 }
-                "maxAc" if allowed.takes(key) && yes => {
+                // 260319: up from 0 is the way back on. AUTO picks the blower step
+                "fanLevel" if nq5_260319 && yes && frames.is_off() => {
+                    wanted.push(("on", json!(true)));
+                }
+                "maxAc" if allowed.takes(key) && yes && (!nq5_260319 || is("on", json!(true))) => {
                     // halfway there or back, the car shows neither the old values nor MAX
                     if self.max_under_way {
                         self.before_max = self.before_max.take().or(self.restoring.take()).or_else(|| Some(car.clone()));
@@ -450,7 +488,7 @@ impl Commands {
                                 manual
                                     && match m.as_i64().unwrap_or(0) {
                                         1..=4 => true,
-                                        7 | 9 | 10 if !is_2d => true,
+                                        7 | 9 | 10 if !is_2d && !nq5_260319 => true,
                                         _ => false,
                                     }
                             })
@@ -520,6 +558,14 @@ impl Commands {
                 .iter()
                 .find(|g| g.key == key && is_slider && !values_match(key, &g.target, &now))
                 .and_then(|g| g.sent);
+            // a fan slider drawn up from off writes "on" at every step: once more would be the next AUTO level
+            if nq5_260319
+                && single_shot(is_2d, key, &target)
+                && self.goals.iter().any(|g| g.total > 0 && g.key == key && g.target == target)
+            {
+                log.push(format!("command {key} -> {target}: already sent"));
+                continue;
+            }
             self.goals.retain(|g| g.key != key);
             let apart = stands_alone(key);
             // VEH-03 + VEH-04: require live CAN climate frames matching the configured 2D vs 3DHigh family
@@ -634,9 +680,9 @@ impl Commands {
             }
             // On 2D, repeating AUTO ON (0x034 d4=0xFD) cycles Auto Intensity (Low->Med->High) and
             // repeating Front Defrost (0x034 d5=0xDF) toggles defrost off: cap them to single-shot.
-            let single_shot_2d = is_2d && single_shot_on_2d(g.key, &g.target);
-            let retry_wait = if single_shot_2d { RETRY_2D_TOGGLE } else { RETRY };
-            let max_tries = if single_shot_2d { 1 } else { TRIES };
+            let once = single_shot(is_2d, g.key, &g.target);
+            let retry_wait = if once { RETRY_2D_TOGGLE } else { RETRY };
+            let max_tries = if once { 1 } else { TRIES };
             let waited = g.sent.is_none_or(|t| now.saturating_duration_since(t) >= retry_wait);
             if waited && (g.tries >= max_tries || g.total >= STEPS) {
                 log.push(format!("command {} -> {}: given up at {} ({} sent)", g.key, g.target, g.seen, g.total));
@@ -660,10 +706,10 @@ impl Commands {
             }
             // the car answered with another value: the next notch may follow after the step gap
             let step_gap = if is_2d && TEMPERATURES.contains(&g.key) { GAP_2D_TEMP } else { GAP };
-            let single_shot_2d = is_2d && single_shot_on_2d(g.key, &g.target);
+            let once = single_shot(is_2d, g.key, &g.target);
             let wait = if g.tries == 0 {
                 step_gap
-            } else if single_shot_2d {
+            } else if once {
                 RETRY_2D_TOGGLE
             } else {
                 RETRY
@@ -674,6 +720,14 @@ impl Commands {
             // the direct setpoint did not work: the arrows of the stock screen
             g.step |= g.total > 0 && (TEMPERATURES.contains(&g.key) || g.key == "maxDefrost");
             let Some(out) = command_for(is_2d, g.key, &on_the_car(g.key, &g.target, frames), &g.seen, g.step) else { continue };
+            // 260319: the AUTO button is also "on" and "defrost off", and pressed while AUTO is on it is the next level.
+            // Within this time the car may not have shown yet what the last press did.
+            if climate_can::nq5_260319() && out.contains(&set(0x49F, 4, AUTO_BUTTON)) {
+                if self.auto_pressed.is_some_and(|t| now.saturating_duration_since(t) < AUTO_SHOWN) {
+                    continue;
+                }
+                self.auto_pressed = Some(now);
+            }
             g.sent = Some(now);
             g.tries += 1;
             g.total += 1;
@@ -740,7 +794,11 @@ pub fn deliver(program: &str, frame: &Frame) -> Result<(), String> {
 /// current DATC climate (`SetDATCInitialRequest`) and USM seat/body (`SetUSMInitialRequest`) CAN
 /// frames (the exact read-only queries `AppHomeScreen` makes at boot) so `iap2vs` immediately sees
 /// live climate state even when CarPlay Ultra is enabled minutes after boot without touching HVAC.
+/// Not on 260319, where it was never tried.
 pub fn request_initial(program: &str) -> Result<(), String> {
+    if climate_can::nq5_260319() {
+        return Err("not asked for on this firmware".into());
+    }
     use std::process::{Command, Stdio};
     let out = Command::new(program)
         .arg("ask-initial")
@@ -910,6 +968,9 @@ pub fn wheel_heat_press() -> Vec<Frame> {
 
 /// `call` refuses anything that is not one of command()'s / command_2d()'s frames (or wheel_heat_press())
 pub fn known(f: &Frame) -> bool {
+    if climate_can::nq5_260319() {
+        return known_260319(f);
+    }
     if *f == SEAT_2D_RELEASE {
         return true;
     }
@@ -948,6 +1009,27 @@ pub fn known(f: &Frame) -> bool {
             (0x036, [(3, 0xDF | 0xEF)]) => true,
             // 0x038 d0 and d3 move the side windows on 2D: only rear window heating (d1.0) is accepted
             (0x038, [] | [(1, 0xFC | 0xFD)]) => true,
+            _ => false,
+        }
+}
+
+/// The same for firmware 260319: exactly what command() returns there
+fn known_260319(f: &Frame) -> bool {
+    let id = u16::from_be_bytes([f[0], f[1]]);
+    let set: Vec<(usize, u8)> = f[3..].iter().copied().enumerate().filter(|(_, b)| *b != 0xFF).collect();
+    let seat = |n: u8| matches!(n, 2..=8);
+    f[2] == 8
+        && match (id, &set[..]) {
+            (0x4A0, [(0 | 6, 6..=26) | (3, 0xF7 | 0xFB)]) => true,
+            (0x49F, [(0, 0x7F | 0xBF | 0xDF | 0xEF) | (1, OFF) | (4, OFF_TOO) | (5, DEFROST)]) => true,
+            (0x49F, [(1, v)]) => v & 0x0F == 0x0F && (2..=9).contains(&(v >> 4)),
+            (0x49F, [(3, v)]) => v & 0x0F == 0x0F && (1..=4).contains(&(v >> 4)),
+            (0x49F, [(4 | 5, 0x3F | 0x7F) | (4, 0xF3 | 0xF7)]) => true,
+            // rear window heating only: d0 and d3 of this id move the side windows
+            (0x4A1, [(1, 0x3F | 0x7F)]) => true,
+            // the seats, and their release
+            (0x4A2, []) => true,
+            (0x4A2, [(4, v)]) => (v & 0x0F == 0x0F && seat(v >> 4)) || (v >> 4 == 0x0F && seat(v & 0x0F)),
             _ => false,
         }
 }
@@ -1005,6 +1087,139 @@ mod tests {
         }
         for (key, target) in [("fanLevel", json!(0)), ("fanLevel", json!(9)), ("ventMode", json!(5)), ("driverSeatHeating", json!(4)), ("driverSeatHeating", json!(-4))] {
             assert!(command(key, &target, &json!(1), false).is_none(), "{key}");
+        }
+    }
+
+    /// the same car on firmware 260319 (11-bit ids)
+    const ON_260319: &str = "380#0000001112131401 382#0000000100020900 383#0000001000000000 384#0000000400000003 496#16 475#16";
+    fn sportage(more: &str) -> Frames {
+        climate_can::set_nq5_260319(true);
+        let mut f = Frames::default();
+        feed_live(&mut f, ON_260319);
+        feed_live(&mut f, more);
+        f
+    }
+    fn wrote(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn nq5_260319_sends_its_own_frames() {
+        climate_can::set_nq5_260319(true);
+        for (key, target, step, want) in [
+            ("on", json!(false), false, vec!["04 9F 08 FF 0F FF FF FF FF FF FF", "04 9F 08 FF FF FF FF DF FF FF FF"]),
+            ("on", json!(true), false, vec!["04 9F 08 FF FF FF FF 7F FF FF FF"]),
+            ("maxDefrost", json!(true), false, vec!["04 9F 08 FF FF FF FF FF F7 FF FF"]),
+            ("maxDefrost", json!(false), false, vec!["04 9F 08 FF FF FF FF 7F FF FF FF"]),
+            ("maxDefrost", json!(false), true, vec!["04 9F 08 FF FF FF 2F FF FF FF FF"]),
+            ("rearWindowHeating", json!(1), false, vec!["04 A1 08 FF 7F FF FF FF FF FF FF"]),
+            ("recirculation", json!(true), false, vec!["04 9F 08 FF FF FF FF F7 FF FF FF"]),
+            ("driverSeatHeating", json!(-1), false, vec!["04 A2 08 FF FF FF FF 3F FF FF FF", "04 A2 08 FF FF FF FF FF FF FF FF"]),
+        ] {
+            let out = command(key, &target, &json!(1), step).unwrap();
+            assert_eq!(h(&out), want, "{key} {target}");
+            assert!(out.iter().all(known), "{key} {target}");
+        }
+        for (key, target) in [("ventMode", json!(7)), ("ventMode", json!(9)), ("ventMode", json!(10)), ("rearLeftSeatHeating", json!(1))] {
+            assert!(command(key, &target, &json!(0), false).is_none(), "{key} {target}");
+        }
+        // no frame of the other cars can be called there, and its second OFF frame nowhere else
+        let refused = [set(0x49F, 0, 0xFF), set(0x4A1, 0, 0xFF), set(0x49F, 3, 0x7F), set(0x4A2, 5, 0x6F), set(0x4CA, 6, 0x7F), set(0x034, 4, 0xFD), SEAT_2D_RELEASE];
+        assert!(refused.iter().all(|f| !known(f)));
+        climate_can::set_nq5_260319(false);
+        assert!(refused.iter().all(known));
+        assert!(!known(&set(0x49F, 4, OFF_TOO)));
+        assert_eq!(h(&command("on", &json!(false), &json!(true), false).unwrap()), vec!["04 9F 08 FF 0F FF FF FF FF FF FF", "04 9F 08 FF FF FF FF FF FF FF FF"]);
+    }
+
+    // AUTO while AUTO is on is the next AUTO level: one press, however long the car takes and however often it is written
+    #[test]
+    fn nq5_260319_presses_auto_once() {
+        let car = sportage("382#0000000100020900");
+        let t = Instant::now();
+        let mut c = Commands::default();
+        let auto = wrote(json!({"auto": true}));
+        c.ask(Allowed::All, &["auto"], &auto, &car, t);
+        assert_eq!(h(&c.next(&car, t).0), vec!["04 9F 08 FF FF FF FF 7F FF FF FF"]);
+        c.ask(Allowed::All, &["auto"], &auto, &car, t + Duration::from_millis(400));
+        for ms in [400, 800, 1300, 1700, 3000, 5000] {
+            assert!(c.next(&car, t + Duration::from_millis(ms)).0.is_empty(), "{ms} ms");
+        }
+        assert!(c.is_empty());
+    }
+
+    // "on", AUTO and "defrost off" are all that button: the car has 3 s to show what the last press did
+    #[test]
+    fn nq5_260319_one_auto_press_for_several_commands() {
+        const AUTO: &str = "04 9F 08 FF FF FF FF 7F FF FF FF";
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let presses = |writes: &[(u64, &'static str, bool)], car: &Frames, until: u64| {
+            let mut c = Commands::default();
+            let mut sent = Vec::new();
+            for ms in (0..=until).step_by(100) {
+                for &(_, key, v) in writes.iter().filter(|w| w.0 == ms) {
+                    c.ask(Allowed::All, &[key], &wrote(json!({ key: v })), car, at(ms));
+                }
+                sent.extend(h(&c.next(car, at(ms)).0));
+            }
+            sent.iter().filter(|f| *f == AUTO).count()
+        };
+        let manual = sportage("382#0000000100020900");
+        assert_eq!(presses(&[(0, "auto", true), (100, "auto", false), (300, "auto", true)], &manual, 2900), 1);
+        let off = sportage("380#0000000000000001 383#0000002000000000 384#0000000000000001");
+        assert_eq!(presses(&[(0, "on", true), (1700, "on", true)], &off, 2900), 1);
+        assert_eq!(presses(&[(0, "on", true), (1700, "on", true)], &off, 3500), 2, "the car did nothing: once more");
+        let defrost = sportage("382#0000000500020900");
+        assert_eq!(defrost.climate().get("maxDefrost"), Some(&json!(true)));
+        assert_eq!(presses(&[(0, "maxDefrost", false), (200, "auto", true)], &defrost, 2900), 1);
+    }
+
+    // vent modes that cannot be sent there are not remembered as the way back from defrost
+    #[test]
+    fn nq5_260319_defrost_can_always_be_ended() {
+        let t = Instant::now();
+        for mode in 1..=14u8 {
+            let mut c = Commands::default();
+            let before = sportage(&format!("382#000000{mode:02X}00020900"));
+            c.ask(Allowed::All, &["maxDefrost"], &wrote(json!({"maxDefrost": true})), &before, t);
+            c.next(&before, t);
+            let defrost = sportage("382#0000000500020900");
+            c.next(&defrost, t + Duration::from_secs(1));
+            c.ask(Allowed::All, &["maxDefrost"], &wrote(json!({"maxDefrost": false})), &defrost, t + Duration::from_secs(9));
+            let sent = c.next(&defrost, t + Duration::from_secs(9)).0;
+            if mode != 5 {
+                assert!(!sent.is_empty(), "mode {mode}");
+            }
+        }
+    }
+
+    #[test]
+    fn nq5_260319_fan_up_from_off_switches_the_climate_on() {
+        let car = sportage("380#0000000000000001 383#0000002000000000 384#0000000000000001");
+        assert_eq!(car.climate().get("on"), Some(&json!(false)));
+        let t = Instant::now();
+        let mut c = Commands::default();
+        let mut sent = Vec::new();
+        // the slider writes every step on its way up
+        for step in 1..=3u64 {
+            let at = t + Duration::from_millis(step * 150);
+            c.ask(Allowed::All, &["fanLevel"], &wrote(json!({"fanLevel": step})), &car, at);
+            sent.extend(c.next(&car, at).0);
+        }
+        assert_eq!(h(&sent), vec!["04 9F 08 FF FF FF FF 7F FF FF FF"]);
+        // the temperature not heard yet: the climate may be on, and AUTO would be its next level
+        climate_can::set_nq5_260319(true);
+        let mut unknown = Frames::default();
+        feed_live(&mut unknown, "382#0000000100020900 383#0000000000000000");
+        let mut c = Commands::default();
+        c.ask(Allowed::All, &["fanLevel"], &wrote(json!({"fanLevel": 3})), &unknown, t);
+        assert!(c.next(&unknown, t).0.is_empty());
+        // MAX A/C and A/C were not tried from off
+        for (key, v) in [("maxAc", json!(true)), ("ac", json!(true))] {
+            let mut c = Commands::default();
+            c.ask(Allowed::All, &[key], &wrote(json!({ key: v })), &car, t);
+            assert!(c.is_empty(), "{key}");
         }
     }
 
