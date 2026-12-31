@@ -2309,7 +2309,7 @@ audio_bind(){
   # Without an explicit display.conf or display_stock opt-out, default 12.3" panels (IONIQ 6/5)
   # to the wired physical dimensions (292x110 mm) so UI scale and iOS Smart Display Zoom match
   # wired CarPlay; Hyundai Inster (10.25" panel) keeps the framework's 243x91 default.
-  rm -f "$R/cpaac.display" "$R/cpaac.margin" "$R/cpaac.alsa" "$R/cpaac.smooth" "$R/cpaac.delay" "$R/cpaac.scale" "$R/cpaac.corners" "$R/cpaac.theme" "$R/cpaac.alertpcm" "$R/cpaac.altopusall" "$R/cpaac.dual_nav" "$R/tbt_onboard" "$R/aa.dpi" "$R/aa.dhu" "$R/aa.reconn" "$R/aa.audio" "$R/aa.ping_log_ms"
+  rm -f "$R/cpaac.display" "$R/cpaac.margin" "$R/cpaac.alsa" "$R/cpaac.smooth" "$R/cpaac.delay" "$R/cpaac.scale" "$R/cpaac.corners" "$R/cpaac.theme" "$R/cpaac.alertpcm" "$R/cpaac.altopusall" "$R/cpaac.dual_nav" "$R/tbt_onboard" "$R/aa.dpi" "$R/aa.dhu" "$R/aa.gal" "$R/aa.reconn" "$R/aa.audio" "$R/aa.ping_log_ms"
   if [ -f "$OM/iap2/dual_nav" ] || [ -f /rw_data/ioniqapp/dual_nav ]; then
     : > "$R/cpaac.dual_nav"; chmod 644 "$R/cpaac.dual_nav"; chsmack -a '*' "$R/cpaac.dual_nav" 2>/dev/null
     L "dual navigation: ON (cpaac.dual_nav)"
@@ -2321,6 +2321,10 @@ audio_bind(){
   if [ -f "$OM/iap2/aa_dhu" ]; then
     : > "$R/aa.dhu"; chmod 644 "$R/aa.dhu"; chsmack -a '*' "$R/aa.dhu" 2>/dev/null
     L "Android Auto car names: Google / Desktop Head Unit (aa.dhu)"
+  fi
+  if [ -s "$OM/iap2/aa_gal" ]; then
+    cat "$OM/iap2/aa_gal" > "$R/aa.gal"; chmod 644 "$R/aa.gal"; chsmack -a '*' "$R/aa.gal" 2>/dev/null
+    L "Android Auto protocol version: $(cat "$R/aa.gal") (aa.gal)"
   fi
   _aadpi=""; _aadpi_src=""
   for _dpf in /rw_data/ioniqapp/aa_dpi "$OM/iap2/aa_dpi"; do

@@ -74,6 +74,12 @@
 #ifndef AAW_DHU_OM_FILE
 #define AAW_DHU_OM_FILE       "/rw_data/om/iap2/aa_dhu"
 #endif
+#ifndef AAW_GAL_RUN_FILE
+#define AAW_GAL_RUN_FILE      CPAAC_RUNDIR "/aa.gal"
+#endif
+#ifndef AAW_GAL_OM_FILE
+#define AAW_GAL_OM_FILE       "/rw_data/om/iap2/aa_gal"
+#endif
 #define AAW_DPI_MIN 80
 #define AAW_DPI_MAX 400
 
@@ -4754,15 +4760,130 @@ int _ZN12SensorSource12routeMessageEhtRK10shared_ptrI8IoBufferE(
 	return fn(self, ch, msg_id, io_sp);
 }
 
-/* ---- GAL v1.6 Rich Navigation (0x8006 NavigationNotification + 0x8007 DestinationDistance) ----
- * Stock Gen5W_L libreceiver-lib.so sends VERSION_REQUEST 1.5 (00 01 00 01 00 05), which falls one
- * minor version below Android Auto's PDK >= 1.6 modern-cluster gate (CarInfo >= 1.6), causing the
- * phone to suppress 0x8006 (destinations, multi-step lookahead, lane guidance), 0x8007 (remaining
- * destination distance, ETA, time_to_arrival_seconds), and 0x8003 REROUTING (3) (#45).
- * Upgrading VERSION_REQUEST to 1.6 activates ONLY the rich navigation messages without triggering
- * any 4.3+ / 5.0+ display or audio transport gates; opt-out kill switch: /run/iap2bt/aa.pdk15. */
+/* ---- Android Auto protocol (GAL) version + unknown-message guard ----
+ * Stock Gen5W_L libreceiver-lib.so sends VERSION_REQUEST 1.5 (00 01 00 01 00 05). The phone gates
+ * features on the version that is asked for:
+ *   1.6  rich navigation: 0x8006 (destinations, multi-step lookahead, lane guidance), 0x8007 (remaining
+ *        destination distance, ETA, time_to_arrival_seconds) and 0x8003 REROUTING (3) (#45)
+ *   > 1.7  the newer display, audio and media gates, among them parked video apps (YouTube) without
+ *        the Desktop Head Unit names of #199, as far as the phone allows them
+ * We ask for AAW_GAL_LATEST. The 1.5 receiver has no handler for some messages of the newer versions:
+ * the endpoint returns "unexpected", MessageRouter::routeMessage then calls sendUnexpectedMessage
+ * (00 ff), and the phone ends the session on that. The guard below drops such a message and logs its
+ * channel, type and length (never its content) instead.
+ *
+ * No firmware offsets: plain symbol interposition, as for queueOutgoing. Before a version above 1.7 is
+ * asked for, aaw_gal_guard_bound() checks in the relocations of the loaded libreceiver-lib.so that its
+ * own calls really land here. On a firmware where they do not, 1.6 is asked for, as before the guard.
+ * The same after the phone has refused the newer version once.
+ *
+ * AAW_GAL_RUN_FILE / AAW_GAL_OM_FILE pin a version: "1.5" (stock), "1.6", or any other "M.m" to find the
+ * step that a phone has trouble with. /run/iap2bt/aa.pdk15 still means stock. Read at each connection. */
 typedef void (*QueueOutgoingUnencFn)(void *, uint8_t, void *, size_t);
 typedef int (*NavRouteMsgFn)(void *, uint8_t, uint16_t, const void *);
+typedef int (*MrRouteMsgFn)(void *, uint8_t, const void *);
+typedef int (*MrUnexpectedFn)(void *, uint8_t);
+typedef int (*CtlVersionRespFn)(void *, void *, size_t);
+
+/* (major << 8) | minor */
+#define AAW_GAL_STOCK   0x0105u
+#define AAW_GAL_NAV     0x0106u
+#define AAW_GAL_UNGUARD 0x0107u	/* the highest version that does not need the guard */
+#define AAW_GAL_LATEST  0x0602u	/* the highest version that Android Auto 18.2 answers with */
+
+#define AAW_SYM_MR_ROUTE "_ZN13MessageRouter12routeMessageEhRK10shared_ptrI8IoBufferE"
+#define AAW_SYM_MR_UNEXP "_ZN13MessageRouter21sendUnexpectedMessageEh"
+
+static int g_gal_hi      = 0;	/* the last VersionRequest asked for more than AAW_GAL_UNGUARD */
+static int g_gal_refused = 0;	/* the phone refused such a request: 1.6 until AppProjection restarts */
+
+/* The message that routeMessage is working on, per thread. pthread keys, as __thread would need __tls_get_addr. */
+typedef struct {
+	uint16_t type;
+	size_t   len;
+} AawGalMsg;
+static pthread_key_t  g_gal_key;
+static int            g_gal_key_ok = 0;
+static pthread_once_t g_gal_key_once = PTHREAD_ONCE_INIT;
+static void aaw_gal_key_init(void)
+{
+	if (pthread_key_create(&g_gal_key, NULL) == 0) __atomic_store_n(&g_gal_key_ok, 1, __ATOMIC_RELEASE);
+}
+
+static unsigned aaw_gal_wanted(void)
+{
+	char v[32] = "";
+	if ((read_small_file(AAW_GAL_RUN_FILE, v, sizeof(v)) != 0 || !v[0]) &&
+	    (read_small_file(AAW_GAL_OM_FILE, v, sizeof(v)) != 0 || !v[0])) {
+		return AAW_GAL_LATEST;
+	}
+	unsigned maj = 0, min = 0;
+	char extra = 0;
+	if (sscanf(v, "%3u.%3u%c", &maj, &min, &extra) == 2 && maj >= 1 && maj <= 255 && min <= 255) {
+		unsigned ver = (maj << 8) | min;
+		return ver < AAW_GAL_STOCK ? AAW_GAL_STOCK : ver;
+	}
+	return AAW_GAL_LATEST;
+}
+
+typedef struct {
+	int route, unexp;	/* 1 = libreceiver-lib.so calls ours, -1 = it calls another one, 0 = no such call */
+} AawGalBound;
+
+static int aaw_gal_phdr_cb(struct dl_phdr_info *info, size_t size, void *data)
+{
+	(void)size;
+	AawGalBound *b = (AawGalBound *)data;
+	if (!info || !info->dlpi_phdr || !info->dlpi_name ||
+	    strstr(info->dlpi_name, "libreceiver-lib.so") == NULL) return 0;
+
+	const Elf64_Dyn *dyn = NULL;
+	for (Elf64_Half i = 0; i < info->dlpi_phnum; i++) {
+		if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
+			dyn = (const Elf64_Dyn *)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+			break;
+		}
+	}
+	const char       *strtab = NULL;
+	const Elf64_Sym  *symtab = NULL;
+	const Elf64_Rela *jmprel = NULL;
+	size_t            pltrelsz = 0;
+	for (const Elf64_Dyn *d = dyn; d && d->d_tag != DT_NULL; d++) {
+		switch (d->d_tag) {
+		case DT_STRTAB:   strtab   = (const char *)elf_dyn_ptr(info->dlpi_addr, d->d_un.d_ptr); break;
+		case DT_SYMTAB:   symtab   = (const Elf64_Sym *)elf_dyn_ptr(info->dlpi_addr, d->d_un.d_ptr); break;
+		case DT_JMPREL:   jmprel   = (const Elf64_Rela *)elf_dyn_ptr(info->dlpi_addr, d->d_un.d_ptr); break;
+		case DT_PLTRELSZ: pltrelsz = (size_t)d->d_un.d_val; break;
+		default: break;
+		}
+	}
+	if (!strtab || !symtab || !jmprel) return 1;
+	for (size_t i = 0; i < pltrelsz / sizeof(Elf64_Rela); i++) {
+		if (ELF64_R_TYPE(jmprel[i].r_info) != R_X86_64_JUMP_SLOT) continue;
+		const char *s = strtab + symtab[ELF64_R_SYM(jmprel[i].r_info)].st_name;
+		int *res = strcmp(s, AAW_SYM_MR_ROUTE) == 0 ? &b->route :
+			   strcmp(s, AAW_SYM_MR_UNEXP) == 0 ? &b->unexp : NULL;
+		if (!res) continue;
+		void *target = __atomic_load_n((void **)(info->dlpi_addr + jmprel[i].r_offset), __ATOMIC_ACQUIRE);
+		*res = aaw_is_self_addr(target) ? 1 : -1;
+	}
+	return 1;
+}
+
+/* Does the guard see each message that the receiver cannot handle? (once per connection) */
+static int aaw_gal_guard_bound(void)
+{
+	AawGalBound b = { 0, 0 };
+	(void)pthread_once(&g_gal_key_once, aaw_gal_key_init);
+	dl_iterate_phdr(aaw_gal_phdr_cb, &b);
+	int ok = b.route == 1 && b.unexp == 1 && __atomic_load_n(&g_gal_key_ok, __ATOMIC_ACQUIRE) &&
+		 dlsym(RTLD_NEXT, AAW_SYM_MR_ROUTE) != NULL && dlsym(RTLD_NEXT, AAW_SYM_MR_UNEXP) != NULL;
+	if (!ok) {
+		cpaac_log_ext("aaw-gal: unknown-message guard not in place on this firmware (route=%d unexpected=%d)",
+			      b.route, b.unexp);
+	}
+	return ok;
+}
 
 __attribute__((visibility("default")))
 void _ZN13MessageRouter24queueOutgoingUnencryptedEhPvm(
@@ -4777,16 +4898,30 @@ void _ZN13MessageRouter24queueOutgoingUnencryptedEhPvm(
 	}
 	if (!fn) return;
 
-	if (ch == 0 && buf != NULL && len == 6 &&
-	    __atomic_load_n(&g_aa_ev_exe_ok, __ATOMIC_ACQUIRE) &&
-	    (aaw_flags_get() & (AAW_F_OFF | AAW_F_PDK15)) == 0) {
-		const uint8_t *u8 = (const uint8_t *)buf;
-		if (u8[0] == 0x00 && u8[1] == 0x01 &&
-		    u8[2] == 0x00 && u8[3] == 0x01 &&
-		    u8[4] == 0x00 && u8[5] < 0x06) {
-			uint8_t vreq[6] = { 0x00, 0x01, 0x00, 0x01, 0x00, 0x06 };
-			cpaac_log_ext("aaw-nav: upgraded GAL VersionRequest 1.%u -> 1.6 for cluster destination/ETA & lane guidance",
-				      (unsigned)u8[5]);
+	const uint8_t *u8 = (const uint8_t *)buf;
+	if (ch == 0 && buf != NULL && len == 6 && u8[0] == 0x00 && u8[1] == 0x01) {
+		unsigned have = u8[2] == 0 && u8[4] == 0 ? ((unsigned)u8[3] << 8) | u8[5] : 0;
+		unsigned want = have;
+		if (have >= 0x0100u && have <= AAW_GAL_STOCK &&
+		    __atomic_load_n(&g_aa_ev_exe_ok, __ATOMIC_ACQUIRE) &&
+		    (aaw_flags_get() & (AAW_F_OFF | AAW_F_PDK15)) == 0) {
+			want = aaw_gal_wanted();
+			if (want == AAW_GAL_STOCK) want = have;
+			if (want > AAW_GAL_UNGUARD) {
+				if (__atomic_load_n(&g_gal_refused, __ATOMIC_ACQUIRE)) {
+					cpaac_log_ext("aaw-gal: the phone refused a newer version before, asking for 1.6");
+					want = AAW_GAL_NAV;
+				} else if (!aaw_gal_guard_bound()) {
+					want = AAW_GAL_NAV;
+				}
+			}
+		}
+		__atomic_store_n(&g_gal_hi, want > AAW_GAL_UNGUARD, __ATOMIC_RELEASE);
+		if (want != have) {
+			uint8_t vreq[6] = { 0x00, 0x01, 0x00, (uint8_t)(want >> 8), 0x00, (uint8_t)want };
+			cpaac_log_ext("aaw-gal: upgraded GAL VersionRequest %u.%u -> %u.%u%s",
+				      have >> 8, have & 0xffu, want >> 8, want & 0xffu,
+				      want > AAW_GAL_UNGUARD ? " (messages unknown to the receiver are dropped)" : "");
 			fn(router, ch, vreq, sizeof(vreq));
 			return;
 		}
@@ -4794,6 +4929,108 @@ void _ZN13MessageRouter24queueOutgoingUnencryptedEhPvm(
 
 	fn(router, ch, buf, len);
 }
+
+/* The phone's answer: major, minor, status (big-endian 16 bit each); the receiver takes status 0 only. */
+__attribute__((visibility("default")))
+int _ZN10Controller21handleVersionResponseEPvm(void *self, void *data, size_t len)
+{
+	static CtlVersionRespFn real = NULL;
+	CtlVersionRespFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (CtlVersionRespFn)dlsym(RTLD_NEXT, "_ZN10Controller21handleVersionResponseEPvm");
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	if (data != NULL && len >= 6) {
+		const uint8_t *d = (const uint8_t *)data;
+		unsigned status = ((unsigned)d[4] << 8) | d[5];
+		int hi = __atomic_load_n(&g_gal_hi, __ATOMIC_ACQUIRE);
+		cpaac_log_ext("aaw-gal: the phone answered %u.%u status=%u",
+			      ((unsigned)d[0] << 8) | d[1], ((unsigned)d[2] << 8) | d[3], status);
+		if (status != 0 && hi) {
+			__atomic_store_n(&g_gal_refused, 1, __ATOMIC_RELEASE);
+			cpaac_log_ext("aaw-gal: version refused, the next connection asks for 1.6");
+		}
+	}
+	return fn ? fn(self, data, len) : -1;
+}
+
+__attribute__((visibility("default")))
+int _ZN13MessageRouter12routeMessageEhRK10shared_ptrI8IoBufferE(void *router, uint8_t ch, const void *io_sp)
+{
+	static MrRouteMsgFn real = NULL;
+	MrRouteMsgFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (MrRouteMsgFn)dlsym(RTLD_NEXT, AAW_SYM_MR_ROUTE);
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	if (!fn) return -1;
+	/* g_gal_hi is only set after the key was made */
+	if (!__atomic_load_n(&g_gal_hi, __ATOMIC_ACQUIRE) || !__atomic_load_n(&g_gal_key_ok, __ATOMIC_ACQUIRE)) {
+		return fn(router, ch, io_sp);
+	}
+
+	AawGalMsg m = { 0, 0 };
+	const void *iob = io_sp ? *(void * const *)((const char *)io_sp + 0x08) : NULL;
+	if (iob != NULL) {
+		const uint8_t *base = *(const uint8_t * const *)iob;
+		size_t start = *(const size_t *)((const char *)iob + 0x10);
+		size_t end   = *(const size_t *)((const char *)iob + 0x18);
+		if (base != NULL && end >= start && end - start >= 2) {
+			m.type = (uint16_t)(((unsigned)base[start] << 8) | base[start + 1]);
+			m.len  = end - start - 2;
+		}
+	}
+	void *prev = pthread_getspecific(g_gal_key);
+	(void)pthread_setspecific(g_gal_key, &m);
+	int rc = fn(router, ch, io_sp);
+	(void)pthread_setspecific(g_gal_key, prev);
+	return rc;
+}
+
+/* One line for the 1st to 3rd, 10th, 100th, 1000th and then each 10000th message of a kind. */
+static void aaw_gal_log_dropped(uint8_t ch, const AawGalMsg *m)
+{
+	static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+	static struct { uint8_t ch; uint16_t type; unsigned long n; } kinds[32];
+	static size_t nkinds = 0;
+	unsigned long n = 0;
+	pthread_mutex_lock(&mu);
+	size_t k = 0;
+	while (k < nkinds && (kinds[k].ch != ch || kinds[k].type != m->type)) k++;
+	if (k < sizeof(kinds) / sizeof(kinds[0])) {
+		if (k == nkinds) {
+			kinds[k].ch = ch;
+			kinds[k].type = m->type;
+			nkinds++;
+		}
+		n = ++kinds[k].n;
+	}
+	pthread_mutex_unlock(&mu);
+	if ((n >= 1 && n <= 3) || n == 10 || n == 100 || n == 1000 || (n > 0 && n % 10000 == 0)) {
+		cpaac_log_ext("aaw-gal: dropped message ch=%u type=0x%04x len=%zu #%lu (unknown to the receiver)",
+			      (unsigned)ch, (unsigned)m->type, m->len, n);
+	}
+}
+
+__attribute__((visibility("default")))
+int _ZN13MessageRouter21sendUnexpectedMessageEh(void *router, uint8_t ch)
+{
+	static MrUnexpectedFn real = NULL;
+	/* Only from within routeMessage: the receiver's other caller, for channel control messages, stays as it is */
+	const AawGalMsg *m = __atomic_load_n(&g_gal_key_ok, __ATOMIC_ACQUIRE)
+		? (const AawGalMsg *)pthread_getspecific(g_gal_key) : NULL;
+	if (m != NULL) {
+		aaw_gal_log_dropped(ch, m);
+		return 0;
+	}
+	MrUnexpectedFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (MrUnexpectedFn)dlsym(RTLD_NEXT, AAW_SYM_MR_UNEXP);
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	return fn ? fn(router, ch) : -1;
+}
+/* ---- end of GAL version ---- */
 
 /* Strip inline PNG bitmap bytes (NavigationStep field 5 cue_icon & NavigationLane image fields)
  * from GAL 0x8006 NavigationNotification so multi-step RHD roundabouts and CarAppService apps

@@ -45,6 +45,9 @@
 #   aa-dhu-on/off  experimental: report the car to Android Auto as Google's Desktop Head Unit, for official parked apps
 #                  (YouTube, Layby) while stationary; driving restrictions are not touched (off by default; kept across
 #                  boots) -> live reconnect.
+#   aa-gal-latest / aa-gal-16 / aa-gal-stock  Android Auto protocol version to ask the phone for: 6.2 (default; parked video
+#                  apps such as YouTube, if the phone allows them), 1.6 (rich cluster directions only) or the car's 1.5
+#                  -> live reconnect.
 #   corners-on     live: ask the phone for a square CarPlay picture, no black rounded corners (cornerMasks)
 #   corners-viewarea / corners-mask  live: the same plus a view area / plus the phone's mask feature
 #   corners-off    live: back to the phone's own rounded corners (default)
@@ -188,7 +191,7 @@ find_marker() {
 }
 has_marker() { find_marker "$1" > /dev/null; }
 # All markers, except those for the flight recorder itself.
-MARKERS="deploy deploy-all mode-carplay mode-aa mode-both collect collect-keep reboot reboot-hu hudshim-off hudshim-on aa-precond-on aa-precond-off swrc-swap-on swrc-swap-off tune-up-next tune-up-prev tune-off dual-nav-on dual-nav-off tbt-onboard tbt-phone aa-dpi-stock aa-dpi-default aa-dpi-off aa-dpi aa-dhu-on aa-dhu-off disable-ap enable-ap wiredboot wireless diag-on diag-off alertpcm-on alertpcm-off altopus48-on altopus48-off ht40-on ht40-off vht80-on vht80-off no-vht vht-on band-24 band-5 apsd-on apsd-off ampdu-stock ampdu-lowlat ampdu-default ampdu-txaggr-on ampdu-txaggr-off p2p-on p2p-off max20037-sdp-on max20037-sdp-off sniff-on sniff-off vs-on vs-off vs-classic vs-apps vs-ultra dock-bottom dock-default cmd-temp cmd-all cmd-off probe-wifi hud-demo capture-cluster vs-radio vs-radio-read vs-radio-off pull-libs set-display clear-display display-stock corners-on corners-viewarea corners-mask corners-off theme-vehicle theme-sensor theme-either theme-dark theme-light rhd-right rhd-left rhd-auto chanim-off chanim-on clear-smooth corners-maskonly delay-off delay-on finalize frames-off frames-on lang-de lang-en lang-es lang-fr lang-it lang-pl lang-sk lang-sv lang-tr logs margin-off margin-on rt-off rt-on smooth-max15 smooth-max3 smooth-max6 smooth-off lane-release lane-off lane-warn lane-assist lane-info"
+MARKERS="deploy deploy-all mode-carplay mode-aa mode-both collect collect-keep reboot reboot-hu hudshim-off hudshim-on aa-precond-on aa-precond-off swrc-swap-on swrc-swap-off tune-up-next tune-up-prev tune-off dual-nav-on dual-nav-off tbt-onboard tbt-phone aa-dpi-stock aa-dpi-default aa-dpi-off aa-dpi aa-dhu-on aa-dhu-off aa-gal-latest aa-gal-16 aa-gal-stock disable-ap enable-ap wiredboot wireless diag-on diag-off alertpcm-on alertpcm-off altopus48-on altopus48-off ht40-on ht40-off vht80-on vht80-off no-vht vht-on band-24 band-5 apsd-on apsd-off ampdu-stock ampdu-lowlat ampdu-default ampdu-txaggr-on ampdu-txaggr-off p2p-on p2p-off max20037-sdp-on max20037-sdp-off sniff-on sniff-off vs-on vs-off vs-classic vs-apps vs-ultra dock-bottom dock-default cmd-temp cmd-all cmd-off probe-wifi hud-demo capture-cluster vs-radio vs-radio-read vs-radio-off pull-libs set-display clear-display display-stock corners-on corners-viewarea corners-mask corners-off theme-vehicle theme-sensor theme-either theme-dark theme-light rhd-right rhd-left rhd-auto chanim-off chanim-on clear-smooth corners-maskonly delay-off delay-on finalize frames-off frames-on lang-de lang-en lang-es lang-fr lang-it lang-pl lang-sk lang-sv lang-tr logs margin-off margin-on rt-off rt-on smooth-max15 smooth-max3 smooth-max6 smooth-off lane-release lane-off lane-warn lane-assist lane-info"
 # Windows hides ".txt", so a file made as "diag-on" is often "diag-on.txt". Many markers are looked up by their exact
 # name; give them that one.
 plain_markers() {
@@ -634,6 +637,7 @@ if [ "$_want_collect" = 1 ]; then
 			echo "== display corners =="; cat /rw_data/om/iap2/corners.conf 2>&1; echo "-- staged --"; cat /run/iap2bt/cpaac.corners 2>&1; grep -a 'corners:' /run/iap2bt/cpaac.log 2>/dev/null | tail -3
 			echo "== aa dpi =="; ls -l /rw_data/ioniqapp/aa_dpi /rw_data/om/iap2/aa_dpi /run/iap2bt/aa.dpi 2>&1; cat /rw_data/ioniqapp/aa_dpi /rw_data/om/iap2/aa_dpi /run/iap2bt/aa.dpi 2>&1; grep -a 'aaw-dpi:' /run/iap2bt/cpaac.log 2>/dev/null | tail -3
 			echo "== aa dhu =="; ls -l /rw_data/om/iap2/aa_dhu /run/iap2bt/aa.dhu 2>&1; grep 'aaw-dhu:' /run/iap2bt/cpaac.log 2>/dev/null | tail -3
+			echo "== aa gal =="; cat /rw_data/om/iap2/aa_gal /run/iap2bt/aa.gal 2>&1; grep 'aaw-gal:' /run/iap2bt/cpaac.log 2>/dev/null | tail -20
 			echo "== tune key =="; cat /rw_data/ioniqapp/tunekey_mode /rw_data/om/iap2/tunekey_mode 2>/dev/null; grep 'tune:' /run/iap2bt/cpaac.log 2>/dev/null | tail -5
 			echo "-- descriptor --"; grep -a 'screenDisplay' /run/iap2bt/cpaac.log 2>/dev/null | tail -3; grep -a 'display override' /rw_data/om/iap2-bridge-boot.log 2>/dev/null | tail -2
 			echo "== wifi ch_switch =="; dmesg 2>/dev/null | grep -iE 'ch_switch|WLC_E_|deauth|disassoc|AP/GO' | tail -30
@@ -897,6 +901,23 @@ if has_marker aa-dhu-on || has_marker aa-dhu-off; then
 	fi
 	if [ -d /run/iap2bt ]; then echo dhu > /run/iap2bt/aa.reconn; open_smack /run/iap2bt/aa.reconn; fi
 	consume_marker aa-dhu-on; consume_marker aa-dhu-off
+	end_unless_deploy
+fi
+
+# Android Auto: the protocol version to ask the phone for (vendor/aawireless.c); no file = the latest
+if has_marker aa-gal-latest || has_marker aa-gal-16 || has_marker aa-gal-stock; then
+	_aagal=""
+	if has_marker aa-gal-stock; then _aagal=1.5; elif has_marker aa-gal-16; then _aagal=1.6; fi
+	if [ -z "$_aagal" ]; then
+		rm -f /rw_data/om/iap2/aa_gal /run/iap2bt/aa.gal
+	else
+		mkdir -p /rw_data/om/iap2
+		echo "$_aagal" > /rw_data/om/iap2/aa_gal; open_smack /rw_data/om/iap2/aa_gal
+		if [ -d /run/iap2bt ]; then echo "$_aagal" > /run/iap2bt/aa.gal; open_smack /run/iap2bt/aa.gal; fi
+	fi
+	log "aa-gal: ${_aagal:-latest} (live wireless AA reconnect triggered)"
+	if [ -d /run/iap2bt ]; then echo gal > /run/iap2bt/aa.reconn; open_smack /run/iap2bt/aa.reconn; fi
+	consume_marker aa-gal-latest; consume_marker aa-gal-16; consume_marker aa-gal-stock
 	end_unless_deploy
 fi
 
