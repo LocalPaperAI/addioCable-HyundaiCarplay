@@ -167,9 +167,11 @@ static int32_t aaw_wifi_channel_type(int32_t freq_mhz)
 }
 
 /* ---- Qt5 QMetaObject::invokeMethod ABI ---- */
+/* QGenericArgument holds the data first, then the type name. The other way round Qt finds no such
+ * method and returns false. */
 typedef struct {
-	const char *name;
 	const void *data;
+	const char *name;
 } QGenArg;
 
 typedef unsigned char (*InvokeMethodFn)(
@@ -751,8 +753,8 @@ static int aaw_invoke_set_cluster_update(int on, int must_clear)
 	unsigned char b_on = on ? 1u : 0u;
 	unsigned char b_clear = must_clear ? 1u : 0u;
 	QGenArg z = { NULL, NULL };
-	QGenArg a0 = { "bool", &b_on };
-	QGenArg a1 = { "bool", &b_clear };
+	QGenArg a0 = { &b_on, "bool" };
+	QGenArg a1 = { &b_clear, "bool" };
 	return fn(caap, "sigSetClusterUpdate", 2 /* Qt::QueuedConnection */,
 		  z, a0, a1, z, z, z, z, z, z, z, z) != 0;
 }
@@ -5105,7 +5107,7 @@ static void *aaw_thread(void *arg)
 				    access(AAW_CPAAC_OFF_FLAG, F_OK) != 0 &&
 				    access(AAW_NOSPLIT_RECONN_FLAG, F_OK) != 0) {
 					int st_off = 11; /* STANDBY_OFF: loads OEM ANDROID_AUTO_SS + AW_ENABLE from PCL before initProjection() */
-					QGenArg a0 = { "int", &st_off };
+					QGenArg a0 = { &st_off, "int" };
 					unsigned char ok_sb = syms.invoke_method(
 						caap, "onStandbyStatus", 2 /* Qt::QueuedConnection */,
 						z, a0, z, z, z, z, z, z, z, z, z);
@@ -5328,7 +5330,7 @@ static void *aaw_thread(void *arg)
 						if (access(AAW_CPAAC_OFF_FLAG, F_OK) != 0 &&
 						    access(AAW_NOSPLIT_RECONN_FLAG, F_OK) != 0) {
 							int st_off = 11;
-							QGenArg a0 = { "int", &st_off };
+							QGenArg a0 = { &st_off, "int" };
 							(void)syms.invoke_method(caap, "onStandbyStatus", 2,
 										 z, a0, z, z, z, z, z, z, z, z, z);
 						}

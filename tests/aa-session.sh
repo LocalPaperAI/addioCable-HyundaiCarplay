@@ -12,6 +12,8 @@ cat > "$TMP/shim.c" <<E3
 #define _GNU_SOURCE
 #include "$SRC"
 void test_engine(void *e) { g_engine_main = e; }
+void test_caap(void *c) { g_caap_captured_ms = (uint64_t)aaw_mono_ms(); g_caap_ctrl = c; }
+int test_cluster(int on, int clear) { return aaw_invoke_set_cluster_update(on, clear); }
 void test_nav(int status) { aaw_nav_status_cb(NULL, status); }
 E3
 cat > "$TMP/car.c" <<'E3'
@@ -25,11 +27,11 @@ cat > "$TMP/car.c" <<'E3'
 #include <sys/un.h>
 #include "aawireless.h"
 typedef struct { char *p; size_t n; char b[16]; } Str;
-typedef struct { const char *n; const void *d; } Arg;
+typedef struct { const void *d; const char *n; } Arg;	/* as Qt's QGenericArgument: data, then type name */
 enum { WIRED = 0, WIFI = 1, NONE = 2 };
 #define STR "NSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"
 #define SYM(s) __asm__(s)
-static volatile int est, type = NONE, byebye, cleared;
+static volatile int est, type = NONE, byebye, cleared, standby, started, cluster = -1;
 /* The pipe of the car's ReadaheadThread: the thread closes its end when the session ends, TransportBase::abortReads()
  * closes the same number once more. What was opened in between is closed with it. */
 static int ahead[2] = { -1, -1 };
@@ -55,11 +57,18 @@ void rid(void *a, Str *s) SYM("_ZN17DeviceListManager28removeDeviceInfoWithDevic
 void rrf(void *a, Str *s) SYM("_ZN17DeviceListManager36removeDeviceInfoWithRfcommSocketPathERK" STR); void rrf(void *a, Str *s) {}
 unsigned char inv(void *o, const char *m, int c, Arg r, Arg a, Arg b, Arg d, Arg e, Arg f, Arg g, Arg h, Arg i, Arg j, Arg k)
 	SYM("_ZN11QMetaObject12invokeMethodEP7QObjectPKcN2Qt14ConnectionTypeE22QGenericReturnArgument16QGenericArgumentS7_S7_S7_S7_S7_S7_S7_S7_S7_");
-unsigned char inv(void *o, const char *m, int c, Arg r, Arg a, Arg b, Arg d, Arg e, Arg f, Arg g, Arg h, Arg i, Arg j, Arg k) { return 1; }
+unsigned char inv(void *o, const char *m, int c, Arg r, Arg a, Arg b, Arg d, Arg e, Arg f, Arg g, Arg h, Arg i, Arg j, Arg k) {
+	/* like Qt: no method for these type names, no call */
+	if (!strcmp(m, "onStandbyStatus")) { if (!a.n || strcmp(a.n, "int")) return 0; standby = *(const int *)a.d; }
+	if (!strcmp(m, "sigSetClusterUpdate")) { if (!a.n || !b.n || strcmp(a.n, "bool") || strcmp(b.n, "bool")) return 0; cluster = *(const unsigned char *)a.d * 2 + *(const unsigned char *)b.d; }
+	if (!strcmp(m, "onStartAAPInterface")) started = standby == 11 ? 1 : -1;	/* the split screen setting has to be read before */
+	return 1;
+}
 void *repl(Str *s, size_t o, size_t n, const char *c, size_t l) SYM("_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE10_M_replaceEmmPKcm");
 void *repl(Str *s, size_t o, size_t n, const char *c, size_t l) { if (l > 15) s->p = malloc(l + 1); memcpy(s->p, c, l); s->p[l] = 0; s->n = l; return s; }
 void del(void *p) SYM("_ZdlPv"); void del(void *p) { free(p); }
-extern void test_engine(void *), test_nav(int);
+extern void test_engine(void *), test_caap(void *), test_nav(int);
+extern int test_cluster(int, int);
 extern long _ZN16CAndroidAutoMain6deinitEv(void *);
 
 static int bad;
@@ -86,7 +95,7 @@ static int arrives(const char *w) {	/* one message, whatever comes before it */
 #define R CPAAC_RUNDIR "/"
 int main(void) {
 	static long engine; test_engine(&engine);
-	id.p = id.b; dm[6] = dm; dm[8] = dlm; cb[1] = dm; cbp = cb; mainp = aam;
+	id.p = id.b; dm[6] = dm; dm[8] = dlm; cb[1] = dm; cbp = cb;
 	put(R "mode", "both\n"); put(R "aa.env", "ssid=t\npsk=t\nbssid=02:00:00:00:00:01\n");
 	nav = socket(AF_UNIX, SOCK_DGRAM, 0); struct sockaddr_un s = { AF_UNIX }; strcpy(s.sun_path, AAW_NAV_SOCK);
 	if (bind(nav, (void *)&s, sizeof s)) { perror("nav"); return 1; }
@@ -95,6 +104,13 @@ int main(void) {
 	aaw_init("/app/bin/AppProjection");
 	check(size(R "aa.active") < 0 && size(R "aa.handover") < 0 && size(R "aa.rx_seq") < 0, "nothing is left of a killed session");
 	unlink(R "aa.active"); unlink(R "aa.handover"); unlink(R "aa.rx_seq");
+
+	/* a cold start: CAAPCtrl is there, CAndroidAutoMain is made by onStartAAPInterface() */
+	static long caap; test_caap(&caap);
+	for (int i = 0; i < 60 && !started; i++) usleep(100000);
+	check(started == 1, "the split screen setting is read before Android Auto starts");
+	check(test_cluster(1, 0) && cluster == 2 && test_cluster(0, 1) && cluster == 1, "the cluster update reaches the car");
+	mainp = aam;
 
 	if (pipe(ahead)) { perror("pipe"); return 1; }
 	int a = dial(R "aa_spp.sock"); usleep(300000); est = 1; type = WIFI;
@@ -123,6 +139,9 @@ int main(void) {
 	usleep(400000);
 	close(a);
 	check(size(R "aa.active") < 0, "profile switch deinit clears active session without UAF");
+	started = standby = 0;
+	for (int i = 0; i < 30 && !started; i++) usleep(100000);
+	check(started == 1, "and it is read again for the new profile");
 	mainp = aam2;
 	usleep(400000);
 	a = dial(R "aa_spp.sock"); usleep(300000); est = 1; type = WIFI;
