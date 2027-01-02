@@ -1341,7 +1341,7 @@ const CP_VBTD_PROJ_MARKER: &str = "/run/iap2bt/cp.vbtd_proj_mac";
 /// Android Auto projection starts or ends on a Bluetooth-connected phone.
 ///
 /// During Android Auto, the phone keeps Bluetooth HFP (`service:1`) connected for calls while
-/// disconnecting Bluetooth A2DP (`service:2`). Without `SetProjectionConnectionState`, `vbtd`'s
+/// Bluetooth A2DP (`service:2`) is disconnected (see `AaMusic`). Without `SetProjectionConnectionState`, `vbtd`'s
 /// `ConnectionStateManager::HasMaxConnectionByProjection` returns `false`, causing `vbtd` to page
 /// any absent second paired phone for 5.12 s every 5.22 s (98% Bluetooth baseband duty cycle on
 /// the shared Broadcom `BCM4359` Wi-Fi/BT combo chip). Passing `(mac, projType=2 [AA], wireType=1,
@@ -1427,6 +1427,71 @@ async fn set_vbtd_aa_projection_state(
                 "vbtd: SetProjectionConnectionState({prev}, AA, disconnected) on {}: {r:?}",
                 a.path
             );
+        }
+    }
+}
+
+/// How often in one Android Auto session the phone's Bluetooth music is disconnected. `vbtd` refuses a
+/// new connection while it knows about the session, so once is enough; the rest is for a request that
+/// got lost.
+const AA_MUSIC_TRIES: u8 = 3;
+
+fn aa_music_drop_disabled() -> bool {
+    std::path::Path::new("/run/iap2bt/no_aa_music_drop").exists()
+        || std::path::Path::new("/rw_data/om/iap2/no_aa_music_drop").exists()
+}
+
+/// Bluetooth music (A2DP) of the phone that runs wireless Android Auto.
+///
+/// Normally the head unit disconnects it when the phone asks for pairing over Android Auto. That request
+/// can come minutes late. Until then the phone is connected for music twice, and as soon as it starts a
+/// Bluetooth stream (a tap, a sound, unlocking it), `BluetoothHMI::checkStreamChangeByPhone` brings the
+/// Bluetooth music page up in front of Android Auto and the music stops.
+///
+/// So do the same as the head unit, without waiting: `Disconnect` on the phone's A2DP service, nothing
+/// else. Calls (HFP) stay connected and no setting is written. `vbtd` refuses a new A2DP/AVRCP
+/// connection from this phone for as long as `SetProjectionConnectionState` says that Android Auto is
+/// connected (`RejectConnectionProjectionDevice`), and connects A2DP again itself when told that it has
+/// ended (`HandleWiredProjection`). That is why this only ever runs for the phone in `vbtd_aa_proj_mac`.
+/// Opt-out: `no_aa_music_drop` in `/run/iap2bt` or `/rw_data/om/iap2`.
+#[derive(Default)]
+struct AaMusic {
+    mac: String,
+    service: Option<vbtd::Obj>,
+    tries: u8,
+}
+
+impl AaMusic {
+    /// Called when Android Auto starts and then every 5 s. `aa_mac` is the phone that `vbtd` was told
+    /// about, `None` without a session.
+    async fn drop_connection(&mut self, conn: &Connection, adapters: &[vbtd::Obj], aa_mac: Option<&str>) {
+        let Some(mac) = aa_mac else {
+            *self = Self::default();
+            return;
+        };
+        if self.mac != mac {
+            *self = Self { mac: mac.to_string(), ..Self::default() };
+        }
+        if self.tries >= AA_MUSIC_TRIES {
+            return;
+        }
+        if self.service.is_none() {
+            let Some(a) = adapters.iter().find(|o| o.has("SetProjectionConnectionState")) else { return };
+            self.service = vbtd::a2dp_service(conn, &a.bus, mac).await;
+        }
+        let Some(service) = self.service.as_ref() else { return };
+        match vbtd::attr(conn, service, "getStatusAttribute").await.as_deref() {
+            Some("connected") => {
+                self.tries += 1;
+                let r = vbtd::call_i32(conn, service, "Disconnect", &()).await;
+                log!(
+                    "vbtd: Disconnect on {}: {r:?} (Bluetooth music, Android Auto plays it; try {} of {AA_MUSIC_TRIES})",
+                    service.path, self.tries
+                );
+            }
+            Some(_) => {}
+            // No answer: vbtd may have restarted under another bus name, look it up again next time
+            None => self.service = None,
         }
     }
 }
@@ -2636,6 +2701,7 @@ async fn run(mut c: conf::Conf) {
     let mut aa_sess: Option<aa::Session> = None;
     let mut sid = 0u64;
     let mut aid = 0u64;
+    let mut aa_music = AaMusic::default();
     let mut aa_was_active = false;
     let mut aa_poll_ticks = 0u8;
     let mut bt_guard_ticks = 0u8;
@@ -4304,6 +4370,10 @@ async fn run(mut c: conf::Conf) {
                     )
                     .await;
                 }
+                // every 5 s: the phone may still have been connecting its music when Android Auto started
+                if bt_guard_ticks % 25 == 0 && !aa_music_drop_disabled() {
+                    aa_music.drop_connection(&conn, &adapters, vbtd_aa_proj_mac.as_deref()).await;
+                }
                 if c.mode.has_aa() {
                     aa_poll_ticks = aa_poll_ticks.wrapping_add(1);
                     if aa_same_peer_verify.is_none() {
@@ -4417,6 +4487,10 @@ async fn run(mut c: conf::Conf) {
                                 true,
                             )
                             .await;
+                            aa_music = AaMusic::default();
+                            if !aa_music_drop_disabled() {
+                                aa_music.drop_connection(&conn, &adapters, vbtd_aa_proj_mac.as_deref()).await;
+                            }
                             set_vbtd_autoconnect_paused(
                                 &conn,
                                 &adapters,
@@ -7071,5 +7145,209 @@ mod tests {
                 name: "Carol Phone".to_string(),
             }
         );
+    }
+
+    /// A stand-in for `vbtd` with one phone. Like the real one (Gen5W_L 260820, vbtd-63 and vbtd-51) it has
+    /// `Disconnect` and `getStatusAttribute` on the phone's own object as well as on each of its services,
+    /// refuses music from the phone while Android Auto is connected, and takes music up again afterwards.
+    #[derive(Default)]
+    struct FakeVbtd {
+        calls: std::sync::Mutex<Vec<String>>,
+        music: std::sync::Mutex<String>,
+        /// The phone connects music again although it was disconnected
+        phone_insists: std::sync::atomic::AtomicBool,
+        /// Nothing is answered any more
+        silent: std::sync::atomic::AtomicBool,
+    }
+
+    const FAKE_PHONE: &str = "02:00:00:00:00:0A";
+    const FAKE_DEV: &str = "/dev_02_00_00_00_00_0A";
+
+    impl FakeVbtd {
+        fn answer(&self, path: &str, iface: &str, method: &str) -> Option<Result<String, i32>> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.silent.load(SeqCst) {
+                return None;
+            }
+            let service = |n: &str| path == format!("{FAKE_DEV}/service{n}");
+            if method == "Introspect" {
+                let same = "<method name=\"getStatusAttribute\"/><method name=\"Connect\"/><method name=\"Disconnect\"/>";
+                return Some(Ok(if path == FAKE_DEV {
+                    format!("<node><interface name=\"org.bluez.Device.Device.v2_0\">{same}<method name=\"ConnectSPP\"/></interface><node name=\"serviceA2DP\"/><node name=\"serviceHFP\"/></node>")
+                } else if service("A2DP") || service("HFP") {
+                    format!("<node><interface name=\"org.freedesktop.DBus.Introspectable\"><method name=\"Introspect\"/></interface><interface name=\"org.bluez.Service.Service.v2_0\">{same}</interface></node>")
+                } else {
+                    "<node/>".to_string()
+                }));
+            }
+            self.calls.lock().unwrap().push(format!("{path} {iface} {method}"));
+            let mut music = self.music.lock().unwrap();
+            Some(match method {
+                "getStatusAttribute" if service("A2DP") => Ok(music.clone()),
+                "getStatusAttribute" => Ok("connected".to_string()),
+                "Disconnect" => {
+                    if service("A2DP") && !self.phone_insists.load(SeqCst) {
+                        *music = "disconnected".to_string();
+                    }
+                    Err(0)
+                }
+                _ => Err(0),
+            })
+        }
+
+        fn disconnects(&self) -> Vec<String> {
+            self.calls.lock().unwrap().iter().filter(|c| c.ends_with(" Disconnect")).cloned().collect()
+        }
+
+        fn set_music(&self, s: &str) {
+            *self.music.lock().unwrap() = s.to_string();
+        }
+    }
+
+    async fn bus_pair() -> (Connection, Connection) {
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        a.set_nonblocking(true).unwrap();
+        b.set_nonblocking(true).unwrap();
+        let (server, client) = tokio::join!(
+            zbus::connection::Builder::unix_stream(a).server(zbus::Guid::generate()).p2p().build(),
+            zbus::connection::Builder::unix_stream(b).p2p().build()
+        );
+        (server.unwrap(), client.unwrap())
+    }
+
+    /// The stand-in behind a real D-Bus connection, and the adapter as `discover` finds it.
+    async fn fake_vbtd(music: &str) -> (std::sync::Arc<FakeVbtd>, Connection, Vec<vbtd::Obj>) {
+        let (server, client) = bus_pair().await;
+        let fake = std::sync::Arc::new(FakeVbtd::default());
+        fake.set_music(music);
+        let f = fake.clone();
+        let mut stream = zbus::MessageStream::from(&server);
+        tokio::spawn(async move {
+            use zbus::export::futures_core::Stream;
+            while let Some(Ok(msg)) =
+                std::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)).await
+            {
+                let h = msg.header();
+                let text = |x: Option<&str>| x.unwrap_or("").to_string();
+                let (path, iface, method) = (
+                    text(h.path().map(|p| p.as_str())),
+                    text(h.interface().map(|i| i.as_str())),
+                    text(h.member().map(|m| m.as_str())),
+                );
+                let _ = match f.answer(&path, &iface, &method) {
+                    Some(Ok(s)) => server.reply(&h, &(s,)).await,
+                    Some(Err(n)) => server.reply(&h, &(n,)).await,
+                    None => continue,
+                };
+            }
+        });
+        let adapter = vbtd::Obj {
+            bus: ":1.20".to_string(),
+            path: "/lge1".to_string(),
+            iface: "org.bluez.Adapter.Adapter.v2_0".to_string(),
+            methods: vec!["ListenSPP".to_string(), "SetProjectionConnectionState".to_string()],
+        };
+        (fake, client, vec![adapter])
+    }
+
+    #[tokio::test]
+    async fn android_auto_drops_bluetooth_music_and_nothing_else() {
+        let (fake, conn, adapters) = fake_vbtd("connected").await;
+        let mut m = AaMusic::default();
+        for _ in 0..20 {
+            m.drop_connection(&conn, &adapters, Some(FAKE_PHONE)).await;
+        }
+        // Once, and on the music service: `Disconnect` on the phone itself would end a call
+        assert_eq!(
+            fake.disconnects(),
+            vec![format!("{FAKE_DEV}/serviceA2DP org.bluez.Service.Service.v2_0 Disconnect")]
+        );
+        assert!(
+            fake.calls.lock().unwrap().iter().all(|c| c.starts_with(&format!("{FAKE_DEV}/serviceA2DP "))),
+            "something else was asked: {:?}",
+            fake.calls.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn bluetooth_music_stays_without_android_auto() {
+        let (fake, conn, adapters) = fake_vbtd("connected").await;
+        let mut m = AaMusic::default();
+        for _ in 0..5 {
+            m.drop_connection(&conn, &adapters, None).await;
+        }
+        // Another phone runs Android Auto: vbtd has no music service at that path
+        m.drop_connection(&conn, &adapters, Some("02:00:00:00:00:0B")).await;
+        assert!(fake.calls.lock().unwrap().is_empty(), "{:?}", fake.calls.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn bluetooth_music_that_connects_later_is_dropped_too() {
+        let (fake, conn, adapters) = fake_vbtd("disconnected").await;
+        let mut m = AaMusic::default();
+        m.drop_connection(&conn, &adapters, Some(FAKE_PHONE)).await;
+        fake.set_music("connecting");
+        m.drop_connection(&conn, &adapters, Some(FAKE_PHONE)).await;
+        assert!(fake.disconnects().is_empty(), "only a connection that is up is dropped");
+        fake.set_music("connected");
+        m.drop_connection(&conn, &adapters, Some(FAKE_PHONE)).await;
+        assert_eq!(fake.disconnects().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_phone_that_insists_on_bluetooth_music_is_left_alone_after_a_few_tries() {
+        let (fake, conn, adapters) = fake_vbtd("connected").await;
+        fake.phone_insists.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut m = AaMusic::default();
+        for _ in 0..50 {
+            m.drop_connection(&conn, &adapters, Some(FAKE_PHONE)).await;
+        }
+        assert_eq!(fake.disconnects().len(), AA_MUSIC_TRIES as usize);
+        let asked = fake.calls.lock().unwrap().len();
+        m.drop_connection(&conn, &adapters, Some(FAKE_PHONE)).await;
+        assert_eq!(fake.calls.lock().unwrap().len(), asked, "after giving up vbtd is not asked any more");
+        // The next session starts afresh
+        m.drop_connection(&conn, &adapters, None).await;
+        m.drop_connection(&conn, &adapters, Some(FAKE_PHONE)).await;
+        assert_eq!(fake.disconnects().len(), AA_MUSIC_TRIES as usize + 1);
+    }
+
+    #[tokio::test]
+    async fn a_silent_vbtd_costs_little_and_is_looked_up_again() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (fake, conn, adapters) = fake_vbtd("disconnected").await;
+        let mut m = AaMusic::default();
+        m.drop_connection(&conn, &adapters, Some(FAKE_PHONE)).await;
+        assert!(m.service.is_some());
+        fake.silent.store(true, SeqCst);
+        let t = Instant::now();
+        m.drop_connection(&conn, &adapters, Some(FAKE_PHONE)).await;
+        m.drop_connection(&conn, &adapters, Some(FAKE_PHONE)).await;
+        assert!(t.elapsed() < Duration::from_millis(1500), "{:?}", t.elapsed());
+        assert!(m.service.is_none(), "after a restart vbtd has another bus name");
+        fake.silent.store(false, SeqCst);
+        fake.set_music("connected");
+        m.drop_connection(&conn, &adapters, Some(FAKE_PHONE)).await;
+        assert_eq!(fake.disconnects().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_music_service_is_never_the_phone_itself() {
+        let (_fake, conn, _) = fake_vbtd("connected").await;
+        let o = vbtd::a2dp_service(&conn, ":1.20", FAKE_PHONE).await.expect("the music service");
+        assert_eq!((o.path.as_str(), o.iface.as_str()), ("/dev_02_00_00_00_00_0A/serviceA2DP", "org.bluez.Service.Service.v2_0"));
+        // `/dev_02_..._0A/serviceA2DP` with a phone's interface on it, should a firmware ever lay it out so
+        let (server, client) = bus_pair().await;
+        let mut stream = zbus::MessageStream::from(&server);
+        tokio::spawn(async move {
+            use zbus::export::futures_core::Stream;
+            while let Some(Ok(msg)) =
+                std::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)).await
+            {
+                let xml = "<node><interface name=\"org.bluez.Device.Device.v2_0\"><method name=\"getStatusAttribute\"/><method name=\"Disconnect\"/></interface></node>";
+                let _ = server.reply(&msg.header(), &(xml,)).await;
+            }
+        });
+        assert!(vbtd::a2dp_service(&client, ":1.20", FAKE_PHONE).await.is_none());
     }
 }
