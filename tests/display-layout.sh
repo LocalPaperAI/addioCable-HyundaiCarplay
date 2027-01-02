@@ -50,7 +50,17 @@ cat > "$TMP/test_layout.c" <<'EOF'
 #define LIVI_ALL_FEATURES ((1ULL << 52) | (1ULL << 53))
 #define INFO_DUMPS 10
 #define VS_INFO "cpaac.vspi"
-#define L(...) ((void)0)
+#define MIC_TRACE_FLAG "./mic-trace"
+#include <stdarg.h>
+static char trace[100];
+static void L(const char *fmt, ...)
+{
+	if (strncmp(fmt, "mic-trace:", 10)) return;
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(trace, sizeof trace, fmt, ap);
+	va_end(ap);
+}
 #define ERR_PARAM (-1)
 #define DISPLAY_CONF "./cpaac.display"
 #define SCALE_CONF "./cpaac.scale"
@@ -286,12 +296,14 @@ static uint32_t effective_display_width(void) { return g_w; }
 #include "setup.inc"
 
 /* Does the reply to a phone that offers everything (uiSync only with a fresh Ultra pairing) enable `name`? */
+static int offer_siri;
 static int setup_enables(const char *name, int uisync)
 {
 	void *req = CFDictionaryCreateMutable(0, 0, 0, 0), *resp = CFDictionaryCreateMutable(0, 0, 0, 0);
 	static const char *const offer[] = {"iAPChannel", "vehicleStateProtocol", "altScreen", "viewAreas", "cornerMasks", "uiSync"};
 	void *list = NULL;
 	for (int i = 0; i < 5 + uisync; i++) CFArrayEnsureCreatedAndAppendCString((O **)&list, offer[i], (size_t)-1);
+	if (offer_siri) CFArrayEnsureCreatedAndAppendCString((O **)&list, "enhancedSiri", (size_t)-1);
 	CFDictionarySetValue(req, CFStringCreateWithCString(0, "features", 0), list);
 	enable_features(NULL, req, &resp);
 	const O *on = CFDictionaryGetValue(resp, CFStringCreateWithCString(0, "enabledFeatures", 0));
@@ -359,6 +371,15 @@ int main(void)
 	if (!cfl_load(&c)) return 2;
 	conf(DISPLAY_CONF, "n5=292\nn6=110\n");
 	conf(SCALE_CONF, NULL);
+	offer_siri = 1;
+	ASSERT_MSG(!setup_enables("enhancedSiri", 1) && !trace[0], "mic trace must default off");
+	conf(MIC_TRACE_FLAG, "");
+	ASSERT_MSG(!setup_enables("enhancedSiri", 1) && !strcmp(trace, "mic-trace: SETUP enhancedSiri offers=1"),
+	           "observe enhancedSiri after uiSync without accepting it");
+	offer_siri = 0;
+	ASSERT_MSG(setup_enables("iAPChannel", 0) && !strcmp(trace, "mic-trace: SETUP enhancedSiri offers=0"),
+	           "trace absence without changing iAPChannel");
+	conf(MIC_TRACE_FLAG, NULL);
 	const uint32_t widths[2] = {1920, 1280};
 	for (int wi = 0; wi < 2; wi++) {
 		for (int mode = 0; mode < 4; mode++) {

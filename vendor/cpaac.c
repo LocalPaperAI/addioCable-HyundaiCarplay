@@ -93,6 +93,7 @@
 #define MODE_FILE CPAAC_RUNDIR "/mode"
 #define OFF_FLAG CPAAC_RUNDIR "/cpaac.off"
 #define DIAG_FLAG CPAAC_RUNDIR "/cpaac.diag"
+#define MIC_TRACE_FLAG CPAAC_RUNDIR "/cpaac.mic-trace"
 #define LOG_FILE CPAAC_RUNDIR "/cpaac.log"
 #define PREV_LOG_FILE CPAAC_RUNDIR "/cpaac-prev.log"
 #define LOG_MAX_BYTES (4u * 1024u * 1024u)
@@ -2771,6 +2772,14 @@ static int session_command(void *session, const void *cmd, const void *params, c
 	pthread_mutex_unlock(&seen_mu);
 	if (log_cmd) L("session command \"%s\" (via %s)", name, via);
 	if (disabled()) return 0;
+	/* #256: observe repeated requests even after the command-name log fills up.
+	 * Leave the reply to the SDK. None of these names are confirmed on these receivers. */
+	if (!strcmp(name, "startVoiceTrigger") || !strcmp(name, "stopVoiceTrigger") ||
+	    !strcmp(name, "enhancedSiriParameters")) {
+		if (access(MIC_TRACE_FLAG, F_OK) == 0 && session_is_wireless(session))
+			L("mic-trace: %s via %s (passed through)", name, via);
+		return 0;
+	}
 	if (strcmp(name, "startSession") == 0) {
 		fp_confirmed();
 		if (!session_is_wireless(session)) {
@@ -4764,6 +4773,13 @@ static void enable_features(void *session, const void *request, void **response)
 	char said[192] = "";
 	if (!offered || tid(offered) != atid() || !ke || get(*response, ke)) goto out;
 	long off_n = count(offered);
+	/* #256: distinguish what the phone offers from what we can serve. */
+	if (access(MIC_TRACE_FLAG, F_OK) == 0) {
+		long enhanced = 0;
+		for (long j = 0; j < off_n; j++)
+			if (is_type(at(offered, j), "enhancedSiri")) enhanced++;
+		L("mic-trace: SETUP enhancedSiri offers=%ld", enhanced);
+	}
 	int phone_has_uisync = 0;
 	for (long j = 0; j < off_n; j++) {
 		if (is_type(at(offered, j), "uiSync")) { phone_has_uisync = 1; break; }
@@ -7694,6 +7710,8 @@ typedef struct {
 	snd_pcm_t *pcm;
 	unsigned int alsa_ch;
 	unsigned int alsa_rate;
+	unsigned int capture_id;
+	double capture_ms;
 	unsigned int stream_ch;
 	unsigned int stream_rate;
 	int active;
@@ -7762,27 +7780,56 @@ static void pcm_ch_record(snd_pcm_t *pcm, unsigned int ch)
 	pthread_mutex_unlock(&g_pcm_ch_mu);
 }
 
+/* #256: use the OEM handle while it is valid. No capture, samples, or
+ * untrusted ALSA strings in the trace. Start time is the first rate setting,
+ * not the time the microphone was acquired by AudioManager. */
+static const char *mic_trace_device(snd_pcm_t *pcm)
+{
+	if (!cpaac_carplay_session_active() || access(MIC_TRACE_FLAG, F_OK) || disabled() || wired_active_now())
+		return NULL;
+	int (*stream)(snd_pcm_t *) = (int (*)(snd_pcm_t *))next("snd_pcm_stream");
+	if (!stream || stream(pcm) != 1 /* SND_PCM_STREAM_CAPTURE */) return NULL;
+	const char *(*name)(snd_pcm_t *) = (const char *(*)(snd_pcm_t *))next("snd_pcm_name");
+	const char *s = name ? name(pcm) : NULL;
+	if (s && !strcmp(s, "plug:vr_in")) return "plug:vr_in";
+	if (s && !strcmp(s, "plughw:0,3")) return "plughw:0,3";
+	if (s && !strcmp(s, "hw:0,3")) return "hw:0,3";
+	if (s && !strcmp(s, "telephony")) return "telephony";
+	return "other";
+}
+
 static void pcm_rate_record(snd_pcm_t *pcm, unsigned int rate)
 {
 	if (!pcm || rate == 0) return;
+	static unsigned int serial;
+	const char *device = mic_trace_device(pcm);
+	unsigned int id = 0;
 	pthread_mutex_lock(&g_pcm_ch_mu);
 	PcmConvSlot *s = pcm_slot_get_or_alloc_locked(pcm);
 	if (s) {
+		if (device && !s->capture_id) {
+			s->capture_id = id = ++serial;
+			s->capture_ms = mono_ms();
+		}
 		s->alsa_rate = rate;
 		s->active = 0;
 		s->phase_fp = 0;
 		s->has_prev = 0;
 	}
 	pthread_mutex_unlock(&g_pcm_ch_mu);
+	if (id) L("mic-trace: capture #%u device=%s first_rate=%u", id, device, rate);
 }
 
-static void pcm_ch_forget(snd_pcm_t *pcm)
+static void pcm_ch_forget(snd_pcm_t *pcm, PcmConvSlot *closed)
 {
 	if (!pcm) return;
 	pthread_mutex_lock(&g_pcm_ch_mu);
 	for (int i = 0; i < MAX_PCM_CH_SLOTS; i++) {
-		if (g_pcm_ch[i].pcm == pcm)
-			memset(&g_pcm_ch[i], 0, sizeof g_pcm_ch[i]);
+		PcmConvSlot *s = &g_pcm_ch[i];
+		if (s->pcm != pcm) continue;
+		if (s->capture_id) *closed = *s;
+		memset(s, 0, sizeof *s);
+		break;
 	}
 	pthread_mutex_unlock(&g_pcm_ch_mu);
 }
@@ -7861,9 +7908,18 @@ EXPORT int snd_pcm_close(snd_pcm_t *pcm)
 	typedef int (*CloseFn)(snd_pcm_t *);
 	static CloseFn real;
 	if (!real) real = (CloseFn)next("snd_pcm_close");
-	pcm_ch_forget(pcm);
+	PcmConvSlot closed = {0};
+	pcm_ch_forget(pcm, &closed);
 	dly_slot_forget(pcm);
-	return real ? real(pcm) : -38;
+	double before = closed.capture_id ? mono_ms() : 0;
+	int status = real ? real(pcm) : -38;
+	if (closed.capture_id) {
+		double elapsed = mono_ms() - before;
+		if (access(MIC_TRACE_FLAG, F_OK) == 0)
+			L("mic-trace: close #%u rate=%u channels=%u configured_ms=%.1f close_ms=%.1f status=%d",
+			  closed.capture_id, closed.alsa_rate, closed.alsa_ch, before - closed.capture_ms, elapsed, status);
+	}
+	return status;
 }
 
 EXPORT void AudioStreamSetFormat(void *stream, const ASBD *fmt)

@@ -44,6 +44,7 @@ cat > "$TMP/test.c" <<'EOF2'
 #define EXPORT __attribute__((visibility("default")))
 #define ERR_PARAM (-1)
 #define NOUPMIX_FLAG "./noupmix"
+#define MIC_TRACE_FLAG "./mic-trace"
 #define CPAAC_ALSA_WRITE_HOOKS 0
 #include "asbd.inc"
 static char logbuf[8192];
@@ -56,7 +57,12 @@ static void L(const char *fmt, ...)
 	va_end(ap);
 	strncat(logbuf, "\n", sizeof logbuf - strlen(logbuf) - 1);
 }
-static int disabled(void) { return 0; }
+static int wireless, wired, off, capture, close_status;
+static double now;
+static double mono_ms(void) { return now; }
+static int cpaac_carplay_session_active(void) { return wireless; }
+static int wired_active_now(void) { return wired; }
+static int disabled(void) { return off; }
 static int audio_disabled(void) { return 0; }
 static void dly_slot_forget(void *pcm) { (void)pcm; }
 static void *next(const char *name);
@@ -72,7 +78,9 @@ static int32_t fake_prepare(void *s) { (void)s; return 0; }
 static void fake_format(void *s, const ASBD *f) { (void)s; (void)f; }
 static int fake_channels(snd_pcm_t *p, void *h, unsigned int v) { (void)p; (void)h; (void)v; return 0; }
 static int fake_rate(snd_pcm_t *p, void *h, unsigned int v, int d) { (void)p; (void)h; (void)v; (void)d; return 0; }
-static int fake_close(snd_pcm_t *p) { (void)p; return 0; }
+static int fake_close(snd_pcm_t *p) { (void)p; now += 3; return close_status; }
+static int fake_stream(snd_pcm_t *p) { (void)p; return capture != 0; }
+static const char *fake_name(snd_pcm_t *p) { (void)p; return capture == 1 ? "private-path" : "plughw:0,3"; }
 static alsa_sframes_t fake_writei(snd_pcm_t *p, const void *b, alsa_uframes_t n)
 {
 	(void)p;
@@ -88,6 +96,8 @@ static void *next(const char *name)
 	if (!strcmp(name, "snd_pcm_hw_params_set_channels")) return (void *)fake_channels;
 	if (!strcmp(name, "snd_pcm_hw_params_set_rate")) return (void *)fake_rate;
 	if (!strcmp(name, "snd_pcm_close")) return (void *)fake_close;
+	if (!strcmp(name, "snd_pcm_stream")) return (void *)fake_stream;
+	if (!strcmp(name, "snd_pcm_name")) return (void *)fake_name;
 	if (!strcmp(name, "snd_pcm_writei")) return (void *)fake_writei;
 	return NULL;
 }
@@ -164,6 +174,31 @@ int main(int argc, char **argv)
 	check(!prepare(new_device(&pcm_mem[1]), 48000, 1), "a PCM handle the shim has not seen is left alone");
 	check(!prepare(NULL, 48000, 1), "a stream without an output device is left alone");
 	check(prepare(dev, 48000, 1), "the real device is still converted afterwards");
+	snd_pcm_close(pcm);
+
+	wireless = capture = 1;
+	pcm_rate_record(pcm, 16000);
+	f = fopen(MIC_TRACE_FLAG, "w");
+	if (!f) return 1;
+	fclose(f);
+	wireless = 0; pcm_rate_record(pcm, 16000);
+	wireless = wired = 1; pcm_rate_record(pcm, 16000);
+	wired = 0; off = 1; pcm_rate_record(pcm, 16000);
+	off = capture = 0; pcm_rate_record(pcm, 16000);
+	check(!strstr(logbuf, "mic-trace:"), "no trace by default, outside wireless, during wired overlap, when off or on playback");
+	capture = 1; now = 100;
+	pcm_rate_record(pcm, 16000);
+	pcm_ch_record(pcm, 1);
+	now = 110; pcm_rate_record(pcm, 24000);
+	now = 250; close_status = -5;
+	check(snd_pcm_close(pcm) == -5, "preserve ALSA close error");
+	check(strstr(logbuf, "capture #1 device=other first_rate=16000") && !strstr(logbuf, "private-path") &&
+	      strstr(logbuf, "close #1 rate=24000 channels=1 configured_ms=150.0 close_ms=3.0 status=-5") &&
+	      !strstr(logbuf, "capture #2"), "one redacted trace per capture handle with last parameters and close time");
+	capture = 2; pcm_rate_record(pcm, 16000);
+	unlink(MIC_TRACE_FLAG);
+	snd_pcm_close(pcm);
+	check(strstr(logbuf, "capture #2 device=plughw:0,3 first_rate=16000") && !strstr(logbuf, "close #2"), "reuse gets a new ID and removing the flag stops tracing");
 	if (failed) printf("--- log\n%s", logbuf);
 	return failed;
 }

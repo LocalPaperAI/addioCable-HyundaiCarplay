@@ -145,6 +145,7 @@ jobs:
       - name: Run prompt audio conversion test
         run: |
           sh tests/alsa-upmix.sh
+          sh tests/voice-probe.sh
           sh tests/glitch-log.sh
           sh tests/decoder-retry.sh
           sh tests/first-picture.sh
