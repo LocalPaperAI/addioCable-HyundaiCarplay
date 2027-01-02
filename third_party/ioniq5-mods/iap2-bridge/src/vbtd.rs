@@ -170,6 +170,23 @@ pub(crate) async fn introspect(conn: &Connection, bus: &str, path: &str) -> Opti
     reply.body().deserialize::<String>().ok()
 }
 
+/// The Bluetooth music (A2DP) service of one phone, `/dev_<MAC>/serviceA2DP`. `discover` leaves the
+/// `service*` children out because walking all of them is slow; this asks for exactly one.
+///
+/// Path and interface both have to be a service's: the phone's own object (`/dev_<MAC>`,
+/// `org.bluez.Device.Device`) has the same two methods, and its `Disconnect` drops the whole phone,
+/// calls included.
+pub async fn a2dp_service(conn: &Connection, bus: &str, mac: &str) -> Option<Obj> {
+    let path = format!("/dev_{}/serviceA2DP", mac.replace(':', "_"));
+    let (ifaces, _) = parse(&introspect(conn, bus, &path).await?);
+    ifaces
+        .into_iter()
+        .map(|(iface, methods)| Obj { bus: bus.to_string(), path: path.clone(), iface, methods })
+        .find(|o| {
+            o.iface.starts_with("org.bluez.Service.") && o.has("getStatusAttribute") && o.has("Disconnect")
+        })
+}
+
 /// Resolve the unique bus owner of `service`, verify it belongs to `want_pid`, and invoke
 /// `org.freedesktop.DBus.Introspectable.Introspect` on `path` within `timeout`.
 ///

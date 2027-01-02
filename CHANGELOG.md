@@ -4,6 +4,8 @@ Notable changes to `addioCable` (wireless CarPlay and Android Auto for Linux Gen
 
 ## Unreleased
 
+- Bluetooth music no longer comes up in front of wireless Android Auto: the head unit disconnects the phone's Bluetooth music (A2DP) when the phone asks for pairing over Android Auto, and that can come minutes late. Until then any Bluetooth stream of the phone (seen: unlocking it) brought the Bluetooth music page up in front and stopped the music. `iap2bt` now disconnects that one service itself as soon as Android Auto is up, at most 3 times a session; calls and other phones stay connected, no setting is written, and `vbtd` connects music again when Android Auto ends. Opt-out: an empty file `no_aa_music_drop` in `/run/iap2bt` or `/rw_data/om/iap2`.
+
 ## v1.2.105-beta22 (2027-01-01)
 
 - 2D EV C-CAN BMS telemetry bridge for Hyundai Inster and Kona EV (`ioniqApp#222`, with `0x595`/`0x5D6` signal documentation credited to `@cohaolain/ndg` in `NOTICE.md`): decodes `0x5D6` battery module min/max temperature (with `d[0]` cell-voltage guard, `-40..=80` C bounds, writing `/run/iap2bt/ev-temp-min` and `/run/iap2bt/ev-temp-max`) and `0x57E` / `0x598` battery heater power (`/run/iap2bt/ev-heater`) in `third_party/ioniq5-mods/iap2-bridge/src/ev.rs` when `is_2d` is active, and captures `/tmp/ioniq_evstats/line` and `/tmp/ioniq_panel/line` in `scripts/collect_logs.sh`.
